@@ -20,6 +20,7 @@
 ### Fixed
 
 - Bash approvals keep flags and quoted data command-local, explicitly gate grouped/negated Git and Marut targets and wrappers, and limit safe-target exceptions to literal top-level commands with only success-only `cd … &&` prefixes and harmless output redirections.
+- Bash approvals prompt for known GitHub API mutations and pull-request merges, protected branch deletion, unconditional force-push forms, and writes to the managed extension directory without adding new allow rules.
 - Git approval target lookup now resolves physical repository identity and rejects parent traversal after symlinks. Marut profile names and registry boot seeds no longer bypass configured write prompts.
 - Bash approvals preserve the complete e540 decision floor per command, including mode-dependent critical overrides and unmatched exec tiers. One semantic exception cannot authorize another unmatched command; captain additions require an explicit review identity bound to the exact written rule.
 - Feature-push exceptions require clean effective Git push configuration and unambiguous local branch sources. Forced destinations need explicit `refs/heads/…`, or the configured origin upstream when Git actually uses it; stale tracking refs and unqualified colon destinations do not prove a branch namespace.

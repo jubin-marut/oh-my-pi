@@ -31,7 +31,7 @@ function tool(
 	return { name, approval, formatApprovalDetails };
 }
 
-function createBashTool(settingsOverrides: Record<string, unknown> = {}, resolvedShell = "/bin/bash", shellEnv: Record<string, string> = {}): BashTool {
+function createBashTool(settingsOverrides: Record<string, unknown> = {}, resolvedShell = "/bin/bash", shellEnv: Record<string, string> = {}, agentDir?: string): BashTool {
 	const settings = Settings.isolated({
 		"async.enabled": false,
 		"bash.autoBackground.enabled": false,
@@ -47,6 +47,7 @@ function createBashTool(settingsOverrides: Record<string, unknown> = {}, resolve
 		env: shellEnv,
 		prefix: undefined,
 	});
+	if (agentDir !== undefined) spyOn(settings, "getAgentDir").mockReturnValue(agentDir);
 	return new BashTool({ settings } as unknown as ConstructorParameters<typeof BashTool>[0]);
 }
 
@@ -462,6 +463,67 @@ describe("MCP fallback and prompt formatting", () => {
 	});
 });
 
+describe("offline six-guard candidate", () => {
+	const allow = ["gh *", "ghx *", "git *", "cp *", "cat *", "printf *"].map(match => ({ match, approval: "allow" }));
+
+	it.each([
+		["ghx run example -- api -X PATCH repos/example/example", "prompt"],
+		["gh api repos/example/example -f name=value", "prompt"],
+		["gh api --method GET repos/example/example -f name=value", "allow"],
+		["ghx run example -- api -X GET repos/example/example -f name=value", "allow"],
+		["gh api repos/example/example -- -f", "allow"],
+		["gh pr merge 1 --repo example/example --squash", "prompt"],
+		['gh api repos/example/example --method "$method"', "prompt"],
+		['ghx run "$account" -- api -X DELETE repos/example/example', "prompt"],
+		["ghx run example -- pr merge 1", "prompt"],
+		["gh pr view 1 --json title", "allow"],
+		["git branch -D main", "prompt"],
+		["git branch --delete -- production", "prompt"],
+		["git branch -dr origin/main", "prompt"],
+		['git branch -d "$branch"', "prompt"],
+		["git branch -D feature/topic", "allow"],
+		["git branch --sort refname -D main", "prompt"],
+		["git branch --list main", "allow"],
+		["git push origin feature/topic -qf", "prompt"],
+		["git push origin +feature/topic", "prompt"],
+		["git push --force origin feature/topic", "prompt"],
+	] as const)("classifies %s without executing it", (command, policy) => {
+		const bash = createBashTool({ "bash.patterns": allow });
+		expect(resolveApproval(bash, { command }, "yolo").policy).toBe(policy);
+	});
+
+	it("preserves ordinary feature push and respects deny precedence", () => {
+		withPushFixture(cwd => {
+			const bash = createBashTool({ "bash.patterns": [
+				...allow,
+				{ match: "gh * PATCH *", approval: "deny" },
+			] });
+			expect(resolveApproval(bash, { command: "git push origin feature/topic", cwd }, "yolo").policy).toBe("allow");
+			expect(resolveApproval(bash, { command: "gh api -X PATCH repos/example/example", cwd }, "yolo").policy).toBe("deny");
+		});
+	});
+
+	it("prompts for managed extension destinations, not source paths or inert text", () => {
+		const cwd = fs.realpathSync(fs.mkdtempSync("/tmp/omp-extension-approval-"));
+		try {
+			const agentDir = path.join(cwd, ".test-agent");
+			const root = path.join(agentDir, "extensions");
+			fs.mkdirSync(root, { recursive: true });
+			const bash = createBashTool({ "bash.patterns": allow }, "/bin/bash", {}, agentDir);
+			const policy = (command: string) => resolveApproval(bash, { command, cwd }, "yolo").policy;
+			expect(policy("printf hello > .test-agent/extensions/new.ts")).toBe("prompt");
+			expect(policy(`cp fixture.ts ${root}/new.ts`)).toBe("prompt");
+			expect(policy(`command -- cp fixture.ts ${root}/new.ts`)).toBe("prompt");
+			expect(policy(`cat ${root}/existing.ts`)).toBe("allow");
+			expect(policy(`cp ${root}/existing.ts output.ts`)).toBe("allow");
+			expect(policy(`printf '%s' '> ${root}/not-a-redirect'`)).toBe("allow");
+			expect(policy(`cp fixture.ts ${root}-backup/new.ts`)).toBe("allow");
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("argv-aware bash approval regressions", () => {
 	const patterns = [
 		{ match: "git push", approval: "prompt" },
@@ -633,7 +695,7 @@ describe("argv-aware bash approval regressions", () => {
 			});
 		});
 
-		it(`requires authoritative branch namespaces for every force form in ${mode}`, () => {
+		it(`keeps unconditional force gated and requires branch namespaces for conditional force in ${mode}`, () => {
 			withPushFixture((cwd, git) => {
 				const origin = path.join(cwd, "origin.git");
 				git(["clone", "--bare", "--no-hardlinks", cwd, origin]);
@@ -667,7 +729,9 @@ describe("argv-aware bash approval regressions", () => {
 				for (const args of forcedArguments) {
 					expect(resolveApproval(baseline, { command: `git push ${args}`, cwd }, mode).policy).toBe("prompt");
 					const qualified = args.replace(":deploy-candidate", ":refs/heads/deploy-candidate");
-					expect(resolveApproval(baseline, { command: `git push ${qualified}`, cwd }, mode).policy).toBe("allow");
+					const conditional = args.startsWith("--force-with-lease ") || args.startsWith("--force-if-includes ");
+					expect(resolveApproval(baseline, { command: `git push ${qualified}`, cwd }, mode).policy)
+						.toBe(conditional ? "allow" : "prompt");
 				}
 				git(["symbolic-ref", "HEAD", "refs/heads/feature/topic"]);
 				git(["config", "branch.feature/topic.merge", "refs/heads/deploy-candidate"]);

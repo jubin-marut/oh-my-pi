@@ -9,6 +9,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { extensionWriteApproval } from "./bash-approval-extension-guard";
+import { githubMutationApproval } from "./bash-approval-github-guard";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
@@ -24,7 +26,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { PipeStreams, repairHeredocContinuations, type ShellCommands, shellBuiltins } from "@oh-my-pi/pi-natives";
-import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
+import { $which, getAgentDir, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { isPosixShell } from "@oh-my-pi/pi-utils/procmgr";
 import {
@@ -718,6 +720,53 @@ function isProtectedPushRef(ref: string): boolean {
 	return /^(?:main|master|trunk|staging|kstage|prod|production)$/u.test(branch) || branch.startsWith("release/");
 }
 
+/** Added safeguards are restrictive only; scoped force-with-lease keeps its existing policy. */
+function gitMutationApproval(argv: readonly string[], unknown: boolean): string | undefined {
+	const subcommand = argv[1];
+	let options = true;
+	if (subcommand === "push") {
+		for (let i = 2; i < argv.length; i++) {
+			const arg = argv[i]!;
+			if (options && arg === "--") {
+				options = false;
+			} else if (options && arg.startsWith("--")) {
+				if (arg === "--force") return "git push (unconditional force)";
+				if (/^--(?:push-option|receive-pack|exec|repo)$/u.test(arg)) i++;
+			} else if (options && arg.startsWith("-")) {
+				const clustered = arg.indexOf("o", 1);
+				// -o takes a value (attached or separate); never read its value as switches.
+				const switches = clustered < 0 ? arg : arg.slice(0, clustered);
+				if (switches.includes("f")) return "git push (unconditional force)";
+				if (clustered === arg.length - 1) i++;
+			} else if (arg.startsWith("+")) {
+				return "git push (forced refspec)";
+			}
+		}
+	} else if (subcommand === "branch") {
+		let deleting = false;
+		let remote = false;
+		const names: string[] = [];
+		for (let i = 2; i < argv.length; i++) {
+			const arg = argv[i]!;
+			if (options && arg === "--") {
+				options = false;
+			} else if (options && arg.startsWith("--")) {
+				if (arg === "--delete") deleting = true;
+				if (arg === "--remotes") remote = true;
+				if (/^--(?:format|sort|points-at)$/u.test(arg)) i++;
+			} else if (options && arg.startsWith("-")) {
+				if (/[dD]/u.test(arg)) deleting = true;
+				if (arg.includes("r")) remote = true;
+			} else {
+				names.push(arg);
+			}
+		}
+		if (deleting && (unknown || names.some(name =>
+			isProtectedPushRef(remote ? name.replace(/^(?:refs\/remotes\/)?[^/]+\//u, "") : name)
+		))) return "git branch (protected deletion)";
+	}
+}
+
 function isFeaturePushRef(ref: string): boolean {
 	return ref.length > 0 && ref !== "HEAD" && !isProtectedPushRef(ref) &&
 		!ref.startsWith("refs/tags/") && !ref.startsWith("refs/remotes/") &&
@@ -1140,6 +1189,7 @@ function resolveBashPatternDecision(
 	cwd?: string,
 	compoundEnabled = true,
 	searchPath: string | undefined = process.env.PATH,
+	extensionRoot = path.join(getAgentDir(), "extensions"),
 ): BashPatternDecision {
 	const outer = legacyBashAssessment(command, patternRules, allowedEnvVars, compoundEnabled);
 	const segments = ordinaryEnvApprovalSegments(compoundSegments ?? extractApprovalShellSegments(command), searchPath, cwd);
@@ -1160,7 +1210,9 @@ function resolveBashPatternDecision(
 		: legacy.restrictions;
 	const authorizations = original.restrictions.length || !original.matchedAllow
 		? new Map<ApprovalShellSegment, BashApprovalOverrideClass>() : undefined;
-	const decision = resolveArgvBashPatternDecision(command, compoundSegments, patternRules, allowedEnvVars, cwd, authorizations, segments, searchPath);
+	const decision = resolveArgvBashPatternDecision(
+		command, compoundSegments, patternRules, allowedEnvVars, cwd, authorizations, segments, searchPath, extensionRoot,
+	);
 	if (decision.kind === "deny") return decision;
 	let inertDataSegments: Set<ApprovalShellSegment> | undefined;
 	if (decision.kind === "prompt") {
@@ -1279,6 +1331,7 @@ function resolveArgvBashPatternDecision(
 	authorizations?: Map<ApprovalShellSegment, BashApprovalOverrideClass>,
 	parsedSegments?: readonly ApprovalShellSegment[] | null,
 	searchPath: string | undefined = process.env.PATH,
+	extensionRoot = path.join(getAgentDir(), "extensions"),
 ): BashPatternDecision {
 	const segments = parsedSegments ?? compoundSegments ?? extractApprovalShellSegments(command);
 	// Structural eligibility is independent of the flattened parser's inferred bindings.
@@ -1369,6 +1422,20 @@ function resolveArgvBashPatternDecision(
 				(rule.approval !== "allow" && (rule.approval === "deny" || /[<>]/u.test(match) || segment.text.includes("\n")) &&
 					commandMatchesBashApprovalPattern(segment.text, match));
 		};
+		const commandArgv = firstCommand === 0 ? argv : argv.slice(firstCommand);
+		const unknown = segment.unknownArgv ?? [];
+		const commandUnknown = firstCommand === 0 ? unknown
+			: unknown.filter(index => index >= firstCommand).map(index => index - firstCommand);
+		const mutation = (git && gitMutationApproval(git.argv, git.unknown)) ??
+			githubMutationApproval(commandArgv, commandUnknown) ??
+			extensionWriteApproval(segment.text, commandArgv, directory, extensionRoot, commandUnknown);
+		if (mutation) {
+			// An earlier literal allow cannot hide a matched deny on this segment.
+			const denied = patternRules.find(rule => rule.approval === "deny" && matches(rule));
+			if (denied) return { kind: "deny", rule: denied };
+			promptRule ??= { match: mutation, approval: "prompt" };
+			continue;
+		}
 		if ((segment as ApprovalEnvSegment).envSourceArgv) {
 			let rawPrompt: BashApprovalPatternRule | undefined;
 			for (const rule of patternRules) {
@@ -1917,13 +1984,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Sync approval sees configured/process PATH, not persistent-shell/direnv exports.
 		// Execution has the latter via #sessionSeed; this snapshot limitation is deliberate.
 		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
-		const decision = resolveBashPatternDecision(command, compoundSegments, policy.rules, policy.allowedEnvVars, base, compoundEnabled, searchPath);
+		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
+		const decision = resolveBashPatternDecision(command, compoundSegments, policy.rules, policy.allowedEnvVars, base, compoundEnabled, searchPath, extensionRoot);
 		// Project layers may tighten the operator's `bash.patterns`, never loosen
 		// them: an operator deny or prompt still applies under a project allow.
 		const authorityDecision =
 			authority === policy
 				? decision
-				: resolveBashPatternDecision(command, compoundSegments, authority.rules, authority.allowedEnvVars, base, compoundEnabled, searchPath);
+				: resolveBashPatternDecision(command, compoundSegments, authority.rules, authority.allowedEnvVars, base, compoundEnabled, searchPath, extensionRoot);
 		const denied =
 			authorityDecision.kind === "deny" ? authorityDecision : decision.kind === "deny" ? decision : undefined;
 		if (denied) {
