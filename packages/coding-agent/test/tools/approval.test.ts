@@ -560,6 +560,33 @@ describe("six-guard review delta", () => {
 	});
 });
 
+describe("offline R1-R14 classifier contrasts", () => {
+	it.each([
+		["git -C /tmp/synthetic-approval-review branch --delete -- refs/heads/release/topic", "prompt"],
+		["git -C /tmp/synthetic-approval-review branch --list release/topic", "allow"],
+	] as const)("applies the protected local deletion rule after Git's directory option: %s", (command, policy) => {
+		const bash = createBashTool({ "bash.patterns": [{ match: "git *", approval: "allow" }] });
+		const observed = resolveApproval(bash, { command }, "yolo");
+		expect(observed.policy).toBe(policy);
+		if (policy === "prompt") expect(observed.reason).toContain("protected deletion");
+	});
+
+	it.each([
+		["wc -l .fixture-agent/extensions/a.ts", "allow"],
+		["rg needle .fixture-agent/extensions", "allow"],
+		["readlink .fixture-agent/extensions/a.ts", "allow"],
+		["wc -l .fixture-agent/extensions/a.ts > .fixture-agent/extensions/count", "prompt"],
+	] as const)("distinguishes a managed-tree input from an output: %s", (command, policy) => {
+		const cwd = path.join("/tmp", "synthetic-approval-review");
+		const bash = createBashTool({ "bash.patterns": [
+			...["wc *", "rg *", "readlink *"].map(match => ({ match, approval: "allow" })),
+		] }, "/bin/bash", {}, path.join(cwd, ".fixture-agent"));
+		const observed = resolveApproval(bash, { command, cwd }, "yolo");
+		expect(observed.policy).toBe(policy);
+		if (policy === "prompt") expect(observed.reason).toContain("managed extension directory");
+	});
+});
+
 describe("argv-aware bash approval regressions", () => {
 	const patterns = [
 		{ match: "git push", approval: "prompt" },
