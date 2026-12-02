@@ -89,7 +89,7 @@ function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start:
 
 function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start: number): string | undefined {
 	let method: string | undefined;
-	let fields = false;
+	let implicitBody = false;
 	let ambiguous = false;
 	let terminated = false;
 	for (let index = start; index < argv.length; index++) {
@@ -114,7 +114,7 @@ function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start
 				if (dynamic.has(valueIndex) || !value) ambiguous = true;
 				else method = value;
 			}
-			if (name === "field" || name === "raw-field") fields = true;
+			if (name === "field" || name === "raw-field" || name === "input") implicitBody = true;
 			continue;
 		}
 		// pflag short options cluster until an option consumes the remaining
@@ -139,11 +139,11 @@ function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start
 				if (dynamic.has(valueIndex) || !value) ambiguous = true;
 				else method = value;
 			}
-			if (name === "field" || name === "raw-field") fields = true;
+			if (name === "field" || name === "raw-field") implicitBody = true;
 			break;
 		}
 	}
 	if (ambiguous) return AMBIGUOUS_REASON;
 	if (method !== undefined) return Object.hasOwn(READ_METHODS, method) ? undefined : MUTATION_REASON;
-	return fields ? MUTATION_REASON : undefined;
+	return implicitBody ? MUTATION_REASON : undefined;
 }

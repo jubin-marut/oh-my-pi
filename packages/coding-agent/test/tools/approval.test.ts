@@ -524,6 +524,42 @@ describe("offline six-guard candidate", () => {
 	});
 });
 
+describe("six-guard review delta", () => {
+	it.each([
+		["gh api repos/example/example --input fixture.json", "prompt"],
+		["ghx run example -- api --input=fixture.json repos/example/example", "prompt"],
+		["gh api --input - --method GET repos/example/example", "allow"],
+		["gh api repos/example/example -- --input", "allow"],
+	] as const)("classifies an input body from argv: %s", (command, policy) => {
+		const bash = createBashTool({ "bash.patterns": [
+			{ match: "gh *", approval: "allow" },
+			{ match: "ghx *", approval: "allow" },
+		] });
+		expect(resolveApproval(bash, { command }, "yolo").policy).toBe(policy);
+	});
+
+	it.each([
+		["rm -r .fixture-agent", "prompt"],
+		["rm -fR -- .fixture-agent", "prompt"],
+		["rm --recursive .fixture-agent", "prompt"],
+		["mv .fixture-agent elsewhere", "prompt"],
+		["rm -- .fixture-agent", "allow"],
+		["rm -- -r .fixture-agent", "allow"],
+		["rm -r .fixture-agent-backup", "allow"],
+		["mv fixture.txt .fixture-agent", "allow"],
+		["cp -R .fixture-agent elsewhere", "allow"],
+		["ls .fixture-agent", "allow"],
+	] as const)("restricts only modeled tree effects on enclosing paths: %s", (command, policy) => {
+		const cwd = path.join("/tmp", "synthetic-approval-review");
+		const bash = createBashTool({ "bash.patterns": [
+			...["rm *", "mv *", "cp *", "ls *"].map(match => ({ match, approval: "allow" })),
+		] }, "/bin/bash", {}, path.join(cwd, ".fixture-agent"));
+		const observed = resolveApproval(bash, { command, cwd }, "yolo");
+		expect(observed.policy).toBe(policy);
+		if (policy === "prompt") expect(observed.reason).toContain("managed extension directory");
+	});
+});
+
 describe("argv-aware bash approval regressions", () => {
 	const patterns = [
 		{ match: "git push", approval: "prompt" },

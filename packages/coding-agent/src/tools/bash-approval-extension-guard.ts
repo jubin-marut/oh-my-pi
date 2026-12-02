@@ -132,6 +132,10 @@ function inside(candidate: string, root: string): boolean {
 	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
+function affectsManagedPath(candidate: string, root: string, coversTree: boolean): boolean {
+	return inside(candidate, root) || (coversTree && inside(root, candidate));
+}
+
 /** Restrictive evidence only: undefined never authorizes a command. No shell code is executed. */
 export function extensionWriteApproval(
 	text: string,
@@ -152,19 +156,19 @@ export function extensionWriteApproval(
 		command === "sed" || command === "perl" || command === "dd";
 	if (!knownMutator && !text.includes(">")) return undefined;
 	let root: string | undefined;
-	const destination = (value: string, uncertain = false, expandTilde = true): string | undefined => {
+	const destination = (value: string, uncertain = false, expandTilde = true, coversTree = false): string | undefined => {
 		if (uncertain || !value) return UNKNOWN_REASON;
 		let expanded = value;
 		if (expandTilde && (expanded === "~" || expanded.startsWith("~/"))) expanded = `${os.homedir()}/${expanded.slice(2)}`;
 		else if (expandTilde && expanded.startsWith("~")) return UNKNOWN_REASON;
 		if (!path.isAbsolute(expanded) && !cwd) return UNKNOWN_REASON;
 		const absolute = path.isAbsolute(expanded) ? expanded : `${cwd}/${expanded}`;
-		if (inside(absolute, extensionRoot)) return WRITE_REASON;
+		if (affectsManagedPath(absolute, extensionRoot, coversTree)) return WRITE_REASON;
 		root ??= canonicalPath(extensionRoot);
 		if (!root) return UNKNOWN_REASON;
 		const canonical = canonicalPath(absolute);
 		if (!canonical) return UNKNOWN_REASON;
-		return inside(canonical, root) ? WRITE_REASON : undefined;
+		return affectsManagedPath(canonical, root, coversTree) ? WRITE_REASON : undefined;
 	};
 	const parsed = shellWords(text);
 	for (const redirect of parsed.redirects) {
@@ -198,10 +202,12 @@ export function extensionWriteApproval(
 	let inPlace = false;
 	let hasScript = false;
 	let unknownOption = false;
+	let recursiveRemoval = false;
 	for (let i = commandIndex + 1; i < argv.length; i++) {
 		const arg = argv[i]!;
 		if (options && arg === "--") { options = false; continue; }
 		if (options && arg.startsWith("-") && arg !== "-") {
+			if (command === "rm" && /^(?:--recursive|-[^-]*[rR][^-]*)$/u.test(arg)) recursiveRemoval = true;
 			if ((command === "sed" || command === "perl") && (arg === "--in-place" || arg.startsWith("--in-place=") || /^-[npsEr]*i/u.test(arg))) {
 				inPlace = true;
 				continue;
@@ -252,8 +258,13 @@ export function extensionWriteApproval(
 	if ((command === "sed" || command === "perl") && !inPlace) return undefined;
 	if (unknownOption) return UNKNOWN_REASON;
 	if (command === "mv") {
-		// Unlike cp, moving also removes its sources.
-		for (const operand of operands) { const reason = destination(operand); if (reason) return reason; }
+		// Moving removes the source tree; merely naming an enclosing directory
+		// as the destination does not relocate that directory.
+		const sourceCount = targetDirectory === undefined ? operands.length - 1 : operands.length;
+		for (let i = 0; i < sourceCount; i++) {
+			const reason = destination(operands[i]!, false, true, true);
+			if (reason) return reason;
+		}
 	}
 	if (targetDirectory !== undefined) return destination(targetDirectory);
 	if (LAST_OPERAND[command]) {
@@ -267,7 +278,7 @@ export function extensionWriteApproval(
 	}
 	if ((command === "chmod" || command === "chown" || command === "chgrp") && !argv.some(arg => arg === "--reference" || arg.startsWith("--reference="))) operands.shift();
 	for (const operand of operands) {
-		const reason = destination(operand);
+		const reason = destination(operand, false, true, recursiveRemoval);
 		if (reason) return reason;
 	}
 	return undefined;
