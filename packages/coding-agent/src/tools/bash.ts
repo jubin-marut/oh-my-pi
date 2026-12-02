@@ -43,6 +43,7 @@ import {
 } from "../async";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { BashRunAccess } from "./bash-access";
+import { evaluateSemanticBashGuards } from "./bash-approval-guards";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
@@ -890,9 +891,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// its own approval when it runs; the line itself only reads.
 		if (isToolCommandLine(command, toolCommands)) return "read";
 		const { session: policy, authority } = this.#patternPolicies();
-		// Without `bash.patterns` rules the native analysis only feeds critical-command prompts,
-		// which a caller that cannot prompt (yolo, tier-only reads) never shows.
-		if (query?.prompts === false && policy.rules.length === 0 && authority.rules.length === 0) {
+		if (query?.prompts === false && policy.rules.length === 0 && authority.rules.length === 0 && !this.session.cwd) {
 			return "exec";
 		}
 		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
@@ -938,9 +937,63 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Blocked by bash pattern: ${denied.rule.match}`,
 			};
 		}
+		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
+		const criticalCommand =
+			command !== "" &&
+			CRITICAL_BASH_PATTERNS.some(
+				pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
+			);
 		const prompted =
 			authorityDecision.kind === "prompt" ? authorityDecision : decision.kind === "prompt" ? decision : undefined;
-		if (prompted) {
+		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
+		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
+		const effectiveEnvVars = authority === policy ? policy.allowedEnvVars : authority.allowedEnvVars;
+		const semantic = evaluateSemanticBashGuards({
+			command,
+			analysis,
+			allowedEnvVars: effectiveEnvVars,
+			cwd: this.session.cwd,
+			searchPath,
+			extensionRoot,
+			baseKind: prompted ? "prompt" : decision.kind,
+			basePromptMatch: prompted?.rule.match,
+			matchesPattern: commandMatchesBashApprovalPattern,
+		});
+		if (semantic.kind === "prompt") {
+			// An earlier literal allow cannot hide a matching deny rule on a guarded mutation.
+			const restrictionSegments = analysis?.valid
+				? restrictionSegmentsFor(command, analysis.restrictionSegments, analysis.restrictionIncomplete)
+				: fallbackBashRestrictionSegments(command);
+			const allRestrictionSegments =
+				extraRestrictionSegments.length > 0
+					? [...restrictionSegments, ...extraRestrictionSegments]
+					: restrictionSegments;
+			const allRules = authority === policy ? policy.rules : [...authority.rules, ...policy.rules];
+			const matchedDeny = allRules.find(
+				rule =>
+					rule.approval === "deny" &&
+					commandSegmentMatchesBashApprovalPattern(command, rule.match, allRestrictionSegments),
+			);
+			if (matchedDeny) {
+				return {
+					tier: "exec",
+					override: true,
+					policy: "deny",
+					reason: `Blocked by bash pattern: ${matchedDeny.match}`,
+				};
+			}
+			if (criticalCommand) {
+				return { tier: "exec", override: true, reason: "Critical pattern detected" };
+			}
+			const reasonMatch = prompted?.rule.match ?? semantic.reason;
+			return {
+				tier: "exec",
+				override: true,
+				policy: "prompt",
+				reason: `Prompt required by bash pattern: ${reasonMatch}`,
+			};
+		}
+		if (prompted && semantic.kind !== "allow") {
 			return {
 				tier: "exec",
 				override: true,
@@ -948,12 +1001,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
 			};
 		}
-		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
-		const criticalCommand =
-			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
-			);
+		if (semantic.kind === "allow") return { tier: "write", policy: "allow" };
 		if (!compoundSegments && criticalCommand) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
