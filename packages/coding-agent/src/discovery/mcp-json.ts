@@ -28,6 +28,7 @@ interface MCPConfigFile {
 			timeout?: number;
 			requestIdFormat?: "string" | "number";
 			instructions?: boolean;
+			stateful?: boolean;
 			command?: string;
 			args?: string[];
 			env?: Record<string, string>;
@@ -101,12 +102,21 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 				});
 			}
 
+			const stateful = typeof serverConfig.stateful === "boolean" ? serverConfig.stateful : undefined;
+			if (stateful === undefined && serverConfig.stateful !== undefined) {
+				logger.warn("MCP server has invalid 'stateful' value, ignoring", {
+					name,
+					value: serverConfig.stateful,
+				});
+			}
+
 			const server: MCPServer = {
 				name,
 				enabled,
 				timeout,
 				requestIdFormat,
 				instructions,
+				stateful,
 				command: serverConfig.command,
 				args: serverConfig.args,
 				env: serverConfig.env,

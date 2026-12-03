@@ -131,6 +131,11 @@
           "default": true,
           "description": "Include server-provided instructions in the system prompt. Set false to omit them without disabling the server or its tools. OMP-specific: supported by native config, standalone mcp.json/.mcp.json, and OMP extension packages; imported tool configs ignore it."
         },
+        "stateful": {
+          "type": "boolean",
+          "default": false,
+          "description": "Mark this server as holding per-session process state (such as a durable role lease). When true, OMP connects eagerly on startup/resume bypassing cached discovery, never idle-stops the server while the session is live (even on MCP 2026-07-28), isolates each session into its own process, and stops it immediately when the session closes. OMP-specific: supported by native config, standalone mcp.json/.mcp.json, and OMP extension packages."
+        },
         "auth": {
           "$ref": "#/$defs/authConfig"
         },
@@ -153,6 +158,7 @@
             "timeout": {},
             "requestIdFormat": {},
             "instructions": {},
+            "stateful": {},
             "auth": {},
             "oauth": {},
             "type": {
@@ -201,6 +207,7 @@
             "timeout": {},
             "requestIdFormat": {},
             "instructions": {},
+            "stateful": {},
             "auth": {},
             "oauth": {},
             "type": {
@@ -238,6 +245,7 @@
             "timeout": {},
             "requestIdFormat": {},
             "instructions": {},
+            "stateful": {},
             "auth": {},
             "oauth": {},
             "type": {

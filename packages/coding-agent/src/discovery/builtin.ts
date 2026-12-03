@@ -195,12 +195,20 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 				);
 			}
 
+			const stateful = typeof serverConfig.stateful === "boolean" ? serverConfig.stateful : undefined;
+			if (stateful === undefined && serverConfig.stateful != null) {
+				logger.warn(
+					`MCP server "${serverName}": invalid stateful ${JSON.stringify(serverConfig.stateful)}, ignoring`,
+				);
+			}
+
 			result.push({
 				name: serverName,
 				enabled,
 				timeout,
 				requestIdFormat,
 				instructions,
+				stateful,
 				command: serverConfig.command as string | undefined,
 				args: serverConfig.args as string[] | undefined,
 				env: serverConfig.env as Record<string, string> | undefined,

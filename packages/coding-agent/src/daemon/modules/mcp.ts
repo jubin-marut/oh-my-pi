@@ -37,6 +37,7 @@ const StdioSpec = type({
 	spawnEnv: "Record<string, string>",
 	timeoutMs: "number",
 	"requestIdFormat?": "'string' | 'number'",
+	"stateful?": "boolean",
 });
 const RemoteSpec = type({
 	transport: "'http' | 'sse'",
@@ -45,6 +46,7 @@ const RemoteSpec = type({
 	timeoutMs: "number",
 	"headerPolicy?": "'origin-locked'",
 	"requestIdFormat?": "'string' | 'number'",
+	"stateful?": "boolean",
 });
 const PeerState = type({
 	child: { pid: "number", startedAt: "number", stdin: "number", stdout: "number", stderr: "number" },

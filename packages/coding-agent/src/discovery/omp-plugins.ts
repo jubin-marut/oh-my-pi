@@ -240,6 +240,7 @@ interface RawMcpServer {
 	timeout?: number;
 	requestIdFormat?: unknown;
 	instructions?: unknown;
+	stateful?: unknown;
 	command?: string;
 	args?: string[];
 	env?: Record<string, string>;
@@ -306,12 +307,19 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 					`[omp-plugins] MCP server "${serverName}" in ${mcpPath}: invalid instructions ${JSON.stringify(cfg.instructions)}, ignoring`,
 				);
 			}
+			const stateful = typeof cfg.stateful === "boolean" ? cfg.stateful : undefined;
+			if (stateful === undefined && cfg.stateful != null) {
+				logger.warn(
+					`[omp-plugins] MCP server "${serverName}" in ${mcpPath}: invalid stateful ${JSON.stringify(cfg.stateful)}, ignoring`,
+				);
+			}
 			items.push({
 				name: serverName,
 				...(cfg.enabled !== undefined && { enabled: cfg.enabled }),
 				...(cfg.timeout !== undefined && { timeout: cfg.timeout }),
 				...(requestIdFormat !== undefined && { requestIdFormat }),
 				...(instructions !== undefined && { instructions }),
+				...(stateful !== undefined && { stateful }),
 				...(rooted.command !== undefined && { command: rooted.command }),
 				...(cfg.args !== undefined && { args: cfg.args }),
 				...(cfg.env !== undefined && { env: cfg.env }),

@@ -45,6 +45,8 @@ interface McpSpecBase {
 	requestIdFormat?: MCPRequestIdFormat;
 	/** Bound in milliseconds on host-side start, probe and handshake steps; 0 disables it. */
 	timeoutMs: number;
+	/** Hold a dedicated, non-idle-stopped upstream per session even on MCP 2026-07-28. */
+	stateful?: boolean;
 }
 
 /** A subprocess server, fully resolved: nothing is looked up in the host's own environment. */
@@ -164,19 +166,20 @@ export function mcpPublicIdentity(spec: McpServerSpec): string {
  */
 export function mcpUnitKey(spec: McpServerSpec, era: McpEra, instance: string): string {
 	const identity = mcpIdentity(spec);
+	if (spec.stateful) return `${identity}#stateful#${era}#${instance}`;
 	return era === "modern" ? identity : `${identity}#${instance}`;
 }
 
 /**
  * Lifetime policy of a unit. `idleMs` is how long an unleased modern unit
- * lingers for the next session; a handshake-era unit stops with its last
- * lease, since nothing else can adopt the session inside it. Subprocess units
- * cross a daemon re-exec with their pipes; remote units hold nothing to keep.
+ * lingers for the next session; a handshake-era or explicitly stateful unit
+ * stops with its last lease, since nothing else can adopt the session inside it.
+ * Subprocess units cross a daemon re-exec with their pipes; remote units hold nothing to keep.
  */
 export function mcpUnitPolicy(spec: McpServerSpec, era: McpEra, idleMs: number): UnitPolicy {
 	return {
 		hold: "leases",
-		idleMs: era === "legacy" ? 0 : idleMs,
+		idleMs: era === "legacy" || spec.stateful ? 0 : idleMs,
 		onIdle: "stop",
 		restart: "no",
 		survive: spec.transport === "stdio" ? "exec" : "none",
