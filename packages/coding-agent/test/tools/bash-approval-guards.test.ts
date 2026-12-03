@@ -134,6 +134,20 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		expect(resolveApproval(bash, { command: 'git -C "$REPO" worktree prune' }, "yolo").policy).toBe("allow");
 		expect(resolveApproval(bash, { command: 'git -C "$r" worktree remove foo' }, "yolo").policy).toBe("prompt");
 	});
+	it("allows git -C <dir> push -u origin <feature> under git -* push * rule, while still prompting git -c push", () => {
+		withGitRepo(cwd => {
+			const bash = createBashTool(
+				{ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] },
+				{ cwd },
+			);
+			expect(resolveApproval(bash, { command: `git -C ${cwd} push -u origin feature/topic` }, "yolo").policy).toBe(
+				"allow",
+			);
+			expect(
+				resolveApproval(bash, { command: "git -c user.name=x push -u origin feature/topic" }, "yolo").policy,
+			).toBe("prompt");
+		});
+	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
 		withGitRepo((cwd, git) => {
