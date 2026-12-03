@@ -203,6 +203,31 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("prompt");
 		});
 	});
+	it("resolves literal WT=/path assignments for git -C \"$WT\" push origin <feature>, while still prompting dynamic WT", () => {
+		withGitRepo(cwd => {
+			const bash = createBashTool(
+				{
+					"bash.allowCompoundCommands": true,
+					"bash.patterns": [{ match: "git -* push *", approval: "prompt" }],
+				},
+				{ cwd },
+			);
+			expect(
+				resolveApproval(
+					bash,
+					{ command: `WT=${cwd}\ngit -C "$WT" push -u origin feature/topic` },
+					"yolo",
+				).policy,
+			).toBe("allow");
+			expect(
+				resolveApproval(
+					bash,
+					{ command: 'WT=$(pwd)\ngit -C "$WT" push -u origin feature/topic' },
+					"yolo",
+				).policy,
+			).toBe("prompt");
+		});
+	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
 		withGitRepo((cwd, git) => {
