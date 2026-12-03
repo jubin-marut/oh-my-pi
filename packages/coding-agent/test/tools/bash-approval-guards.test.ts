@@ -175,6 +175,34 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("prompt");
 		});
 	});
+	it("allows proven feature push chained with non-git commands under broad git push * rules, while still prompting protected pushes", () => {
+		withGitRepo(cwd => {
+			const bash = createBashTool(
+				{
+					"bash.allowCompoundCommands": true,
+					"bash.patterns": [
+						{ match: "git push *", approval: "prompt" },
+						{ match: "git -* push *", approval: "prompt" },
+					],
+				},
+				{ cwd },
+			);
+			expect(
+				resolveApproval(
+					bash,
+					{ command: `cd ${cwd} && echo ok && git push -u origin feature/topic` },
+					"yolo",
+				).policy,
+			).toBe("allow");
+			expect(
+				resolveApproval(
+					bash,
+					{ command: `cd ${cwd} && echo ok && git push origin main` },
+					"yolo",
+				).policy,
+			).toBe("prompt");
+		});
+	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
 		withGitRepo((cwd, git) => {

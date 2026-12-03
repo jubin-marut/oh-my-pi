@@ -722,7 +722,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	const readOnlyGitSpellings: string[] = [];
 	let nonCdUnits = 0;
 	let allUnitsSafe = true;
-
+	let gitPushCount = 0;
+	let allGitPushesSafe = true;
 	for (const unit of units) {
 		const { argv, assignNames, unknown, directory, strictlyLiteral } = unit;
 		if (argv.length === 0) continue;
@@ -772,8 +773,10 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		const semanticEligible = strictlyLiteral && !sawNonLiteralChain && cleanEnv;
 
 		if (sub === "push") {
+			gitPushCount++;
 			const pushAssessment = assessFeaturePush(git);
 			if (pushAssessment === "prompt" || hasProtectedEnv) {
+				allGitPushesSafe = false;
 				if (
 					enforceOnUnmatched ||
 					hasProtectedEnv ||
@@ -784,10 +787,11 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 				allUnitsSafe = false;
 				continue;
 			}
-			if (semanticEligible && pushAssessment === "safe") {
+			if (strictlyLiteral && cleanEnv && pushAssessment === "safe") {
 				safeKinds.add("push");
 				continue;
 			}
+			allGitPushesSafe = false;
 			const positional = git.argv.slice(2).filter(arg => !arg.startsWith("-"));
 			if (
 				enforceOnUnmatched &&
@@ -830,9 +834,12 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		allUnitsSafe = false;
 	}
 
-	if (input.baseKind === "prompt" && input.basePromptMatch && allUnitsSafe && nonCdUnits > 0) {
+	if (input.baseKind === "prompt" && input.basePromptMatch && nonCdUnits > 0) {
 		const promptMatch = input.basePromptMatch;
-		if (safeKinds.size === 1) {
+		if (gitPushCount > 0 && allGitPushesSafe && isBroadGitPromptRule(promptMatch, "push")) {
+			return { kind: "allow" };
+		}
+		if (allUnitsSafe && safeKinds.size === 1) {
 			const [only] = safeKinds;
 			if (only === "config" || only === "push" || only === "worktree") {
 				if (isBroadGitPromptRule(promptMatch, only)) return { kind: "allow" };
@@ -842,6 +849,5 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			}
 		}
 	}
-
 	return { kind: "none" };
 }
