@@ -420,7 +420,20 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 			) {
 				return false;
 			}
-		} else if (branch === undefined) return false;
+		} else if (branch === undefined) {
+			if (
+				!destination.startsWith("refs/heads/") ||
+				!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(source) ||
+				!approvalGitRefAbsent(git, `refs/heads/${source}`) ||
+				approvalGitOutput(
+					git,
+					["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${source}^{commit}`],
+					true,
+				) !== source
+			) {
+				return false;
+			}
+		}
 		if (!approvalGitRefAbsent(git, `refs/tags/${name}`)) return false;
 		if (target !== name && !approvalGitRefAbsent(git, `refs/tags/${target}`)) return false;
 		return approvalGitOutput(git, ["check-ref-format", `refs/heads/${target}`]) !== undefined;
