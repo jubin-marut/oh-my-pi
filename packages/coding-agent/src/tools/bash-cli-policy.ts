@@ -1,0 +1,199 @@
+import * as path from "node:path";
+import type { BashCliPolicies, BashCliPolicy, BashCliSubcommandPolicy } from "../exec/settings";
+
+export interface ArgvCommandUnit {
+	argv: readonly string[];
+	unknown: readonly number[];
+}
+
+export type CliPolicyVerdict =
+	| { kind: "none" }
+	| { kind: "allow" }
+	| { kind: "prompt"; reason: string }
+	| { kind: "deny"; reason: string };
+
+const WRAPPERS: Record<string, true> = { command: true, nohup: true };
+
+function unwrapArgv(argv: readonly string[], unknown: ReadonlySet<number>): { start: number; cli: string } | undefined {
+	let i = 0;
+	while (i < argv.length) {
+		if (unknown.has(i)) return undefined;
+		const base = path.basename(argv[i]!);
+		if (WRAPPERS[base]) {
+			i++;
+			if (base === "command" && argv[i] === "-p" && !unknown.has(i)) i++;
+			if (argv[i] === "--" && !unknown.has(i)) i++;
+			continue;
+		}
+		return { start: i, cli: base };
+	}
+	return undefined;
+}
+
+function matchesFlag(token: string, flag: string): boolean {
+	if (token === flag) return true;
+	if (flag.startsWith("--") && token.startsWith(`${flag}=`)) return true;
+	if (flag.length === 2 && flag.startsWith("-") && !flag.startsWith("--") && token.startsWith(flag)) return true;
+	return false;
+}
+
+function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPolicyVerdict {
+	const unknown = new Set(unit.unknown);
+	const unwrapped = unwrapArgv(unit.argv, unknown);
+	if (!unwrapped) return { kind: "none" };
+
+	const policy: BashCliPolicy | undefined = policies[unwrapped.cli];
+	if (!policy || !policy.subcommands) return { kind: "none" };
+
+	const { argv } = unit;
+	const promptGlobalFlags = policy.promptGlobalFlags ?? [];
+	const globalValueFlags = policy.globalValueFlags ?? [];
+	const globalBoolFlags = policy.globalBoolFlags ?? [];
+
+	let i = unwrapped.start + 1;
+	while (i < argv.length) {
+		const token = argv[i]!;
+		if (token === "--") {
+			i++;
+			break;
+		}
+		if (!token.startsWith("-") || token === "-") break;
+
+		if (unknown.has(i)) {
+			return { kind: "prompt", reason: `${unwrapped.cli} (uncertain global flag)` };
+		}
+
+		for (const pf of promptGlobalFlags) {
+			if (matchesFlag(token, pf)) {
+				return { kind: "prompt", reason: `${unwrapped.cli} (${pf} requires approval)` };
+			}
+		}
+
+		const matchedValue = globalValueFlags.find(vf => matchesFlag(token, vf));
+		if (matchedValue) {
+			// `--flag=value` or attached short flag `-C/path` consumes 1 token; separate value consumes 2.
+			const attached = token.includes("=") || (matchedValue.length === 2 && token.length > 2);
+			i += attached ? 1 : 2;
+			continue;
+		}
+
+		if (globalBoolFlags.some(bf => token === bf)) {
+			i++;
+			continue;
+		}
+
+		// Unknown global flag before subcommand: stop flag scan so we don't misclassify.
+		break;
+	}
+
+	if (i >= argv.length) return { kind: "none" };
+	if (unknown.has(i)) {
+		return { kind: "prompt", reason: `${unwrapped.cli} (uncertain subcommand)` };
+	}
+
+	const subcommand = argv[i]!;
+	const subPolicy: BashCliSubcommandPolicy | undefined = policy.subcommands[subcommand];
+	if (!subPolicy) return { kind: "none" };
+
+	const restStart = i + 1;
+	const allowVerbs = subPolicy.allow ?? [];
+	const allowFlags = subPolicy.allowFlags ?? [];
+	const promptFlags = subPolicy.promptFlags ?? [];
+
+	// Check explicit promptFlags anywhere in the subcommand's arguments first (e.g. --allow-write).
+	for (let j = restStart; j < argv.length; j++) {
+		const tok = argv[j]!;
+		if (tok === "--") break;
+		if (promptFlags.some(pf => matchesFlag(tok, pf))) {
+			return { kind: "prompt", reason: `${unwrapped.cli} ${subcommand} (${tok} requires approval)` };
+		}
+	}
+
+	// Check allowVerbs against the first positional (non-flag) argument after the subcommand.
+	if (allowVerbs.length > 0) {
+		let verbIdx = -1;
+		for (let j = restStart; j < argv.length; j++) {
+			const tok = argv[j]!;
+			if (tok === "--") {
+				verbIdx = j + 1 < argv.length ? j + 1 : -1;
+				break;
+			}
+			if (!tok.startsWith("-")) {
+				verbIdx = j;
+				break;
+			}
+		}
+		if (verbIdx !== -1) {
+			if (unknown.has(verbIdx)) {
+				return { kind: "prompt", reason: `${unwrapped.cli} ${subcommand} (uncertain arguments)` };
+			}
+			if (allowVerbs.includes(argv[verbIdx]!)) {
+				return { kind: "allow" };
+			}
+		}
+	}
+
+	// Check allowFlags (e.g. git config --get / --list) when at least one allowFlag is present.
+	if (allowFlags.length > 0) {
+		let sawAllowFlag = false;
+		let sawUnknownFlag = false;
+		for (let j = restStart; j < argv.length; j++) {
+			const tok = argv[j]!;
+			if (tok === "--") break;
+			if (!tok.startsWith("-")) continue;
+			if (unknown.has(j)) {
+				sawUnknownFlag = true;
+				break;
+			}
+			if (allowFlags.some(af => matchesFlag(tok, af))) {
+				sawAllowFlag = true;
+			}
+		}
+		if (sawAllowFlag && !sawUnknownFlag) {
+			return { kind: "allow" };
+		}
+	}
+
+	const fallback = subPolicy.default ?? "prompt";
+	if (fallback === "deny") return { kind: "deny", reason: `${unwrapped.cli} ${subcommand} is denied by cliPolicies` };
+	if (fallback === "allow") return { kind: "allow" };
+	return { kind: "prompt", reason: `${unwrapped.cli} ${subcommand} requires approval` };
+}
+
+/**
+ * Evaluates declarative argv-level CLI policies (`bash.cliPolicies`) across all parsed
+ * command units in a shell command.
+ *
+ * Precedence across units: `deny` > `prompt` > `allow` (only when every unit matched `allow`) > `none`.
+ */
+export function evaluateBashCliPolicies(
+	units: readonly ArgvCommandUnit[],
+	policies: BashCliPolicies | undefined,
+): CliPolicyVerdict {
+	if (!policies || Object.keys(policies).length === 0 || units.length === 0) {
+		return { kind: "none" };
+	}
+
+	let promptVerdict: { kind: "prompt"; reason: string } | undefined;
+	let allAllowed = true;
+	let matchedAny = false;
+
+	for (const unit of units) {
+		if (unit.argv.length === 0) continue;
+		const verdict = evaluateUnit(unit, policies);
+		if (verdict.kind === "deny") return verdict;
+		if (verdict.kind === "prompt") {
+			promptVerdict ??= verdict;
+			allAllowed = false;
+			matchedAny = true;
+		} else if (verdict.kind === "allow") {
+			matchedAny = true;
+		} else {
+			allAllowed = false;
+		}
+	}
+
+	if (promptVerdict) return promptVerdict;
+	if (matchedAny && allAllowed) return { kind: "allow" };
+	return { kind: "none" };
+}

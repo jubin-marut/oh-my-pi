@@ -118,6 +118,7 @@ import {
 	cfgBashDirenvLoadTimeoutMs,
 	cfgBashGitGuard,
 	cfgBashPatterns,
+	cfgBashCliPolicies,
 } from "../exec/settings";
 import { cfgDisplayShellVisualization } from "../modes/settings";
 import { cfgWorktreeClone, ovnfsCommand } from "../task/settings";
@@ -958,8 +959,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			extensionRoot,
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,
+			cliPolicies: cfgBashCliPolicies.get(this.session.settings),
 			matchesPattern: commandMatchesBashApprovalPattern,
 		});
+		if (semantic.kind === "deny") {
+			return {
+				tier: "exec",
+				override: true,
+				policy: "deny",
+				reason: semantic.reason,
+			};
+		}
 		if (semantic.kind === "prompt") {
 			// An earlier literal allow cannot hide a matching deny rule on a guarded mutation.
 			const restrictionSegments = analysis?.valid
