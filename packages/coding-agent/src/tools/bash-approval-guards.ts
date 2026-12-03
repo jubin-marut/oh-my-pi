@@ -366,6 +366,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	const positional: string[] = [];
 	let options = true;
 	let forced = false;
+	let deleting = false;
 	let semantic = true;
 	let unsupported = false;
 	for (const arg of git.argv.slice(2)) {
@@ -381,6 +382,8 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 			} else if (/^(?:--force|--force-if-includes|-[uqvf]*f[uqvf]*)$/u.test(arg)) {
 				forced = true;
 				semantic = false;
+			} else if (/^(?:--delete|-d)$/u.test(arg)) {
+				deleting = true;
 			} else if (!/^(?:-[uqv]+|--set-upstream|--quiet|--verbose|--porcelain|--dry-run|--atomic)$/u.test(arg)) {
 				unsupported = true;
 				semantic = false;
@@ -390,6 +393,13 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	if (unsupported) return forced || positional.some(arg => arg.startsWith("+")) ? "prompt" : "plain-policy";
 	const remote = positional.shift();
 	if (remote !== undefined && remote !== "origin") return "prompt";
+	if (deleting) {
+		if (remote !== "origin" || positional.length === 0 || forced) return "prompt";
+		for (const ref of positional) {
+			if (isProtectedPushRef(ref) || !isFeaturePushRef(ref)) return "prompt";
+		}
+		return semantic ? "safe" : "plain-policy";
+	}
 	const sourceBranch = (source: string): string | undefined => {
 		if (source === "HEAD") return currentBranch;
 		const name = source.replace(/^refs\/heads\//u, "");
