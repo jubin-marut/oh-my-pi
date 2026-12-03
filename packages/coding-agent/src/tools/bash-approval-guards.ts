@@ -549,19 +549,19 @@ function extractCommandUnits(
 	initialDir: ApprovalDirectory,
 ): { units: CommandUnit[]; sawNonLiteralChain: boolean } {
 	const units: CommandUnit[] = [];
-	if (analysis?.valid && analysis.single && !analysis.hasComment && !analysis.hasControlChars) {
+	if (analysis?.valid && analysis.single && !analysis.hasComment) {
 		const simple = analysis.single;
 		units.push({
 			text: simple.text,
 			argv: simple.argv,
 			assignNames: simple.assignNames,
 			unknown: detectUnknownArgvIndices(simple),
-			strictlyLiteral: simple.strictlyLiteral,
+			strictlyLiteral: simple.strictlyLiteral && !analysis.hasControlChars,
 			directory: initialDir,
 		});
 		return { units, sawNonLiteralChain: false };
 	}
-	if (analysis?.valid && analysis.andChain && !analysis.hasComment && !analysis.hasControlChars) {
+	if (analysis?.valid && analysis.andChain && !analysis.hasComment) {
 		let dir = initialDir;
 		let sawNonLiteralChain = false;
 		for (const clause of analysis.andChain) {
@@ -672,14 +672,9 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	// Always run extension redirect detection on the full raw command for non-simple forms
 	// (where Rust `analyzeBashApproval` leaves `single` undefined due to redirections).
 	if (!analysis?.valid || !analysis.single) {
-		const rawFirst = units[0];
-		const rawExtReason = extensionWriteApproval(
-			command,
-			rawFirst?.argv ?? [],
-			effectiveCwd,
-			extensionRoot,
-			rawFirst?.unknown ?? [],
-		);
+		// Pass empty argv here so this full-command pass checks ONLY shell redirections (`>`),
+		// never attributing a later line's expansions to the first line's command (e.g. mkdir).
+		const rawExtReason = extensionWriteApproval(command, [], effectiveCwd, extensionRoot, []);
 		if (rawExtReason && enforceOnUnmatched) return { kind: "prompt", reason: rawExtReason };
 	}
 
