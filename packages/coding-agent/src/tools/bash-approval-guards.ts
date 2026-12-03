@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ApprovalSimpleCommand, BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
-import { extensionWriteApproval } from "./bash-approval-extension-guard";
 import { githubMutationApproval } from "./bash-approval-github-guard";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
@@ -694,7 +693,7 @@ function isBroadGitPromptRule(match: string, safeKind: "config" | "push" | "work
  */
 export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): SemanticBashGuardResult {
 	if (input.baseKind === "deny") return { kind: "none" };
-	const { command, analysis, allowedEnvVars, cwd, searchPath, extensionRoot } = input;
+	const { command, analysis, allowedEnvVars, cwd, searchPath } = input;
 	if (!command.trim()) return { kind: "none" };
 
 	const effectiveCwd = cwd ?? process.cwd();
@@ -702,14 +701,6 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	const initialDir: ApprovalDirectory = { directory: effectiveCwd, sawSymlink: false, uncertain: false };
 	const { units, sawNonLiteralChain } = extractCommandUnits(command, analysis, initialDir);
 
-	// Always run extension redirect detection on the full raw command for non-simple forms
-	// (where Rust `analyzeBashApproval` leaves `single` undefined due to redirections).
-	if (!analysis?.valid || !analysis.single) {
-		// Pass empty argv here so this full-command pass checks ONLY shell redirections (`>`),
-		// never attributing a later line's expansions to the first line's command (e.g. mkdir).
-		const rawExtReason = extensionWriteApproval(command, [], effectiveCwd, extensionRoot, []);
-		if (rawExtReason && enforceOnUnmatched) return { kind: "prompt", reason: rawExtReason };
-	}
 
 	const safeKinds = new Set<"config" | "push" | "worktree" | "readonly">();
 	const readOnlyGitSpellings: string[] = [];
@@ -719,9 +710,6 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	for (const unit of units) {
 		const { argv, assignNames, unknown, directory, strictlyLiteral } = unit;
 		if (argv.length === 0) continue;
-
-		const extReason = extensionWriteApproval(unit.text, argv, directory.directory, extensionRoot, unknown);
-		if (extReason && enforceOnUnmatched) return { kind: "prompt", reason: extReason };
 
 		const ghReason = githubMutationApproval(argv, unknown);
 		if (ghReason) return { kind: "prompt", reason: ghReason };
@@ -750,9 +738,12 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		}
 
 		const sub = git.argv[1] ?? "";
+		const isReadOnlyWorktree = sub === "worktree" && git.argv[2] === "list";
+		const isReadOnlyConfig =
+			sub === "config" && !git.configOverride && !git.unknown && isGitConfigRead(git.argv.slice(2));
 		if (
-			(git.unknown && /^(?:config|push|worktree)$/u.test(sub)) ||
-			(git.pathUncertain && /^(?:config|push|worktree)$/u.test(sub)) ||
+			(git.unknown && /^(?:config|push|worktree)$/u.test(sub) && !isReadOnlyWorktree) ||
+			(git.pathUncertain && /^(?:config|push|worktree)$/u.test(sub) && !isReadOnlyWorktree && !isReadOnlyConfig) ||
 			(sub === "push" && (git.repositoryOverride || git.configOverride))
 		) {
 			if (enforceOnUnmatched) return { kind: "prompt", reason: "git (uncertain arguments or repository selection)" };

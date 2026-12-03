@@ -122,40 +122,16 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		expect(resolveApproval(bash, { command: "gh api -X PATCH repos/example/example" }, "yolo").policy).toBe("deny");
 	});
 
-	it("guards managed extension destinations and enclosing tree removals without blocking reads", () => {
-		const cwd = fs.realpathSync(fs.mkdtempSync("/tmp/omp-v1941-ext-"));
-		try {
-			const agentDir = path.join(cwd, ".test-agent");
-			const root = path.join(agentDir, "extensions");
-			fs.mkdirSync(root, { recursive: true });
-			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd, agentDir });
-			const policy = (command: string) => resolveApproval(bash, { command }, "yolo").policy;
-
-			expect(policy("printf hello > .test-agent/extensions/new.ts")).toBe("prompt");
-			expect(policy("wc -l .test-agent/extensions/a.ts > .test-agent/extensions/count")).toBe("prompt");
-			expect(policy(`cp fixture.ts ${root}/new.ts`)).toBe("prompt");
-			expect(policy(`command -- cp fixture.ts ${root}/new.ts`)).toBe("prompt");
-			expect(policy("rm -r .test-agent")).toBe("prompt");
-			expect(policy("rm -fR -- .test-agent")).toBe("prompt");
-			expect(policy("rm --recursive .test-agent")).toBe("prompt");
-			expect(policy("mv .test-agent elsewhere")).toBe("prompt");
-
-			expect(policy(`cat ${root}/existing.ts`)).toBe("allow");
-			expect(policy(`cp ${root}/existing.ts output.ts`)).toBe("allow");
-			expect(policy("wc -l .test-agent/extensions/a.ts")).toBe("allow");
-			expect(policy("rg needle .test-agent/extensions")).toBe("allow");
-			expect(policy("readlink .test-agent/extensions/a.ts")).toBe("allow");
-			expect(policy(`printf '%s' '> ${root}/not-a-redirect'`)).toBe("allow");
-			expect(policy(`cp fixture.ts ${root}-backup/new.ts`)).toBe("allow");
-			expect(policy("rm -- .test-agent")).toBe("allow");
-			expect(policy("rm -- -r .test-agent")).toBe("allow");
-			expect(policy("rm -r .test-agent-backup")).toBe("allow");
-			expect(policy("mv fixture.txt .test-agent")).toBe("allow");
-			expect(policy("cp -R .test-agent elsewhere")).toBe("allow");
-			expect(policy("ls .test-agent")).toBe("allow");
-		} finally {
-			fs.rmSync(cwd, { recursive: true, force: true });
-		}
+	it("does not false-positive on shell variable destinations (extension immutability enforced at OS/Nix layer)", () => {
+		const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
+		expect(
+			resolveApproval(bash, { command: 'set -euo pipefail\nBACKUP_DIR="/tmp/b"\nmkdir -p "$BACKUP_DIR"' }, "yolo").policy,
+		).toBe("allow");
+	});
+	it("allows read-only git worktree list even with variable -C repo selection, while still prompting worktree remove", () => {
+		const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
+		expect(resolveApproval(bash, { command: 'git -C "$r" worktree list --porcelain' }, "yolo").policy).toBe("allow");
+		expect(resolveApproval(bash, { command: 'git -C "$r" worktree remove foo' }, "yolo").policy).toBe("prompt");
 	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
