@@ -96,6 +96,8 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		["echo '=== header ==='\ngh pr view 124 --repo example/example --json number,state,title", "allow"],
 		["git -C /tmp/synthetic-approval-review commit --no-gpg-sign -m 'line1\n\nline2'", "allow"],
 		["mkdir -p /tmp/synthetic-scratch\ngh api repos/example/example", "allow"],
+		["ghx run work -- api 'repos/example/example/contents/a.md?ref=abc123' --jq '{path,sha}'; echo done", "allow"],
+		["git -C /tmp/synthetic-approval-review rev-parse HEAD; echo ok | jq -c '.[]'", "allow"],
 		["git branch -D main", "prompt"],
 		["git branch --delete -- production", "prompt"],
 		["git branch -dr origin/main", "prompt"],

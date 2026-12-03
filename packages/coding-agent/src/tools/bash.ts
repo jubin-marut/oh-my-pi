@@ -395,6 +395,7 @@ function findNonCompoundBashRestrictionRule(
 	for (const rule of rules) {
 		if (
 			rule.approval !== "allow" &&
+			(rule.approval === "deny" || segments.length <= 1 || /&&|\|\||;|\|/u.test(rule.match)) &&
 			commandMatchesBashApprovalPattern(command, rule.match) &&
 			!segments.some(segment => commandMatchesBashApprovalPattern(segment, rule.match))
 		) {

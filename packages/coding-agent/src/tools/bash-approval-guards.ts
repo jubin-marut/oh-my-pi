@@ -6,7 +6,7 @@ import { githubMutationApproval } from "./bash-approval-github-guard";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
-import { isShellEnvironmentAssignment, lexShellCommand, tokenizeShellSegments } from "./shell-tokenize";
+import { isShellEnvironmentAssignment, lexShellCommand } from "./shell-tokenize";
 
 interface ApprovalDirectory {
 	directory: string | undefined;
@@ -614,32 +614,65 @@ function extractCommandUnits(
 	}
 
 	// Non-simple shell forms (redirects, pipelines, semicolons, subshells, comments, or syntax errors):
-	// scan every extracted restriction segment conservatively so mutations cannot hide inside them.
-	const rawSegments =
-		analysis?.valid && analysis.restrictionSegments.length > 0
-			? analysis.restrictionSegments
-			: tokenizeShellSegments(command).map(words => words.join(" "));
-	for (const segText of rawSegments) {
-		for (const words of tokenizeShellSegments(segText)) {
-			if (words.length === 0) continue;
-			const assignNames: string[] = [];
-			let start = 0;
-			while (start < words.length && isShellEnvironmentAssignment(words[start]!)) {
-				const eq = words[start]!.indexOf("=");
-				if (eq > 0) assignNames.push(words[start]!.slice(0, eq).replace(/\+$/, ""));
-				start++;
+	// split the original raw command text so single/double quotes stay intact for `rawWordIsDynamic`
+	// (Rust's `restrictionSegments` strips quotes, which would make quoted `{path,sha}` look dynamic).
+	// When a heredoc is present, Rust's `restrictionSegments` already strips quoted heredoc bodies
+	// so we never scan heredoc payload lines as executable commands.
+	const sourceText =
+		command.includes("<<") && analysis?.valid && analysis.restrictionSegments.length > 0
+			? analysis.restrictionSegments.join("\n")
+			: command;
+	const tokens = lexShellCommand(sourceText);
+	const rawSegments: { text: string; words: { raw: string; value: string }[] }[] = [];
+	let curText = "";
+	let curWords: { raw: string; value: string }[] = [];
+	let skipNextWord = false;
+	const flushSegment = () => {
+		if (curWords.length > 0) rawSegments.push({ text: curText.trim(), words: curWords });
+		curText = "";
+		curWords = [];
+		skipNextWord = false;
+	};
+	for (const token of tokens) {
+		if (token.kind === "separator") {
+			if (/[;\n|&]/u.test(token.raw) && !/[<>]/u.test(token.raw)) {
+				flushSegment();
+				continue;
 			}
-			const cmdArgv = words.slice(start);
-			if (cmdArgv.length === 0) continue;
-			units.push({
-				text: segText,
-				argv: cmdArgv,
-				assignNames,
-				unknown: detectUnknownFromText(segText, cmdArgv.length),
-				strictlyLiteral: false,
-				directory: initialDir,
-			});
+			curText += token.raw;
+			if (/[<>]/u.test(token.raw)) skipNextWord = true;
+			continue;
 		}
+		curText += token.raw;
+		if (skipNextWord) {
+			skipNextWord = false;
+			continue;
+		}
+		curWords.push({ raw: token.raw, value: token.value });
+	}
+	flushSegment();
+	for (const seg of rawSegments) {
+		const assignNames: string[] = [];
+		let start = 0;
+		while (start < seg.words.length && isShellEnvironmentAssignment(seg.words[start]!.value)) {
+			const eq = seg.words[start]!.value.indexOf("=");
+			if (eq > 0) assignNames.push(seg.words[start]!.value.slice(0, eq).replace(/\+$/, ""));
+			start++;
+		}
+		const cmdWords = seg.words.slice(start);
+		if (cmdWords.length === 0) continue;
+		const unknown: number[] = [];
+		for (let i = 0; i < cmdWords.length; i++) {
+			if (rawWordIsDynamic(cmdWords[i]!.raw)) unknown.push(i);
+		}
+		units.push({
+			text: seg.text,
+			argv: cmdWords.map(w => w.value),
+			assignNames,
+			unknown,
+			strictlyLiteral: false,
+			directory: initialDir,
+		});
 	}
 	return { units, sawNonLiteralChain: true };
 }
