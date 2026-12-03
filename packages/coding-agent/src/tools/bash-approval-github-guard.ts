@@ -118,15 +118,111 @@ function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start:
 	return argv[index] === "merge" ? MUTATION_REASON : undefined;
 }
 
+/** Returns true only when `doc` is a syntactically read-only GraphQL query document (no top-level mutation/subscription). */
+function isReadOnlyGraphqlDocument(doc: string): boolean {
+	let depth = 0;
+	let sawQueryOrShorthand = false;
+	let i = 0;
+	while (i < doc.length) {
+		const ch = doc[i]!;
+		if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ",") {
+			i++;
+			continue;
+		}
+		if (ch === "#") {
+			const nl = doc.indexOf("\n", i);
+			i = nl === -1 ? doc.length : nl + 1;
+			continue;
+		}
+		if (ch === '"') {
+			if (doc.startsWith('"""', i)) {
+				i += 3;
+				while (i < doc.length) {
+					if (doc[i] === "\\" && doc.startsWith('\\"""', i)) {
+						i += 4;
+						continue;
+					}
+					if (doc.startsWith('"""', i)) {
+						i += 3;
+						break;
+					}
+					i++;
+				}
+			} else {
+				i++;
+				while (i < doc.length) {
+					if (doc[i] === "\\") {
+						i += 2;
+						continue;
+					}
+					if (doc[i] === '"') {
+						i++;
+						break;
+					}
+					i++;
+				}
+			}
+			continue;
+		}
+		if (ch === "{") {
+			if (depth === 0) sawQueryOrShorthand = true;
+			depth++;
+			i++;
+			continue;
+		}
+		if (ch === "}") {
+			if (depth === 0) return false;
+			depth--;
+			i++;
+			continue;
+		}
+		if (depth === 0 && /[A-Za-z_]/u.test(ch)) {
+			let end = i + 1;
+			while (end < doc.length && /[A-Za-z0-9_]/u.test(doc[end]!)) end++;
+			const word = doc.slice(i, end);
+			if (word === "mutation" || word === "subscription") return false;
+			if (word === "query") sawQueryOrShorthand = true;
+			i = end;
+			continue;
+		}
+		i++;
+	}
+	return depth === 0 && sawQueryOrShorthand;
+}
+
 function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start: number): string | undefined {
 	let method: string | undefined;
 	let implicitBody = false;
+	let hasInput = false;
 	let ambiguous = false;
 	let terminated = false;
+	const positionals: string[] = [];
+	const queryValues: string[] = [];
+	let dynamicQuery = false;
+	const recordField = (name: string, value: string, valueIndex: number) => {
+		implicitBody = true;
+		if (!value.startsWith("query=")) return;
+		const body = value.slice(6);
+		if (dynamic.has(valueIndex) || (name === "field" && body.startsWith("@"))) {
+			dynamicQuery = true;
+			return;
+		}
+		queryValues.push(body);
+	};
 	for (let index = start; index < argv.length; index++) {
 		const arg = argv[index]!;
-		if (terminated) continue;
+		if (terminated) {
+			if (dynamic.has(index)) ambiguous = true;
+			positionals.push(arg);
+			continue;
+		}
 		if (dynamic.has(index)) {
+			// A positional URL with a query string (e.g. repos/.../trees/main?recursive=1) has `?`
+			// flagged as a glob metacharacter, but cannot expand to a leading `-` option flag.
+			if (!/^[-*?[]/u.test(arg) && !arg.includes("$") && !arg.includes("`")) {
+				positionals.push(arg);
+				continue;
+			}
 			ambiguous = true;
 			continue;
 		}
@@ -135,7 +231,10 @@ function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start
 			continue;
 		}
 		if (arg === "--help" || arg === "-h") return undefined;
-		if (!arg.startsWith("-") || arg === "-") continue;
+		if (!arg.startsWith("-") || arg === "-") {
+			positionals.push(arg);
+			continue;
+		}
 		if (arg.startsWith("--")) {
 			const equals = arg.indexOf("=");
 			const name = arg.slice(2, equals === -1 ? undefined : equals);
@@ -157,7 +256,12 @@ function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start
 				if (dynamic.has(valueIndex) || !value) ambiguous = true;
 				else method = value;
 			}
-			if (name === "field" || name === "raw-field" || name === "input") implicitBody = true;
+			if (name === "input") {
+				implicitBody = true;
+				hasInput = true;
+			} else if (name === "field" || name === "raw-field") {
+				recordField(name, value, valueIndex);
+			}
 			continue;
 		}
 		// pflag short options cluster until an option consumes the remaining
@@ -184,12 +288,22 @@ function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start
 			else if (name === "method") {
 				if (dynamic.has(valueIndex) || !value) ambiguous = true;
 				else method = value;
+			} else if (name === "field" || name === "raw-field") {
+				recordField(name, value, valueIndex);
 			}
-			if (name === "field" || name === "raw-field") implicitBody = true;
 			break;
 		}
 	}
 	if (ambiguous) return AMBIGUOUS_REASON;
+	const isReadOnlyGraphql =
+		positionals.length === 1 &&
+		/^\/?graphql$/u.test(positionals[0]!) &&
+		!hasInput &&
+		!dynamicQuery &&
+		queryValues.length === 1 &&
+		(method === undefined || method === "POST" || Object.hasOwn(READ_METHODS, method)) &&
+		isReadOnlyGraphqlDocument(queryValues[0]!);
+	if (isReadOnlyGraphql) return undefined;
 	if (method !== undefined) return Object.hasOwn(READ_METHODS, method) ? undefined : MUTATION_REASON;
 	return implicitBody ? MUTATION_REASON : undefined;
 }
