@@ -738,12 +738,12 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		}
 
 		const sub = git.argv[1] ?? "";
-		const isReadOnlyWorktree = sub === "worktree" && git.argv[2] === "list";
+		const isSafeWorktreeSubcmd = sub === "worktree" && (git.argv[2] === "list" || git.argv[2] === "prune");
 		const isReadOnlyConfig =
 			sub === "config" && !git.configOverride && !git.unknown && isGitConfigRead(git.argv.slice(2));
 		if (
-			(git.unknown && /^(?:config|push|worktree)$/u.test(sub) && !isReadOnlyWorktree) ||
-			(git.pathUncertain && /^(?:config|push|worktree)$/u.test(sub) && !isReadOnlyWorktree && !isReadOnlyConfig) ||
+			(git.unknown && /^(?:config|push|worktree)$/u.test(sub) && !isSafeWorktreeSubcmd) ||
+			(git.pathUncertain && /^(?:config|push|worktree)$/u.test(sub) && !isSafeWorktreeSubcmd && !isReadOnlyConfig) ||
 			(sub === "push" && (git.repositoryOverride || git.configOverride))
 		) {
 			if (enforceOnUnmatched) return { kind: "prompt", reason: "git (uncertain arguments or repository selection)" };
