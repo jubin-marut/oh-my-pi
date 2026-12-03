@@ -33,6 +33,7 @@ import { checkToolInterception, formatInterceptionDenyReason } from "../../tools
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
+import { appendApprovalPromptLog } from "../../session/approval-prompt-log";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
 import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
@@ -465,6 +466,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			const hasApprovalHandlers =
 				this.runner.hasHandlers("tool_approval_requested") || this.runner.hasHandlers("tool_approval_resolved");
 			const sessionId = context?.sessionManager?.getSessionId() ?? "";
+			const promptStartedAt = Date.now();
+			const rawCommand =
+				params && typeof params === "object" && "command" in params && typeof params.command === "string"
+					? params.command
+					: undefined;
 			await recordToolApprovalRequested(this.runner.approvalRecords, {
 				toolCallId,
 				...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
@@ -484,6 +490,18 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 
 			const emitApprovalResolved = async (approved: boolean, reason?: string) => {
+				appendApprovalPromptLog({
+					sessionId,
+					cwd: context?.cwd ?? process.cwd(),
+					toolCallId,
+					toolName: this.tool.name,
+					...(rawCommand !== undefined ? { command: rawCommand } : {}),
+					approvalMode,
+					...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
+					approved,
+					...(reason ? { resolvedReason: reason } : {}),
+					elapsedMs: Math.max(0, Date.now() - promptStartedAt),
+				});
 				await recordToolApprovalResolved(this.runner.approvalRecords, {
 					toolCallId,
 					toolName: this.tool.name,
