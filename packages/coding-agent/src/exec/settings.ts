@@ -23,6 +23,32 @@ export interface BashApprovalPatternRule {
 	env?: string[];
 }
 
+export interface BashCliSubcommandPolicy {
+	/** First positional verbs that mark this subcommand as allowed (e.g. ["get", "list"]). */
+	allow?: string[];
+	/** Flags that mark this subcommand as read-only / allowed (e.g. ["--get", "--list"]). */
+	allowFlags?: string[];
+	/** Flags that always force a prompt even if an allow verb/flag is present (e.g. ["--allow-write"]). */
+	promptFlags?: string[];
+	/** Default decision when subcommand matches and no allow rule matched (defaults to "prompt"). */
+	default?: BashPatternApproval;
+}
+
+export interface BashCliPolicy {
+	/** Global flags taking a following value token (e.g. ["-C"], ["-p", "--profile"]). */
+	globalValueFlags?: string[];
+	/** Global boolean flags taking no value (e.g. ["-P", "--no-pager"]). */
+	globalBoolFlags?: string[];
+	/** Global flags that always force a prompt (e.g. ["-c", "--git-dir", "--work-tree"]). */
+	promptGlobalFlags?: string[];
+	/** Per-subcommand policies keyed by the actual subcommand token. */
+	subcommands: Record<string, BashCliSubcommandPolicy>;
+}
+
+export type BashCliPolicies = Record<string, BashCliPolicy>;
+
+const EMPTY_BASH_CLI_POLICIES: BashCliPolicies = {};
+
 const EMPTY_BASH_PATTERNS: BashApprovalPatternRule[] = [];
 
 const EMPTY_STRING_ARRAY: string[] = [];
@@ -198,6 +224,19 @@ export const cfgBashPatterns = register({
 		label: "Bash Approval Patterns",
 		description:
 			"Ordered bash command approval rules. Each item has match and approval fields; only '*' wildcards are supported.",
+	},
+});
+
+export const cfgBashCliPolicies = register({
+	id: "bash.cliPolicies",
+	type: "record",
+	default: EMPTY_BASH_CLI_POLICIES,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Bash CLI Argv Policies",
+		description:
+			"Declarative argv-level approval policies keyed by CLI name, matching parsed subcommands and flags without raw string globs.",
 	},
 });
 

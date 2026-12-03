@@ -2,6 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ApprovalSimpleCommand, BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
 import { githubMutationApproval } from "./bash-approval-github-guard";
+import type { BashCliPolicies } from "../exec/settings";
+import { evaluateBashCliPolicies } from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
@@ -35,9 +37,14 @@ export interface SemanticBashGuardInput {
 	baseKind: "deny" | "prompt" | "allow" | "unmatched";
 	basePromptMatch?: string;
 	matchesPattern: (text: string, pattern: string) => boolean;
+	cliPolicies?: BashCliPolicies;
 }
 
-export type SemanticBashGuardResult = { kind: "none" } | { kind: "prompt"; reason: string } | { kind: "allow" };
+export type SemanticBashGuardResult =
+	| { kind: "none" }
+	| { kind: "deny"; reason: string }
+	| { kind: "prompt"; reason: string }
+	| { kind: "allow" };
 
 /**
  * Inspect raw prefixes before normalization can erase a symlink followed by `..`.
@@ -313,12 +320,15 @@ function gitMutationApproval(argv: readonly string[], unknown: boolean): string 
 				names.push(arg);
 			}
 		}
-		if (
-			deleting &&
-			(unknown ||
-				names.some(name => isProtectedPushRef(remote ? name.replace(/^(?:refs\/remotes\/)?[^/]+\//u, "") : name)))
-		) {
-			return "git branch (protected deletion)";
+		if (deleting) {
+			if (
+				names.some(name => isProtectedPushRef(remote ? name.replace(/^(?:refs\/remotes\/)?[^/]+\//u, "") : name))
+			) {
+				return "git branch (protected deletion)";
+			}
+			if (unknown) {
+				return "git branch (unresolved repository or arguments)";
+			}
 		}
 	}
 	return undefined;
@@ -700,6 +710,10 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	const enforceOnUnmatched = cwd !== undefined || input.baseKind === "allow";
 	const initialDir: ApprovalDirectory = { directory: effectiveCwd, sawSymlink: false, uncertain: false };
 	const { units, sawNonLiteralChain } = extractCommandUnits(command, analysis, initialDir);
+	const cliVerdict = evaluateBashCliPolicies(units, input.cliPolicies);
+	if (cliVerdict.kind === "deny" || cliVerdict.kind === "prompt") {
+		return cliVerdict;
+	}
 
 
 	const safeKinds = new Set<"config" | "push" | "worktree" | "readonly">();
