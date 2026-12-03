@@ -128,9 +128,10 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			resolveApproval(bash, { command: 'set -euo pipefail\nBACKUP_DIR="/tmp/b"\nmkdir -p "$BACKUP_DIR"' }, "yolo").policy,
 		).toBe("allow");
 	});
-	it("allows read-only git worktree list even with variable -C repo selection, while still prompting worktree remove", () => {
+	it("allows git worktree list and prune even with variable -C repo selection, while still prompting worktree remove", () => {
 		const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
 		expect(resolveApproval(bash, { command: 'git -C "$r" worktree list --porcelain' }, "yolo").policy).toBe("allow");
+		expect(resolveApproval(bash, { command: 'git -C "$REPO" worktree prune' }, "yolo").policy).toBe("allow");
 		expect(resolveApproval(bash, { command: 'git -C "$r" worktree remove foo' }, "yolo").policy).toBe("prompt");
 	});
 
