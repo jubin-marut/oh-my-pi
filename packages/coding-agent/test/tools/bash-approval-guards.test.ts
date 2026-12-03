@@ -148,6 +148,33 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("prompt");
 		});
 	});
+	it("allows atomic multi-refspec commit-SHA feature pushes with exact force-with-lease, while prompting protected targets", () => {
+		withGitRepo((cwd, git) => {
+			const sha = git(["rev-parse", "HEAD"]).trim();
+			const bash = createBashTool(
+				{ "bash.patterns": [{ match: "git push *", approval: "prompt" }] },
+				{ cwd },
+			);
+			expect(
+				resolveApproval(
+					bash,
+					{
+						command: `git -C ${cwd} push --force-with-lease=refs/heads/agents/topic:${sha} --atomic origin ${sha}:refs/heads/memory/backup-${sha.slice(0, 8)} ${sha}:refs/heads/agents/topic`,
+					},
+					"yolo",
+				).policy,
+			).toBe("allow");
+			expect(
+				resolveApproval(
+					bash,
+					{
+						command: `git -C ${cwd} push --force-with-lease=refs/heads/main:${sha} --atomic origin ${sha}:refs/heads/main`,
+					},
+					"yolo",
+				).policy,
+			).toBe("prompt");
+		});
+	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
 		withGitRepo((cwd, git) => {
