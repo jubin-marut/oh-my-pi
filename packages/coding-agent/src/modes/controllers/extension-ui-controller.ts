@@ -212,7 +212,6 @@ export class ExtensionUiController {
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
 	#timeoutRecoveryUsed = false;
-	#enqueueingTimeoutSteer = false;
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -593,18 +592,21 @@ export class ExtensionUiController {
 			if (event.type !== "queue_update" || steered.signal.aborted) return;
 			const current = agent.peekSteeringQueue();
 			if (event.steering.length > steeringBaseline) {
-				if (this.#enqueueingTimeoutSteer) {
+				const added = current.filter(message => !knownSteering.has(message));
+				const userAdded = added.filter(
+					message => message.role === "user" && !message.synthetic && message.attribution !== "agent",
+				);
+				if (userAdded.length === 0) {
 					steeringBaseline = event.steering.length;
 					knownSteering = new Set(current);
 					return;
 				}
-				// Genuine human steer restarts the timeout recovery episode.
+				// Only genuine user-attributed input restarts the timeout recovery episode.
 				this.#timeoutRecoveryUsed = false;
-				const added = current.filter(message => !knownSteering.has(message));
-				this.#denyingSteering = added;
+				this.#denyingSteering = userAdded;
 				// One-at-a-time delivery takes the oldest steer at the batch boundary; the
 				// message that denied this call must be the one that lands after the denial.
-				agent.prioritizeSteering(added);
+				agent.prioritizeSteering(userAdded);
 				steered.abort();
 			} else {
 				steeringBaseline = event.steering.length;
@@ -707,14 +709,10 @@ export class ExtensionUiController {
 					this.#timeoutRecoveryUsed = true;
 					const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
 					const steerText = routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER;
-					this.#enqueueingTimeoutSteer = true;
-					try {
-						await session.steer(steerText);
-					} catch {
-						// Failed recovery enqueue must never turn a timeout into a grant.
-					} finally {
-						this.#enqueueingTimeoutSteer = false;
-					}
+					// Decouple settlement from recovery enqueue: denial must settle immediately even if steer stalls.
+					void Promise.resolve()
+						.then(() => session.steer(steerText, undefined, { attribution: "agent" }))
+						.catch(() => {});
 				}
 				throw new ToolApprovalTimeoutError();
 			}
