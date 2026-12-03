@@ -423,9 +423,10 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		if (!isFeaturePushRef(destination)) return false;
 		const target = destination.replace(/^refs\/heads\//u, "");
 		const name = source === "HEAD" ? "HEAD" : source.replace(/^refs\/heads\//u, "");
-		if (source === "HEAD") {
+		if (source === "HEAD" || (/^[0-9a-f]{40,64}$/iu.test(source) && destination.startsWith("refs/heads/"))) {
 			if (
-				approvalGitOutput(git, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], true) === undefined
+				approvalGitOutput(git, ["rev-parse", "--verify", "--end-of-options", `${source}^{commit}`], true) ===
+				undefined
 			) {
 				return false;
 			}
@@ -482,6 +483,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		) {
 			return "prompt";
 		}
+		if (isProtectedPushRef(destination)) return "prompt";
 		if (!isFeaturePushRef(destination)) {
 			semantic = false;
 			continue;
