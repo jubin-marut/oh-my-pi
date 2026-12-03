@@ -52,6 +52,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { ToolApprovalTimeoutError } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
@@ -1706,6 +1707,50 @@ describe("ExtensionRunner", () => {
 			deniedRunner.setToolCallPreflight({ before: async () => undefined, cancel: () => cancelled++ });
 			await expect(exec(approvalTool, deniedRunner, {}, toolContext())).rejects.toThrow("denied by user");
 			expect(cancelled).toBe(1);
+		});
+
+		it("settles timeout denial, cancels preflight, grants nothing, and skips dispatch even if recovery stalls", async () => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			let cancelled = 0;
+			runner.setToolCallPreflight({ before: async () => undefined, cancel: () => cancelled++ });
+			const stalledRecovery = Promise.withResolvers<void>();
+			const approve = vi.fn(async () => {
+				void stalledRecovery.promise;
+				throw new ToolApprovalTimeoutError();
+			});
+			init(runner, { ui: uiWith(runner, { approve }) });
+			let executeCalls = 0;
+			const spyTool: AgentTool = {
+				...approvalTool,
+				execute: async () => {
+					executeCalls++;
+					return { content: [{ type: "text", text: "ran" }], details: undefined };
+				},
+			};
+
+			await expect(
+				wrap(spyTool, runner).execute("call-timeout-1", {}, undefined, undefined, toolContext("always-ask")),
+			).rejects.toThrow("Tool approval timed out");
+
+			expect(rec).toEqual([
+				expect.objectContaining({ type: "tool_approval_requested" }),
+				expect.objectContaining({
+					type: "tool_approval_resolved",
+					approved: false,
+					reason: "Tool approval timed out (tools.approvalTimeout).",
+				}),
+			]);
+			expect(cancelled).toBe(1);
+			expect(executeCalls).toBe(0);
+			expect(approve).toHaveBeenCalledTimes(1);
+
+			// Confirm no session/persistent grant was recorded: a follow-up call still prompts.
+			await expect(
+				wrap(spyTool, runner).execute("call-timeout-2", {}, undefined, undefined, toolContext("always-ask")),
+			).rejects.toThrow("Tool approval timed out");
+			expect(approve).toHaveBeenCalledTimes(2);
+			expect(cancelled).toBe(2);
+			expect(executeCalls).toBe(0);
 		});
 
 		it.each([
