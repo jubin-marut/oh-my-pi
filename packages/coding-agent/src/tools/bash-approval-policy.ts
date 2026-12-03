@@ -619,6 +619,33 @@ export function isCompoundLiteralClauseEligible(
 	return !hasReinterpretableExecutionArg(simple.argv, simple.globWordIndices);
 }
 
+/**
+ * Returns `true` when a `cd` target never consults `CDPATH`, `OLDPWD`, or options
+ * (absolute `/...` or explicit dot-relative `.`, `..`, `./...`, `../...`).
+ */
+export function isCdTargetUnambiguous(target: string): boolean {
+	return (
+		target.startsWith("/") || target === "." || target === ".." || target.startsWith("./") || target.startsWith("../")
+	);
+}
+
+/**
+ * Returns `true` when a strictly-literal simple command is eligible for per-unit literal-chain
+ * semantic guard evaluation (non-stateful, non-interpreter, non-reinterpretable, or unambiguous 2-arg `cd <dir>`).
+ */
+export function isLiteralChainSimpleEligible(simple: ApprovalSimpleCommand): boolean {
+	if (!simple.strictlyLiteral) return false;
+	if (simple.argv.length === 0 || simple.argv.some(isShellEnvironmentAssignment)) return false;
+	if (simple.argv[0] === "cd") {
+		return simple.argv.length === 2 && simple.assignNames.length === 0 && isCdTargetUnambiguous(simple.argv[1]!);
+	}
+	const commandName = commandBasename(simple.argv[0]!);
+	if (SHELL_STATEFUL_COMMANDS.has(commandName) || SHELL_INTERPRETER_COMMANDS.has(commandName)) {
+		return false;
+	}
+	return !hasReinterpretableExecutionArg(simple.argv, simple.globWordIndices);
+}
+
 /** Returns `true` when a non-literal `&&` clause can mutate shell state for subsequent clauses. */
 export function clauseMutatesShellState(clause: ApprovalAndClause, literalEligible: boolean): boolean {
 	if (literalEligible) return false;
