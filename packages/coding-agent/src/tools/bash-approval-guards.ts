@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { ApprovalSimpleCommand, BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
 import { extensionWriteApproval } from "./bash-approval-extension-guard";
 import { githubMutationApproval } from "./bash-approval-github-guard";
+import { isCdTargetUnambiguous } from "./bash-approval-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
@@ -26,6 +27,14 @@ interface GitApprovalCommand {
 	unknown: boolean;
 }
 
+export interface LiteralChainSegment {
+	text: string;
+	simple: ApprovalSimpleCommand;
+	restrictionSegments: readonly string[];
+	/** All matching `prompt` rule patterns (across authority and session policy) for this statement. */
+	promptMatches: readonly string[];
+}
+
 export interface SemanticBashGuardInput {
 	command: string;
 	analysis: BashApprovalAnalysis | null;
@@ -35,10 +44,21 @@ export interface SemanticBashGuardInput {
 	extensionRoot: string;
 	baseKind: "deny" | "prompt" | "allow" | "unmatched";
 	basePromptMatch?: string;
+	/** All matching `prompt` rule patterns (across authority and session policy) for standalone/homogeneous checks. */
+	basePromptMatches?: readonly string[];
+	/**
+	 * Verified strictly-literal sequence of simple commands (`&&`, `;`, or `\n`) with no whole-chain
+	 * prompt rule, used for per-unit semantic prompt exemption without weakening sibling checks.
+	 */
+	literalChain?: readonly LiteralChainSegment[];
 	matchesPattern: (text: string, pattern: string) => boolean;
 }
 
-export type SemanticBashGuardResult = { kind: "none" } | { kind: "prompt"; reason: string } | { kind: "allow" };
+export type SemanticBashGuardResult =
+	| { kind: "none" }
+	| { kind: "prompt"; reason: string }
+	| { kind: "allow" }
+	| { kind: "clear-prompt" };
 
 /**
  * Inspect raw prefixes before normalization can erase a symlink followed by `..`.
@@ -560,8 +580,38 @@ function extractCommandUnits(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
 	initialDir: ApprovalDirectory,
+	literalChain?: readonly LiteralChainSegment[],
 ): { units: CommandUnit[]; sawNonLiteralChain: boolean } {
 	const units: CommandUnit[] = [];
+	if (literalChain && literalChain.length >= 2) {
+		let dir = initialDir;
+		let sawNonLiteralChain = false;
+		for (const stmt of literalChain) {
+			const simple = stmt.simple;
+			units.push({
+				text: stmt.text,
+				argv: simple.argv,
+				assignNames: simple.assignNames,
+				unknown: detectUnknownArgvIndices(simple),
+				strictlyLiteral: simple.strictlyLiteral,
+				directory: dir,
+			});
+			if (simple.argv[0] === "cd") {
+				if (
+					simple.strictlyLiteral &&
+					simple.argv.length === 2 &&
+					simple.assignNames.length === 0 &&
+					isCdTargetUnambiguous(simple.argv[1]!)
+				) {
+					dir = advanceApprovalDirectory(dir, simple.argv[1]!);
+				} else {
+					dir = { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
+					sawNonLiteralChain = true;
+				}
+			}
+		}
+		return { units, sawNonLiteralChain };
+	}
 	if (analysis?.valid && analysis.single && !analysis.hasComment && !analysis.hasControlChars) {
 		const simple = analysis.single;
 		units.push({
@@ -590,7 +640,12 @@ function extractCommandUnits(
 					directory: dir,
 				});
 				if (simple.argv[0] === "cd") {
-					if (simple.strictlyLiteral && simple.argv.length === 2) {
+					if (
+						simple.strictlyLiteral &&
+						simple.argv.length === 2 &&
+						simple.assignNames.length === 0 &&
+						isCdTargetUnambiguous(simple.argv[1]!)
+					) {
 						dir = advanceApprovalDirectory(dir, simple.argv[1]!);
 					} else {
 						dir = { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
@@ -660,7 +715,7 @@ function extractCommandUnits(
 function isBroadGitPromptRule(match: string, safeKind: "config" | "push" | "worktree"): boolean {
 	if (safeKind === "config") return /^git config(?: \*)?$/u.test(match);
 	if (safeKind === "push") {
-		return /^(?:git push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
+		return /^(?:git (?:-\* )?push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
 	}
 	return /^git worktree remove(?: .*)?$/u.test(match);
 }
@@ -674,13 +729,13 @@ function isBroadGitPromptRule(match: string, safeKind: "config" | "push" | "work
  */
 export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): SemanticBashGuardResult {
 	if (input.baseKind === "deny") return { kind: "none" };
-	const { command, analysis, allowedEnvVars, cwd, searchPath, extensionRoot } = input;
+	const { command, analysis, allowedEnvVars, cwd, searchPath, extensionRoot, literalChain } = input;
 	if (!command.trim()) return { kind: "none" };
 
 	const effectiveCwd = cwd ?? process.cwd();
 	const enforceOnUnmatched = cwd !== undefined || input.baseKind === "allow";
 	const initialDir: ApprovalDirectory = { directory: effectiveCwd, sawSymlink: false, uncertain: false };
-	const { units, sawNonLiteralChain } = extractCommandUnits(command, analysis, initialDir);
+	const { units, sawNonLiteralChain } = extractCommandUnits(command, analysis, initialDir, literalChain);
 
 	// Always run extension redirect detection on the full raw command for non-simple forms
 	// (where Rust `analyzeBashApproval` leaves `single` undefined due to redirections).
@@ -700,10 +755,44 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	const readOnlyGitSpellings: string[] = [];
 	let nonCdUnits = 0;
 	let allUnitsSafe = true;
+	const checkPerUnitChain = Boolean(literalChain && literalChain.length === units.length && !sawNonLiteralChain);
+	// Any non-`cd` command may execute arbitrary hooks, filters, fsmonitor helpers, or mutations that
+	// invalidate approval-time repository proofs; only unambiguous leading `cd` (over `&&`) preserves it.
+	let preStateClean = true;
+	let sawAnyExemptedChainPrompt = false;
+	let allChainPromptsExempted = checkPerUnitChain;
 
-	for (const unit of units) {
+	const recordUnitChainPrompt = (
+		unitIndex: number,
+		unitSafeKind: "config" | "push" | "worktree" | "readonly" | undefined,
+		readOnlySpelling: string | undefined,
+		canExemptStateDependent: boolean,
+	) => {
+		if (!checkPerUnitChain) return;
+		const unitPrompts = literalChain![unitIndex]!.promptMatches;
+		if (unitPrompts.length === 0) return;
+		let exempted = false;
+		if (unitSafeKind === "push" && canExemptStateDependent) {
+			exempted = unitPrompts.every(match => isBroadGitPromptRule(match, "push"));
+		} else if (unitSafeKind === "worktree" && canExemptStateDependent) {
+			exempted = unitPrompts.every(match => isBroadGitPromptRule(match, "worktree"));
+		} else if (unitSafeKind === "config") {
+			exempted = unitPrompts.every(match => isBroadGitPromptRule(match, "config"));
+		} else if (unitSafeKind === "readonly" && readOnlySpelling !== undefined) {
+			exempted = unitPrompts.every(match => !input.matchesPattern(readOnlySpelling, match));
+		}
+		if (exempted) sawAnyExemptedChainPrompt = true;
+		else allChainPromptsExempted = false;
+	};
+
+	for (let unitIndex = 0; unitIndex < units.length; unitIndex++) {
+		const unit = units[unitIndex]!;
 		const { argv, assignNames, unknown, directory, strictlyLiteral } = unit;
-		if (argv.length === 0) continue;
+		const canExemptStateDependent = preStateClean;
+		if (argv.length === 0) {
+			recordUnitChainPrompt(unitIndex, undefined, undefined, canExemptStateDependent);
+			continue;
+		}
 
 		const extReason = extensionWriteApproval(unit.text, argv, directory.directory, extensionRoot, unknown);
 		if (extReason && enforceOnUnmatched) return { kind: "prompt", reason: extReason };
@@ -711,14 +800,21 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		const ghReason = githubMutationApproval(argv, unknown);
 		if (ghReason) return { kind: "prompt", reason: ghReason };
 
-		if (argv[0] === "cd") continue;
+		if (argv[0] === "cd") {
+			if (directory.uncertain) preStateClean = false;
+			recordUnitChainPrompt(unitIndex, undefined, undefined, canExemptStateDependent);
+			continue;
+		}
 		nonCdUnits++;
+		// Every non-`cd` command invalidates approval-time repository state proofs for subsequent commands.
+		preStateClean = false;
 
 		const trustedExecutable = resolveTrustedApprovalExecutable(argv[0]!, searchPath, directory.directory);
 		const trustedProgram = trustedExecutable ? path.basename(trustedExecutable) : "";
 
 		if (trustedProgram !== "git") {
 			allUnitsSafe = false;
+			recordUnitChainPrompt(unitIndex, undefined, undefined, canExemptStateDependent);
 			continue;
 		}
 
@@ -726,6 +822,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		if (!git) {
 			if (enforceOnUnmatched) return { kind: "prompt", reason: "git (unresolved global options)" };
 			allUnitsSafe = false;
+			recordUnitChainPrompt(unitIndex, undefined, undefined, canExemptStateDependent);
 			continue;
 		}
 
@@ -742,6 +839,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		) {
 			if (enforceOnUnmatched) return { kind: "prompt", reason: "git (uncertain arguments or repository selection)" };
 			allUnitsSafe = false;
+			recordUnitChainPrompt(unitIndex, undefined, undefined, canExemptStateDependent);
 			continue;
 		}
 
@@ -760,10 +858,13 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 					return { kind: "prompt", reason: "git push (unproven branch or tag selection)" };
 				}
 				allUnitsSafe = false;
+				recordUnitChainPrompt(unitIndex, undefined, undefined, canExemptStateDependent);
 				continue;
 			}
 			if (semanticEligible && pushAssessment === "safe") {
-				safeKinds.add("push");
+				if (canExemptStateDependent) safeKinds.add("push");
+				else allUnitsSafe = false;
+				recordUnitChainPrompt(unitIndex, "push", undefined, canExemptStateDependent);
 				continue;
 			}
 			const positional = git.argv.slice(2).filter(arg => !arg.startsWith("-"));
@@ -776,6 +877,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 				return { kind: "prompt", reason: "git push (unresolved destination)" };
 			}
 			allUnitsSafe = false;
+			recordUnitChainPrompt(unitIndex, undefined, undefined, canExemptStateDependent);
 			continue;
 		}
 
@@ -787,10 +889,13 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			isGitConfigRead(git.argv.slice(2))
 		) {
 			safeKinds.add("config");
+			recordUnitChainPrompt(unitIndex, "config", undefined, canExemptStateDependent);
 			continue;
 		}
 		if (semanticEligible && sub === "worktree" && git.argv[2] === "remove" && isSafeWorktreeRemoval(git)) {
-			safeKinds.add("worktree");
+			if (canExemptStateDependent) safeKinds.add("worktree");
+			else allUnitsSafe = false;
+			recordUnitChainPrompt(unitIndex, "worktree", undefined, canExemptStateDependent);
 			continue;
 		}
 		if (
@@ -801,24 +906,52 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			isReadOnlyGitApprovalArgv(git.argv)
 		) {
 			safeKinds.add("readonly");
-			readOnlyGitSpellings.push(git.argv.join(" "));
+			const spelling = git.argv.join(" ");
+			readOnlyGitSpellings.push(spelling);
+			recordUnitChainPrompt(unitIndex, "readonly", spelling, canExemptStateDependent);
 			continue;
 		}
 
 		allUnitsSafe = false;
+		recordUnitChainPrompt(unitIndex, undefined, undefined, canExemptStateDependent);
 	}
 
-	if (input.baseKind === "prompt" && input.basePromptMatch && allUnitsSafe && nonCdUnits > 0) {
-		const promptMatch = input.basePromptMatch;
+	const basePromptMatches =
+		input.basePromptMatches && input.basePromptMatches.length > 0
+			? input.basePromptMatches
+			: input.basePromptMatch
+				? [input.basePromptMatch]
+				: [];
+
+	if (
+		input.baseKind === "prompt" &&
+		basePromptMatches.length > 0 &&
+		allUnitsSafe &&
+		nonCdUnits > 0 &&
+		(!checkPerUnitChain || allChainPromptsExempted)
+	) {
 		if (safeKinds.size === 1) {
 			const [only] = safeKinds;
 			if (only === "config" || only === "push" || only === "worktree") {
-				if (isBroadGitPromptRule(promptMatch, only)) return { kind: "allow" };
+				if (basePromptMatches.every(match => isBroadGitPromptRule(match, only))) return { kind: "allow" };
 			}
-			if (only === "readonly" && readOnlyGitSpellings.every(s => !input.matchesPattern(s, promptMatch))) {
+			if (
+				only === "readonly" &&
+				basePromptMatches.every(match => readOnlyGitSpellings.every(s => !input.matchesPattern(s, match)))
+			) {
 				return { kind: "allow" };
 			}
 		}
+	}
+
+	if (
+		input.baseKind === "prompt" &&
+		checkPerUnitChain &&
+		nonCdUnits > 0 &&
+		sawAnyExemptedChainPrompt &&
+		allChainPromptsExempted
+	) {
+		return { kind: "clear-prompt" };
 	}
 
 	return { kind: "none" };

@@ -44,7 +44,7 @@ import {
 } from "../async";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { BashRunAccess } from "./bash-access";
-import { evaluateSemanticBashGuards } from "./bash-approval-guards";
+import { evaluateSemanticBashGuards, type LiteralChainSegment } from "./bash-approval-guards";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
@@ -93,6 +93,7 @@ import {
 	extractLiteralAndChainFromAnalysis,
 	hasReinterpretableExecutionArg,
 	isCompoundLiteralClauseEligible,
+	isLiteralChainSimpleEligible,
 	NON_POSIX_CONTROL_RE,
 } from "./bash-approval-policy";
 import {
@@ -529,6 +530,165 @@ function resolveBashPatternDecision(
 	if (patternRule?.approval === "prompt") return { kind: "prompt", rule: patternRule };
 	if (patternRule?.approval === "allow") return { kind: "allow" };
 	return { kind: "unmatched" };
+}
+
+interface LiteralChainStatement {
+	text: string;
+	simple: ApprovalSimpleCommand;
+	restrictionSegments: readonly string[];
+}
+
+const DISALLOWED_LITERAL_CHAIN_CONTROL_RE = /[\x00-\x08\x0b-\x1f\x7f]/u;
+
+function trimShellHorizontalSpace(text: string): string {
+	return text.replace(/^[ \t]+|[ \t]+$/gu, "");
+}
+
+/**
+ * Extracts a verified sequence of strictly-literal simple commands separated only by `&&`, `;`, or `\n`.
+ * Each statement is verified through Rust `analyzeBashApproval` so pipes, redirects, subshells, comments,
+ * variable expansions, stateful builtins (except unambiguous 2-arg `cd <dir>` chained via `&&`), and
+ * interpreters fail closed.
+ */
+function extractLiteralChainStatements(
+	command: string,
+	analysis: BashApprovalAnalysis | null,
+	dialect: ReturnType<typeof bashApprovalDialect>,
+	extraRestrictionSegments: readonly string[],
+): LiteralChainStatement[] | null {
+	if (
+		extraRestrictionSegments.length > 0 ||
+		!analysis?.valid ||
+		analysis.hasComment ||
+		analysis.restrictionIncomplete
+	) {
+		return null;
+	}
+	if (analysis.andChain && !analysis.hasControlChars) {
+		if (analysis.andChain.length < 2) return null;
+		const statements: LiteralChainStatement[] = [];
+		for (const clause of analysis.andChain) {
+			if (!clause.simple || !isLiteralChainSimpleEligible(clause.simple)) return null;
+			statements.push({
+				text: clause.text,
+				simple: clause.simple,
+				restrictionSegments: clause.restrictionSegments,
+			});
+		}
+		return statements;
+	}
+	if (analysis.single || analysis.andChain || !dialect) return null;
+	if (DISALLOWED_LITERAL_CHAIN_CONTROL_RE.test(command)) return null;
+	const rawSegments: { text: string; followedByAnd: boolean }[] = [];
+	let cur = "";
+	for (const token of lexShellCommand(command)) {
+		if (token.kind === "separator") {
+			const ops = token.raw.replace(/[ \t]+/gu, "");
+			if (ops === "") {
+				cur += token.raw;
+				continue;
+			}
+			if (!/^(?:\n+|;\n*|&&\n*)$/u.test(ops)) return null;
+			const trimmed = trimShellHorizontalSpace(cur);
+			if (trimmed.length > 0) {
+				rawSegments.push({ text: trimmed, followedByAnd: ops.startsWith("&&") });
+			}
+			cur = "";
+			continue;
+		}
+		cur += token.raw;
+	}
+	const trailing = trimShellHorizontalSpace(cur);
+	if (trailing.length > 0) rawSegments.push({ text: trailing, followedByAnd: false });
+	if (rawSegments.length < 2 || rawSegments.length !== analysis.restrictionSegments.length) return null;
+	const statements: LiteralChainStatement[] = [];
+	for (let i = 0; i < rawSegments.length; i++) {
+		const { text: segText, followedByAnd } = rawSegments[i]!;
+		if (DISALLOWED_LITERAL_CHAIN_CONTROL_RE.test(segText)) return null;
+		const segAnalysis = analyzeBashApproval(segText, dialect);
+		if (
+			!segAnalysis.valid ||
+			segAnalysis.hasComment ||
+			segAnalysis.restrictionIncomplete ||
+			!segAnalysis.single ||
+			segAnalysis.restrictionSegments.length !== 1 ||
+			!isLiteralChainSimpleEligible(segAnalysis.single)
+		) {
+			return null;
+		}
+		// Never allow `cd` followed by `;` or `\n`: if `cd` fails, the next statement runs in the old cwd.
+		if (segAnalysis.single.argv[0] === "cd" && i < rawSegments.length - 1 && !followedByAnd) {
+			return null;
+		}
+		statements.push({
+			text: segText,
+			simple: segAnalysis.single,
+			restrictionSegments: segAnalysis.restrictionSegments,
+		});
+	}
+	return statements;
+}
+
+function collectSegmentPromptMatches(
+	stmt: LiteralChainStatement,
+	rules: readonly BashApprovalPatternRule[],
+	allowedEnvVars: readonly string[],
+	useCompoundAllowPrecedence: boolean,
+): string[] {
+	const matches: string[] = [];
+	for (const rule of rules) {
+		if (rule.approval === "allow") {
+			if (
+				useCompoundAllowPrecedence &&
+				matches.length === 0 &&
+				simpleCommandAllowsRule(stmt.text, stmt.simple, rule, allowedEnvVars)
+			) {
+				return [];
+			}
+			continue;
+		}
+		if (
+			rule.approval === "prompt" &&
+			commandSegmentMatchesBashApprovalPattern(stmt.text, rule.match, stmt.restrictionSegments)
+		) {
+			matches.push(rule.match);
+		}
+	}
+	return matches;
+}
+
+function collectStandalonePromptMatches(
+	command: string,
+	analysis: BashApprovalAnalysis | null,
+	extraRestrictionSegments: readonly string[],
+	rules: readonly BashApprovalPatternRule[],
+	allowedEnvVars: readonly string[],
+): string[] {
+	const baseSegments = analysis?.valid
+		? restrictionSegmentsFor(command, analysis.restrictionSegments, analysis.restrictionIncomplete)
+		: fallbackBashRestrictionSegments(command);
+	const restrictionSegments =
+		extraRestrictionSegments.length > 0 ? [...baseSegments, ...extraRestrictionSegments] : baseSegments;
+	const simple = analysis?.valid ? analysis.single : undefined;
+	const allowEligible =
+		extraRestrictionSegments.length === 0 &&
+		(analysis ? isSimpleAllowEligible(simple, analysis.hasComment) : isNonPosixAllowEligible(command));
+	const matches: string[] = [];
+	for (const rule of rules) {
+		if (rule.approval === "allow") {
+			if (allowEligible && matches.length === 0 && simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)) {
+				return [];
+			}
+			continue;
+		}
+		if (
+			rule.approval === "prompt" &&
+			commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments)
+		) {
+			matches.push(rule.match);
+		}
+	}
+	return matches;
 }
 
 const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
@@ -995,6 +1155,76 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			);
 		const prompted =
 			authorityDecision.kind === "prompt" ? authorityDecision : decision.kind === "prompt" ? decision : undefined;
+		let basePromptMatches: string[] | undefined;
+		let literalChain: LiteralChainSegment[] | undefined;
+		let allNonPromptedCompoundClausesAllowed = false;
+		if (prompted) {
+			const policyLayers = authority === policy ? [policy] : [authority, policy];
+			const standaloneSet = new Set<string>();
+			for (const layer of policyLayers) {
+				for (const match of collectStandalonePromptMatches(
+					command,
+					analysis,
+					extraRestrictionSegments,
+					layer.rules,
+					layer.allowedEnvVars,
+				)) {
+					standaloneSet.add(match);
+				}
+			}
+			if (standaloneSet.size > 0) basePromptMatches = [...standaloneSet];
+			if (allowCompound) {
+				const statements = extractLiteralChainStatements(command, analysis, dialect, extraRestrictionSegments);
+				if (statements) {
+					const hasWholeChainPrompt = policyLayers.some(layer =>
+						layer.rules.some(
+							rule =>
+								rule.approval === "prompt" &&
+								commandMatchesBashApprovalPattern(command, rule.match) &&
+								!statements.some(stmt =>
+									commandSegmentMatchesBashApprovalPattern(stmt.text, rule.match, stmt.restrictionSegments),
+								),
+						),
+					);
+					if (!hasWholeChainPrompt) {
+						const useCompoundAllowPrecedence = compoundClauses !== null;
+						literalChain = statements.map(stmt => {
+							const promptSet = new Set<string>();
+							for (const layer of policyLayers) {
+								for (const match of collectSegmentPromptMatches(
+									stmt,
+									layer.rules,
+									layer.allowedEnvVars,
+									useCompoundAllowPrecedence,
+								)) {
+									promptSet.add(match);
+								}
+							}
+							return {
+								text: stmt.text,
+								simple: stmt.simple,
+								restrictionSegments: stmt.restrictionSegments,
+								promptMatches: [...promptSet],
+							};
+						});
+						if (compoundClauses) {
+							allNonPromptedCompoundClausesAllowed = literalChain.every((seg, idx) => {
+								if (seg.promptMatches.length > 0) return true;
+								const clause = compoundClauses[idx]!;
+								const segRule = matchAllowOrRestrictionRule(
+									clause.text,
+									clause.simple,
+									clause.restrictionSegments,
+									policy.rules,
+									policy.allowedEnvVars,
+								);
+								return segRule?.approval === "allow";
+							});
+						}
+					}
+				}
+			}
+		}
 		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
 		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
 		const effectiveEnvVars = authority === policy ? policy.allowedEnvVars : authority.allowedEnvVars;
@@ -1007,6 +1237,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			extensionRoot,
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,
+			basePromptMatches,
+			literalChain,
 			matchesPattern: commandMatchesBashApprovalPattern,
 		});
 		if (semantic.kind === "prompt") {
@@ -1043,7 +1275,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${reasonMatch}`,
 			};
 		}
-		if (prompted && semantic.kind !== "allow") {
+		if (prompted && semantic.kind !== "allow" && semantic.kind !== "clear-prompt") {
 			return {
 				tier: "exec",
 				override: true,
@@ -1052,16 +1284,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			};
 		}
 		if (semantic.kind === "allow") return { tier: "write", policy: "allow" };
-		if (!compoundSegments && criticalCommand) {
+		const criticalSegments = compoundSegments ?? literalChain?.map(seg => seg.simple) ?? null;
+		if (!criticalSegments && criticalCommand) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
-		if (compoundSegments) {
-			for (const segment of compoundSegments) {
+		if (criticalSegments) {
+			for (const segment of criticalSegments) {
 				const literalCommand = segment.argv.join(" ");
 				if (criticalCommand || CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(literalCommand))) {
 					return { tier: "exec", override: true, reason: "Critical pattern detected" };
 				}
 			}
+		}
+		if (semantic.kind === "clear-prompt" && compoundClauses && allNonPromptedCompoundClausesAllowed) {
+			return { tier: "write", policy: "allow" };
 		}
 		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
 		return "exec";

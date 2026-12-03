@@ -201,9 +201,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			const policy = (command: string) => resolveApproval(bash, { command }, "yolo").policy;
 
 			expect(
-				policy(
-					`git push --force-with-lease=refs/heads/agents/topic:${oid} origin ${oid}:refs/heads/agents/topic`,
-				),
+				policy(`git push --force-with-lease=refs/heads/agents/topic:${oid} origin ${oid}:refs/heads/agents/topic`),
 			).toBe("allow");
 			expect(
 				policy(
@@ -211,12 +209,12 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				),
 			).toBe("allow");
 			expect(policy(`git push origin ${oid}:refs/heads/feature/topic`)).toBe("allow");
-			expect(
-				policy(`git push --force-with-lease=refs/heads/main:${oid} origin ${oid}:refs/heads/main`),
-			).toBe("prompt");
-			expect(
-				policy(`git push --force-with-lease=refs/heads/prod:${oid} origin ${oid}:refs/heads/prod`),
-			).toBe("prompt");
+			expect(policy(`git push --force-with-lease=refs/heads/main:${oid} origin ${oid}:refs/heads/main`)).toBe(
+				"prompt",
+			);
+			expect(policy(`git push --force-with-lease=refs/heads/prod:${oid} origin ${oid}:refs/heads/prod`)).toBe(
+				"prompt",
+			);
 			expect(
 				policy(`git push --force-with-lease=refs/heads/main:${oid} origin ${oid}:refs/heads/feature/topic`),
 			).toBe("prompt");
@@ -256,6 +254,140 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			} finally {
 				fs.rmSync(linkParent, { recursive: true, force: true });
 			}
+		});
+	});
+
+	it("allows per-unit proven feature-push exemption in literal chains without weakening sibling prompts, critical patterns, denies, non-yolo, or pre-state guards", () => {
+		withGitRepo((cwd, git) => {
+			const bash = createBashTool(
+				{
+					"bash.allowCompoundCommands": true,
+					"bash.patterns": [
+						{ match: "cat ~/.ssh/*", approval: "deny" },
+						{ match: "echo ok", approval: "allow" },
+						{ match: "git push", approval: "prompt" },
+						{ match: "git push *", approval: "prompt" },
+						{ match: "git -* push", approval: "prompt" },
+						{ match: "git -* push *", approval: "prompt" },
+						{ match: "git config *", approval: "prompt" },
+						{ match: "git worktree remove *", approval: "prompt" },
+						{ match: "git -C * push * feature/sensitive", approval: "prompt" },
+						{ match: "rm -rf *", approval: "prompt" },
+					],
+				},
+				{ cwd },
+			);
+			const yolo = (command: string) => resolveApproval(bash, { command }, "yolo").policy;
+			const ask = (command: string) => resolveApproval(bash, { command }, "write").policy;
+
+			// Broad `git -* push *` rule works standalone and when push runs before safe follow-ups.
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic`)).toBe("allow");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic && echo ok`)).toBe("allow");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic && echo unmatched`)).toBe("allow");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic\necho ok`)).toBe("allow");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic && git -C ${cwd} rev-parse HEAD`)).toBe("allow");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic && git -C ${cwd} config --get user.name`)).toBe(
+				"allow",
+			);
+			expect(yolo(`cd ${cwd} && git push -u origin feature/topic && echo ok`)).toBe("allow");
+
+			// Secondary specific prompt rule must never be shadowed by an earlier broad `git -* push *` rule.
+			git(["branch", "feature/sensitive"]);
+			expect(yolo(`git -C ${cwd} push origin feature/sensitive`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} push origin feature/sensitive && echo ok`)).toBe("prompt");
+
+			// Non-yolo (`write`) auto-allows only when all non-exempted && clauses match an explicit allow rule.
+			expect(ask(`git -C ${cwd} push -u origin feature/topic && echo ok`)).toBe("allow");
+			expect(ask(`git -C ${cwd} push -u origin feature/topic && echo unmatched`)).toBe("prompt");
+			expect(ask(`git -C ${cwd} push -u origin feature/topic\necho ok`)).toBe("prompt");
+
+			// Sibling prompts, semantic mutations, critical patterns, denies, variables, and pipes never bypass.
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic\nsudo rm -rf /`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic && rm -rf /tmp/scratch`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic && ghx run work -- pr merge 42`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic && sudo rm -rf /`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} push -u origin main && echo ok`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic && cat ~/.ssh/id_rsa`)).toBe("deny");
+			expect(yolo('git -C "$WT" push -u origin feature/topic && echo ok')).toBe("prompt");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic | cat`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic || echo fallback`)).toBe("prompt");
+
+			// Pre-push TOCTOU guard: ANY prior non-`cd` command blocks push exemption (hooks, filters, fsmonitor, etc.).
+			expect(yolo(`git -C ${cwd} add README.md && git -C ${cwd} push -u origin feature/topic`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} commit --allow-empty -m "x" && git -C ${cwd} push -u origin feature/topic`)).toBe(
+				"prompt",
+			);
+			expect(yolo(`git -C ${cwd} status && git -C ${cwd} push -u origin feature/topic`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} checkout main && git -C ${cwd} push -u origin HEAD`)).toBe("prompt");
+			expect(yolo(`ln -s ${cwd} /tmp/omp-chain-sym && git -C ${cwd} push -u origin feature/topic`)).toBe("prompt");
+			expect(yolo(`echo hi && git -C ${cwd} push -u origin feature/topic`)).toBe("prompt");
+			expect(yolo(`git -C ${cwd} push -u origin feature/topic && git -C ${cwd} push -u origin feature/topic`)).toBe(
+				"prompt",
+			);
+
+			// Pre-worktree TOCTOU guard: safe when worktree remove is first; prompts after any prior non-`cd` command.
+			const wtDir = path.join("/tmp", `omp-v1941-chain-wt-${Date.now()}`);
+			const wtDir2 = path.join("/tmp", `omp-v1941-chain-wt2-${Date.now()}`);
+			try {
+				git(["worktree", "add", "-b", "scratch-chain-wt", wtDir]);
+				git(["worktree", "add", "-b", "scratch-chain-wt2", wtDir2]);
+				expect(yolo(`git worktree remove ${wtDir} && git worktree prune`)).toBe("allow");
+				expect(yolo(`git -C ${wtDir} status && git worktree remove ${wtDir}`)).toBe("prompt");
+				expect(yolo(`git -C ${wtDir} commit --allow-empty -m "unmerged" && git worktree remove ${wtDir}`)).toBe(
+					"prompt",
+				);
+				expect(yolo(`git worktree remove ${wtDir} && git worktree remove ${wtDir2}`)).toBe("prompt");
+			} finally {
+				fs.rmSync(wtDir, { recursive: true, force: true });
+				fs.rmSync(wtDir2, { recursive: true, force: true });
+			}
+
+			// Ambiguous `cd` (CDPATH, `cd -`, `;`/`\n` after `cd`, trailing non-ASCII whitespace) fails closed.
+			const parentDir = path.dirname(cwd);
+			const repoName = path.basename(cwd);
+			const parentBash = createBashTool(
+				{
+					"bash.allowCompoundCommands": true,
+					"bash.patterns": [{ match: "git push *", approval: "prompt" }],
+				},
+				{ cwd: parentDir },
+			);
+			expect(
+				resolveApproval(parentBash, { command: `cd ${repoName} && git push -u origin feature/topic` }, "yolo")
+					.policy,
+			).toBe("prompt");
+			expect(
+				resolveApproval(parentBash, { command: `cd ./${repoName}; git push -u origin feature/topic` }, "yolo")
+					.policy,
+			).toBe("prompt");
+			expect(
+				resolveApproval(parentBash, { command: `cd ./${repoName}\ngit push -u origin feature/topic` }, "yolo")
+					.policy,
+			).toBe("prompt");
+			expect(
+				resolveApproval(parentBash, { command: `cd ${cwd}\u00a0 && git push -u origin feature/topic` }, "yolo")
+					.policy,
+			).toBe("prompt");
+			expect(
+				resolveApproval(parentBash, { command: "cd - && git push -u origin feature/topic" }, "yolo").policy,
+			).toBe("prompt");
+			expect(
+				resolveApproval(parentBash, { command: `cd ./${repoName} && git push -u origin feature/topic` }, "yolo")
+					.policy,
+			).toBe("allow");
+
+			// Operator `allowCompoundCommands: false` disables per-unit literal-chain exemption.
+			const noCompound = createBashTool(
+				{
+					"bash.allowCompoundCommands": false,
+					"bash.patterns": [{ match: "git -* push *", approval: "prompt" }],
+				},
+				{ cwd },
+			);
+			expect(
+				resolveApproval(noCompound, { command: `git -C ${cwd} push -u origin feature/topic && echo ok` }, "yolo")
+					.policy,
+			).toBe("prompt");
 		});
 	});
 });
