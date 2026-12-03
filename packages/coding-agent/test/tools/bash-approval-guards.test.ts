@@ -185,6 +185,54 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 	});
 
+	it("allows full commit-OID pushes to explicit feature refs/heads/* with lease, while prompting protected, short-SHA, non-commit, and tag pushes", () => {
+		withGitRepo((cwd, git) => {
+			const oid = git(["rev-parse", "HEAD"]);
+			const treeOid = git(["rev-parse", "HEAD^{tree}"]);
+			const bash = createBashTool(
+				{
+					"bash.patterns": [
+						{ match: "git push *", approval: "prompt" },
+						{ match: "git push --force-with-lease=*:* origin *", approval: "prompt" },
+					],
+				},
+				{ cwd },
+			);
+			const policy = (command: string) => resolveApproval(bash, { command }, "yolo").policy;
+
+			expect(
+				policy(
+					`git push --force-with-lease=refs/heads/agents/topic:${oid} origin ${oid}:refs/heads/agents/topic`,
+				),
+			).toBe("allow");
+			expect(
+				policy(
+					`git -C ${cwd} push --force-with-lease=refs/heads/agents/topic:${oid} origin ${oid}:refs/heads/agents/topic`,
+				),
+			).toBe("allow");
+			expect(policy(`git push origin ${oid}:refs/heads/feature/topic`)).toBe("allow");
+			expect(
+				policy(`git push --force-with-lease=refs/heads/main:${oid} origin ${oid}:refs/heads/main`),
+			).toBe("prompt");
+			expect(
+				policy(`git push --force-with-lease=refs/heads/prod:${oid} origin ${oid}:refs/heads/prod`),
+			).toBe("prompt");
+			expect(
+				policy(`git push --force-with-lease=refs/heads/main:${oid} origin ${oid}:refs/heads/feature/topic`),
+			).toBe("prompt");
+			expect(policy(`git push origin ${oid.slice(0, 12)}:refs/heads/feature/topic`)).toBe("prompt");
+			expect(policy(`git push origin ${"a".repeat(40)}:refs/heads/feature/topic`)).toBe("prompt");
+			expect(policy(`git push origin ${treeOid}:refs/heads/feature/topic`)).toBe("prompt");
+			expect(policy(`git push origin ${oid}:feature/topic`)).toBe("prompt");
+			expect(policy(`git push origin ${oid}:refs/tags/v1`)).toBe("prompt");
+			expect(policy(`git push --force origin ${oid}:refs/heads/feature/topic`)).toBe("prompt");
+			// Ambiguous ref collision: a branch literally named <oid> with warnAmbiguousRefs=false still prompts.
+			git(["config", "core.warnAmbiguousRefs", "false"]);
+			git(["branch", oid, "HEAD"]);
+			expect(policy(`git push origin ${oid}:refs/heads/feature/topic`)).toBe("prompt");
+		});
+	});
+
 	it("fails closed on symlink-parent traversal for git push", () => {
 		withGitRepo(cwd => {
 			const linkParent = fs.realpathSync(fs.mkdtempSync("/tmp/omp-v1941-sym-"));
