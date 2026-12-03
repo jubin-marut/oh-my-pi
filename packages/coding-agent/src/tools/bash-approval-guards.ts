@@ -662,6 +662,8 @@ function extractCommandUnits(
 		curWords.push({ raw: token.raw, value: token.value });
 	}
 	flushSegment();
+	const literalVars = new Map<string, string>();
+	const SIMPLE_VAR_REF = /^"?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"?$/u;
 	for (const seg of rawSegments) {
 		const assignNames: string[] = [];
 		let start = 0;
@@ -671,17 +673,44 @@ function extractCommandUnits(
 			start++;
 		}
 		const cmdWords = seg.words.slice(start);
-		if (cmdWords.length === 0) continue;
+		if (cmdWords.length === 0) {
+			for (const w of seg.words) {
+				const eq = w.value.indexOf("=");
+				if (eq <= 0) continue;
+				const rawName = w.value.slice(0, eq);
+				if (rawName.endsWith("+")) {
+					literalVars.delete(rawName.slice(0, -1));
+					continue;
+				}
+				if (!rawWordIsDynamic(w.raw)) {
+					literalVars.set(rawName, w.value.slice(eq + 1));
+				} else {
+					literalVars.delete(rawName);
+				}
+			}
+			continue;
+		}
 		const unknown: number[] = [];
+		const argv: string[] = [];
 		for (let i = 0; i < cmdWords.length; i++) {
-			if (rawWordIsDynamic(cmdWords[i]!.raw)) unknown.push(i);
+			const w = cmdWords[i]!;
+			if (rawWordIsDynamic(w.raw)) {
+				const m = SIMPLE_VAR_REF.exec(w.raw);
+				const varName = m?.[1] ?? m?.[2];
+				if (varName && literalVars.has(varName)) {
+					argv.push(literalVars.get(varName)!);
+					continue;
+				}
+				unknown.push(i);
+			}
+			argv.push(w.value);
 		}
 		units.push({
 			text: seg.text,
-			argv: cmdWords.map(w => w.value),
+			argv,
 			assignNames,
 			unknown,
-			strictlyLiteral: false,
+			strictlyLiteral: unknown.length === 0,
 			directory: initialDir,
 		});
 	}
