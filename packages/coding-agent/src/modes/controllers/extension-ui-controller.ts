@@ -39,7 +39,15 @@ import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
-import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
+import {
+	APPROVAL_TIMEOUT_INBOX_STEER,
+	APPROVAL_TIMEOUT_STOP_STEER,
+	approvalAnswerForChoice,
+	approvalChoiceLabels,
+	approvalOnceLabel,
+	ToolApprovalTimeoutError,
+} from "../../tools/approval";
+import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../tools/settings";
 import {
 	cardQuestion,
 	choiceValue,
@@ -203,6 +211,8 @@ export class ExtensionUiController {
 	 * and does not answer it.
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
+	#timeoutRecoveryUsed = false;
+	#enqueueingTimeoutSteer = false;
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -583,6 +593,13 @@ export class ExtensionUiController {
 			if (event.type !== "queue_update" || steered.signal.aborted) return;
 			const current = agent.peekSteeringQueue();
 			if (event.steering.length > steeringBaseline) {
+				if (this.#enqueueingTimeoutSteer) {
+					steeringBaseline = event.steering.length;
+					knownSteering = new Set(current);
+					return;
+				}
+				// Genuine human steer restarts the timeout recovery episode.
+				this.#timeoutRecoveryUsed = false;
 				const added = current.filter(message => !knownSteering.has(message));
 				this.#denyingSteering = added;
 				// One-at-a-time delivery takes the oldest steer at the batch boundary; the
@@ -594,8 +611,29 @@ export class ExtensionUiController {
 				knownSteering = new Set(current);
 			}
 		});
+		const rawTimeoutSec = cfgToolsApprovalTimeout.get(this.ctx.settings);
+		const configuredTimeoutMs =
+			typeof rawTimeoutSec === "number" && Number.isFinite(rawTimeoutSec) && rawTimeoutSec > 0
+				? Math.round(rawTimeoutSec * 1000)
+				: 0;
+		const deadline = new AbortController();
+		let timedOut = false;
+		const deadlineTimer =
+			configuredTimeoutMs > 0
+				? setTimeout(() => {
+						timedOut = true;
+						deadline.abort();
+					}, configuredTimeoutMs)
+				: undefined;
+		const dialogTimeoutMs =
+			configuredTimeoutMs > 0
+				? dialogOptions?.timeout !== undefined
+					? Math.min(dialogOptions.timeout, configuredTimeoutMs)
+					: configuredTimeoutMs
+				: dialogOptions?.timeout;
 		try {
-			const choice = await this.#raceCollabDialog(request, linkedSignal(dialogOptions?.signal, steered), signal =>
+			const raceSignal = linkedSignal(linkedSignal(dialogOptions?.signal, steered), deadline);
+			const choice = await this.#raceCollabDialog(request, raceSignal, signal =>
 				this.#presentDialog({ kind: "permission", msg: prompt.compact }, signal, settle => {
 					const composer = this.ctx.composer;
 					const grants = prompt.grants ?? [];
@@ -628,7 +666,7 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
-										timeout: dialogOptions?.timeout,
+										timeout: dialogTimeoutMs,
 										onTimeout: dialogOptions?.onTimeout,
 										onTimeoutStart: dialogOptions?.onTimeoutStart,
 										onTimeoutReset: dialogOptions?.onTimeoutReset,
@@ -664,8 +702,28 @@ export class ExtensionUiController {
 					};
 				}),
 			);
+			if (timedOut && !dialogOptions?.signal?.aborted && !steered.signal.aborted) {
+				if (!this.#timeoutRecoveryUsed) {
+					this.#timeoutRecoveryUsed = true;
+					const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
+					const steerText = routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER;
+					this.#enqueueingTimeoutSteer = true;
+					try {
+						await session.steer(steerText);
+					} catch {
+						// Failed recovery enqueue must never turn a timeout into a grant.
+					} finally {
+						this.#enqueueingTimeoutSteer = false;
+					}
+				}
+				throw new ToolApprovalTimeoutError();
+			}
+			if (choice !== undefined) {
+				this.#timeoutRecoveryUsed = false;
+			}
 			return approvalAnswerForChoice(prompt, choice);
 		} finally {
+			clearTimeout(deadlineTimer);
 			unsubscribe();
 		}
 	}

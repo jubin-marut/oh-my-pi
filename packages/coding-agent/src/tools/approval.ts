@@ -45,6 +45,22 @@ export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-
 
 export type ApprovalPolicy = "allow" | "deny" | "prompt";
 
+export const APPROVAL_TIMEOUT_INBOX_STEER =
+	"Not approved in time. Do not work around it. Send Inbox a durable ask with the exact command and why, then continue other work.";
+
+export const APPROVAL_TIMEOUT_STOP_STEER =
+	"Not approved in time. STOP — do not repeat, work around, or send another ask for the timed-out action.";
+
+/** Typed denial thrown when `tools.approvalTimeout` expires before a human answers. */
+export class ToolApprovalTimeoutError extends Error {
+	readonly code = "TOOL_APPROVAL_TIMEOUT";
+
+	constructor(message = "Tool approval timed out (tools.approvalTimeout).") {
+		super(message);
+		this.name = "ToolApprovalTimeoutError";
+	}
+}
+
 /** Every approval mode: the type below and `isApprovalMode` read from one list. */
 const APPROVAL_MODES = ["always-ask", "always-ask-cached", "write", "yolo"] as const;
 export type ApprovalMode = (typeof APPROVAL_MODES)[number];

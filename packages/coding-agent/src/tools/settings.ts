@@ -487,6 +487,32 @@ export const cfgToolsApprovalMode = register({
 	},
 });
 
+export const cfgToolsApprovalTimeout = register({
+	id: "tools.approvalTimeout",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Approval Timeout (seconds)",
+		description:
+			"Seconds before an unanswered interactive tool approval is denied and the turn is steered (0 = no deadline).",
+	},
+});
+
+export const cfgToolsApprovalTimeoutRouteToInbox = register({
+	id: "tools.approvalTimeoutRouteToInbox",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Approvals",
+		label: "Route Approval Timeouts to Inbox",
+		description:
+			"When true (default), timed-out tool approvals steer the agent to send Inbox a durable ask. Set false for Inbox itself to steer STOP without self-asking.",
+	},
+});
+
 // Folders where every action asks, in every approval mode and whatever was remembered.
 export const cfgToolsRestrictedFolders = register({
 	id: "tools.restrictedFolders",
