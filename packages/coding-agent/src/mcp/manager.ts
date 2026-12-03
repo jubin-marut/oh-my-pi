@@ -2158,6 +2158,7 @@ export class MCPManager implements MCPManagerApi {
 		const elsewhere =
 			!link.connected ||
 			mcpIdentity(spec) !== mcpIdentity(link.spec) ||
+			Boolean(spec.stateful) !== Boolean(link.spec.stateful) ||
 			(options.manual === true && (await link.hostMoved()));
 		if (elsewhere) {
 			await link.retarget(spec, signal);

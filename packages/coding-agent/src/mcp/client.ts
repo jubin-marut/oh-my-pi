@@ -79,6 +79,7 @@ export function projectRoots(cwd: string): MCPRoot[] {
 export function buildServerSpec(config: MCPServerConfig, cwd?: string): McpServerSpec {
 	const timeoutMs = resolveMCPTimeoutMs(config.timeout);
 	const { requestIdFormat } = config;
+	const stateful = config.stateful === true ? true : undefined;
 	switch (config.type) {
 		case undefined:
 		case "stdio": {
@@ -91,6 +92,7 @@ export function buildServerSpec(config: MCPServerConfig, cwd?: string): McpServe
 				env,
 				spawnEnv: workerEnvFromParent(env),
 				requestIdFormat,
+				...(stateful && { stateful }),
 				timeoutMs,
 			};
 		}
@@ -102,6 +104,7 @@ export function buildServerSpec(config: MCPServerConfig, cwd?: string): McpServe
 				headers: config.headers ?? {},
 				headerPolicy: config.headerPolicy,
 				requestIdFormat,
+				...(stateful && { stateful }),
 				timeoutMs,
 			};
 		default:
@@ -373,8 +376,9 @@ export class MCPConnectionTimeoutError extends Error {
  * connection, and the page asked for. An empty cursor is a cursor.
  */
 function catalogParams(connection: MCPServerConnection, cursor?: string): Record<string, unknown> {
+	const live = Boolean(connection.live || connection.config.stateful);
 	const params: Record<string, unknown> = {
-		_meta: { [OmpMeta.cache]: connection.live ? MCP_NO_STORE : MCP_STALE_OK },
+		_meta: { [OmpMeta.cache]: live ? MCP_NO_STORE : MCP_STALE_OK },
 	};
 	if (cursor !== undefined) params.cursor = cursor;
 	return params;
