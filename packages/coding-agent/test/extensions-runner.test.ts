@@ -1709,13 +1709,12 @@ describe("ExtensionRunner", () => {
 			expect(cancelled).toBe(1);
 		});
 
-		it("settles timeout denial, cancels preflight, grants nothing, and skips dispatch even if recovery stalls", async () => {
+		it("settles timeout denial, cancels preflight, writes no grants, and skips dispatch", async () => {
 			const { runner } = await setup({ "approval-events.ts": approvalEvents });
 			let cancelled = 0;
 			runner.setToolCallPreflight({ before: async () => undefined, cancel: () => cancelled++ });
-			const stalledRecovery = Promise.withResolvers<void>();
+			const grantSessionSpy = vi.spyOn(runner, "grantSessionApproval");
 			const approve = vi.fn(async () => {
-				void stalledRecovery.promise;
 				throw new ToolApprovalTimeoutError();
 			});
 			init(runner, { ui: uiWith(runner, { approve }) });
@@ -1729,7 +1728,7 @@ describe("ExtensionRunner", () => {
 			};
 
 			await expect(
-				wrap(spyTool, runner).execute("call-timeout-1", {}, undefined, undefined, toolContext("always-ask")),
+				wrap(spyTool, runner).execute("call-timeout-1", {}, undefined, undefined, toolContext("always-ask-cached")),
 			).rejects.toThrow("Tool approval timed out");
 
 			expect(rec).toEqual([
@@ -1742,12 +1741,15 @@ describe("ExtensionRunner", () => {
 			]);
 			expect(cancelled).toBe(1);
 			expect(executeCalls).toBe(0);
+			expect(grantSessionSpy).not.toHaveBeenCalled();
+			expect(runner.hasSessionApproval("dangerous_tool:exec")).toBe(false);
 			expect(approve).toHaveBeenCalledTimes(1);
 
-			// Confirm no session/persistent grant was recorded: a follow-up call still prompts.
+			// Under always-ask-cached (which reuses recorded grants), a follow-up call still prompts.
 			await expect(
-				wrap(spyTool, runner).execute("call-timeout-2", {}, undefined, undefined, toolContext("always-ask")),
+				wrap(spyTool, runner).execute("call-timeout-2", {}, undefined, undefined, toolContext("always-ask-cached")),
 			).rejects.toThrow("Tool approval timed out");
+			expect(grantSessionSpy).not.toHaveBeenCalled();
 			expect(approve).toHaveBeenCalledTimes(2);
 			expect(cancelled).toBe(2);
 			expect(executeCalls).toBe(0);
