@@ -679,7 +679,7 @@ function extractCommandUnits(
 function isBroadGitPromptRule(match: string, safeKind: "config" | "push" | "worktree"): boolean {
 	if (safeKind === "config") return /^git config(?: \*)?$/u.test(match);
 	if (safeKind === "push") {
-		return /^(?:git push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
+		return /^(?:git (?:-\* )?push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
 	}
 	return /^git worktree remove(?: .*)?$/u.test(match);
 }
