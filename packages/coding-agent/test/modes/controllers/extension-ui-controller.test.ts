@@ -685,36 +685,60 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.approvalSlot()).toBe(false);
 	});
 
-	it("throws ToolApprovalTimeoutError and steers Inbox by default when tools.approvalTimeout expires", async () => {
+	it("throws ToolApprovalTimeoutError with agent attribution and steers Inbox by default when tools.approvalTimeout expires", async () => {
 		const h = makeHarness();
-		h.ctx.session.steer = async text => h.queueSteer(text);
+		const steerCalls: Array<{ text: string; attribution?: string }> = [];
+		h.ctx.session.steer = async (text, _images, opts) => {
+			steerCalls.push({ text, attribution: opts?.attribution });
+			h.queueSteer(text);
+		};
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
 		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toThrow("Tool approval timed out");
+		await Promise.resolve();
 		expect(h.approvalSlot()).toBe(false);
-		expect(h.steering()).toEqual([
-			"Not approved in time. Do not work around it. Send Inbox a durable ask with the exact command and why, then continue other work.",
+		expect(steerCalls).toEqual([
+			{
+				text: "Not approved in time. Do not work around it. Send Inbox a durable ask with the exact command and why, then continue other work.",
+				attribution: "agent",
+			},
 		]);
 	});
 
 	it("steers STOP without self-asking Inbox when tools.approvalTimeoutRouteToInbox is false", async () => {
 		const h = makeHarness();
-		h.ctx.session.steer = async text => h.queueSteer(text);
+		const steerCalls: Array<{ text: string; attribution?: string }> = [];
+		h.ctx.session.steer = async (text, _images, opts) => {
+			steerCalls.push({ text, attribution: opts?.attribution });
+			h.queueSteer(text);
+		};
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
 		cfgToolsApprovalTimeoutRouteToInbox.override(h.ctx.settings, false);
 		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toThrow("Tool approval timed out");
+		await Promise.resolve();
 		expect(h.approvalSlot()).toBe(false);
-		expect(h.steering()).toEqual([
-			"Not approved in time. STOP — do not repeat, work around, or send another ask for the timed-out action.",
+		expect(steerCalls).toEqual([
+			{
+				text: "Not approved in time. STOP — do not repeat, work around, or send another ask for the timed-out action.",
+				attribution: "agent",
+			},
 		]);
 	});
 
-	it("emits at most one timeout recovery steer per episode until genuine human input resets it", async () => {
+	it("emits at most one timeout recovery steer per episode; agent steers do not reset it, genuine human input does", async () => {
 		const h = makeHarness();
-		h.ctx.session.steer = async text => h.queueSteer(text);
+		const steerCalls: string[] = [];
+		h.ctx.session.steer = async text => {
+			steerCalls.push(text);
+			h.agent.steer({ role: "user", content: text, attribution: "agent", timestamp: Date.now() });
+		};
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
 		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toThrow("Tool approval timed out");
+		await Promise.resolve();
+		// An agent-attributed steer arriving on the queue must NOT reset the recovery episode.
+		h.agent.steer({ role: "user", content: "synthetic agent note", attribution: "agent", timestamp: Date.now() });
 		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toThrow("Tool approval timed out");
-		expect(h.steering()).toHaveLength(1);
+		await Promise.resolve();
+		expect(steerCalls).toHaveLength(1);
 
 		// Genuine human approval before deadline resets the episode without adding a steer.
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 5);
@@ -722,20 +746,20 @@ describe("ExtensionUiController tool approval", () => {
 		now = 2_000;
 		h.press("enter");
 		expect(await approved).toBe("once");
-		expect(h.steering()).toHaveLength(1);
+		expect(steerCalls).toHaveLength(1);
 
 		// Next timeout after genuine human input emits one new recovery steer.
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
 		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toThrow("Tool approval timed out");
-		expect(h.steering()).toHaveLength(2);
+		await Promise.resolve();
+		expect(steerCalls).toHaveLength(2);
 	});
 
-	it("expires a queued approval from admission and never grants when steer enqueue throws", async () => {
+	it("settles typed denial immediately even when recovery steer enqueue stalls forever or rejects", async () => {
 		const h = makeHarness();
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
-		h.ctx.session.steer = async () => {
-			throw new Error("steer failed");
-		};
+		const stalled = Promise.withResolvers<void>();
+		h.ctx.session.steer = () => stalled.promise;
 		const [first, second] = await Promise.allSettled([
 			h.controller.showCollabAwareApproval(prompt),
 			h.controller.showCollabAwareApproval({ ...prompt, full: "Allow tool: write" }),
