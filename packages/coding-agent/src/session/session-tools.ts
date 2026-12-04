@@ -21,6 +21,22 @@ import type {
 	ToolInfo,
 } from "../extensibility/extensions";
 import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes";
+
+const GEMINI_4_NEON_PREFIX_RE = /(?:^|\/)gemini-4-neon$/iu;
+
+/**
+ * Whether mid-session base-prompt rebuilds and tool-roster churn should freeze
+ * for `model` to preserve prefix caching. Explicit `thinking.prefixBinding` wins;
+ * otherwise `gemini-4-neon` defaults to frozen.
+ */
+export function isPrefixBoundModel(
+	model: { id?: string; thinking?: { prefixBinding?: boolean } } | null | undefined,
+): boolean {
+	if (!model) return false;
+	if (model.thinking?.prefixBinding === true) return true;
+	if (model.thinking?.prefixBinding === false) return false;
+	return GEMINI_4_NEON_PREFIX_RE.test(model.id ?? "");
+}
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
@@ -1992,7 +2008,7 @@ export class SessionTools {
 	 * or switched in later, stays frozen.
 	 */
 	#implicitRebuildBinding(): "free" | "frozen" | { promptDigest: string } {
-		if (this.#lastAppliedToolSignature === undefined || this.#host.model()?.thinking?.prefixBinding !== true) {
+		if (this.#lastAppliedToolSignature === undefined || !isPrefixBoundModel(this.#host.model())) {
 			return "free";
 		}
 		const latest = this.#latestReply();
@@ -2006,7 +2022,7 @@ export class SessionTools {
 	 */
 	#recordPromptRoster(toolNames: readonly string[]): void {
 		this.#promptRosterHeld = false;
-		if (this.#host.model()?.thinking?.prefixBinding !== true) {
+		if (!isPrefixBoundModel(this.#host.model())) {
 			this.#basePromptRoster = undefined;
 			return;
 		}

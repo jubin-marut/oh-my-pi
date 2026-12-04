@@ -22,15 +22,37 @@ import {
 	cfgExtendedContext,
 } from "./context-settings";
 
+const GEMINI_4_NEON_RE = /(?:^|\/)gemini-4-neon$/iu;
+/** Default auto-compaction target (225K) for gemini-4-neon to bound Vertex implicit-cache miss cost. */
+export const GEMINI_4_NEON_DEFAULT_COMPACTION_TOKENS = 225_000;
+
+function applyDefaultModelCompactionTarget(
+	configured: CompactionSettings,
+	applied: CompactionSettings,
+	hasExplicitModelMatch: boolean,
+	model: { provider: string; id: string } | null | undefined,
+): CompactionSettings {
+	if (hasExplicitModelMatch || !model || !GEMINI_4_NEON_RE.test(model.id)) return applied;
+	if (configured.thresholdTokens > 0) return applied;
+	return {
+		...applied,
+		thresholdPercent: -1,
+		thresholdTokens: GEMINI_4_NEON_DEFAULT_COMPACTION_TOKENS,
+	};
+}
+
 /** The compaction policy in force for `model`: the configured policy with its `compaction.modelThresholds` entry applied. */
 export function resolveModelCompactionSettings(
 	scope: ScopeLike,
 	model: { provider: string; id: string } | null | undefined,
 ): CompactionSettings {
+	const configured = cfgCompaction.get(scope);
 	const thresholds = cfgCompactionModelThresholdsEnabled.get(scope)
 		? cfgCompactionModelThresholds.get(scope)
 		: undefined;
-	return applyModelCompactionThreshold(cfgCompaction.get(scope), thresholds, model);
+	const match = matchModelCompactionThreshold(thresholds, model);
+	const applied = applyModelCompactionThreshold(configured, thresholds, model);
+	return applyDefaultModelCompactionTarget(configured, applied, match !== undefined, model);
 }
 
 /** Where auto-compaction triggers for `model` and which setting decides it, for the model hub preview. */
@@ -40,7 +62,8 @@ export function describeModelCompactionPoint(scope: ScopeLike, model: Model): Mo
 		? cfgCompactionModelThresholds.get(scope)
 		: undefined;
 	const match = matchModelCompactionThreshold(thresholds, model);
-	const settings = applyModelCompactionThreshold(configured, thresholds, model);
+	const applied = applyModelCompactionThreshold(configured, thresholds, model);
+	const settings = applyDefaultModelCompactionTarget(configured, applied, match !== undefined, model);
 	const contextWindow = model.contextWindow ?? 0;
 	const trigger = settings.enabled && contextWindow > 0 ? resolveTrigger(settings, contextWindow) : undefined;
 	return {
