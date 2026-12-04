@@ -108,6 +108,22 @@ import {
 import type { LocalProtocolOptions } from "../internal-urls";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
 
+const GEMINI_4_NEON_PREFIX_RE = /(?:^|\/)gemini-4-neon$/iu;
+
+/**
+ * Whether mid-session base-prompt rebuilds and tool-roster churn should freeze
+ * for `model` to preserve prefix caching. Explicit `thinking.prefixBinding` wins;
+ * otherwise `gemini-4-neon` defaults to frozen.
+ */
+export function isPrefixBoundModel(
+	model: { id?: string; thinking?: { prefixBinding?: boolean } } | null | undefined,
+): boolean {
+	if (!model) return false;
+	if (model.thinking?.prefixBinding === true) return true;
+	if (model.thinking?.prefixBinding === false) return false;
+	return GEMINI_4_NEON_PREFIX_RE.test(model.id ?? "");
+}
+
 /**
  * Registered tools a mode may activate mid-session that `active` leaves out, for {@link Agent.setStandbyTools}:
  * goal mode activates `goal`, and declaring it only then re-writes Anthropic's cached prompt (issue #19826).
@@ -1993,7 +2009,7 @@ export class SessionTools {
 	 * or switched in later, stays frozen.
 	 */
 	#implicitRebuildBinding(): "free" | "frozen" | { promptDigest: string } {
-		if (this.#lastAppliedToolSignature === undefined || this.#host.model()?.thinking?.prefixBinding !== true) {
+		if (this.#lastAppliedToolSignature === undefined || !isPrefixBoundModel(this.#host.model())) {
 			return "free";
 		}
 		const latest = this.#latestReply();
@@ -2007,7 +2023,7 @@ export class SessionTools {
 	 */
 	#recordPromptRoster(toolNames: readonly string[]): void {
 		this.#promptRosterHeld = false;
-		if (this.#host.model()?.thinking?.prefixBinding !== true) {
+		if (!isPrefixBoundModel(this.#host.model())) {
 			this.#basePromptRoster = undefined;
 			return;
 		}
