@@ -23,6 +23,8 @@ export interface MCPServer {
 	requestIdFormat?: MCPRequestIdFormat;
 	/** Include server-provided instructions in the system prompt (default: true) */
 	instructions?: boolean;
+	/** Hold a dedicated, eagerly-started, non-idle-stopped upstream per session (default: false) */
+	stateful?: boolean;
 	/** Command to run (for stdio transport) */
 	command?: string;
 	/** Command arguments */
@@ -79,6 +81,7 @@ export function isSameMCPConnection(left: MCPServer, right: MCPServer): boolean 
 	// Normalize against the allocator's own default so an explicit "number" is
 	// equivalent to leaving the option unset, not a distinct connection.
 	if ((left.requestIdFormat ?? "number") !== (right.requestIdFormat ?? "number")) return false;
+	if (Boolean(left.stateful) !== Boolean(right.stateful)) return false;
 
 	const leftTransport = left.transport ?? (left.command ? "stdio" : left.url ? "http" : "stdio");
 	const rightTransport = right.transport ?? (right.command ? "stdio" : right.url ? "http" : "stdio");

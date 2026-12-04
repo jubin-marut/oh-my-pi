@@ -95,6 +95,14 @@ interface MCPServerConfigBase {
 	 * parse this option; providers for other tools' formats ignore it.
 	 */
 	instructions?: boolean;
+	/**
+	 * Mark this server as holding per-session process state (such as a durable role lease).
+	 * When true: eagerly starts on connect bypassing cached discovery/list entries, never
+	 * idle-stops while the owning session is live (including on MCP 2026-07-28), isolates
+	 * each session into its own unit, and stops immediately when that session disconnects.
+	 * OMP-specific: supported by native config, standalone mcp.json/.mcp.json, and OMP plugins.
+	 */
+	stateful?: boolean;
 	/** Authentication configuration (optional) */
 	auth?: MCPAuthConfig;
 	/** OAuth configuration for servers requiring explicit client credentials */

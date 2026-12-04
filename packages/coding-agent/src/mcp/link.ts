@@ -460,7 +460,9 @@ export class HostLink implements MCPTransport {
 			}
 			this.#retaking = undefined;
 			// Compared after the attach: its era probe may have refreshed the credentials too.
-			const identityChanged = mcpIdentity(this.#spec) !== mcpIdentity(replaced);
+			const identityChanged =
+				mcpIdentity(this.#spec) !== mcpIdentity(replaced) ||
+				Boolean(this.#spec.stateful) !== Boolean(replaced.stateful);
 			let reloaded: Promise<void> = Promise.resolve();
 			try {
 				reloaded = Promise.resolve(this.onReattach?.({ identityChanged }));

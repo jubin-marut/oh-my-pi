@@ -748,9 +748,11 @@ export class McpEndpoint implements ModuleUnit {
 		signal: AbortSignal,
 		onProgress: ((progress: Record<string, unknown>) => void) | undefined,
 	): Promise<Record<string, unknown>> {
-		// The store is bypassed for results that are not cacheable, for MRTR retries, and on request.
+		// The store is bypassed for results that are not cacheable, for stateful units,
+		// for MRTR retries, and on request.
 		if (
 			!isCacheableMethod(method) ||
+			this.#spec.stateful ||
 			params.inputResponses !== undefined ||
 			params.requestState !== undefined ||
 			hint === MCP_NO_STORE
@@ -1267,6 +1269,7 @@ export class McpEndpoint implements ModuleUnit {
 		this.#idleTimer = undefined;
 		const current = this.#current;
 		if (this.#idleMs <= 0 || !current || this.#inflight > 0 || this.#forwarded > 0) return;
+		if (this.#spec.stateful) return;
 		if (this.era === "legacy" && current.sessionBearing) return;
 		// Every change of activity re-arms the timer, so it only fires after a full quiet period.
 		this.#idleTimer = setTimeout(() => void this.#stopPeer("idle"), this.#idleMs);
