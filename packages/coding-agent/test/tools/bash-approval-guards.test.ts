@@ -315,6 +315,28 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("allow");
 		});
 	});
+	it("respects explicit operator allow rules for ghx pr merge (e.g. inbox.yml), while still prompting without allow", () => {
+		const allowInbox = createBashTool(
+			{
+				"bash.patterns": [{ match: "ghx run work -- pr merge * --repo jubin-marut/*", approval: "allow" }],
+			},
+			{ cwd: "/tmp" },
+		);
+		expect(
+			resolveApproval(
+				allowInbox,
+				{ command: "ghx run work -- pr merge 15 --repo jubin-marut/agent-skills --merge --delete-branch" },
+				"yolo",
+			).policy,
+		).toBe("allow");
+		expect(
+			resolveApproval(
+				allowInbox,
+				{ command: "ghx run work -- pr merge 15 --repo Marut-AI/platform --merge" },
+				"yolo",
+			).policy,
+		).toBe("prompt");
+	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
 		withGitRepo((cwd, git) => {

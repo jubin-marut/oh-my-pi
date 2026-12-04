@@ -474,7 +474,7 @@ function findBashApprovalPatternRule(
 type BashPatternDecision =
 	| { kind: "deny"; rule: BashApprovalPatternRule }
 	| { kind: "prompt"; rule: BashApprovalPatternRule }
-	| { kind: "allow" }
+	| { kind: "allow"; rule?: BashApprovalPatternRule }
 	| { kind: "unmatched" };
 
 /** One `bash.patterns` view: its rules plus the env names its `allow` rules may strip. */
@@ -530,7 +530,7 @@ function resolveBashPatternDecision(
 	);
 	if (patternRule?.approval === "deny") return { kind: "deny", rule: patternRule };
 	if (patternRule?.approval === "prompt") return { kind: "prompt", rule: patternRule };
-	if (patternRule?.approval === "allow") return { kind: "allow" };
+	if (patternRule?.approval === "allow") return { kind: "allow", rule: patternRule };
 	return { kind: "unmatched" };
 }
 
@@ -1011,6 +1011,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			extensionRoot,
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,
+			baseAllowMatch: decision.kind === "allow" ? decision.rule?.match : undefined,
 			cliPolicies: cfgBashCliPolicies.get(this.session.settings),
 			matchesPattern: commandMatchesBashApprovalPattern,
 		});

@@ -18,6 +18,7 @@ const API_VALUE_OPTIONS: Record<string, true> = {
 	repo: true,
 };
 const API_BOOLEAN_OPTIONS: Record<string, true> = {
+	"allow-escape-sequences": true,
 	include: true,
 	paginate: true,
 	silent: true,

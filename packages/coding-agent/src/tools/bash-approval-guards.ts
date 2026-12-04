@@ -36,6 +36,7 @@ export interface SemanticBashGuardInput {
 	extensionRoot: string;
 	baseKind: "deny" | "prompt" | "allow" | "unmatched";
 	basePromptMatch?: string;
+	baseAllowMatch?: string;
 	matchesPattern: (text: string, pattern: string) => boolean;
 	cliPolicies?: BashCliPolicies;
 }
@@ -817,7 +818,14 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		if (argv.length === 0) continue;
 
 		const ghReason = githubMutationApproval(argv, unknown);
-		if (ghReason) return { kind: "prompt", reason: ghReason };
+		const isExplicitPrMergeAllow =
+			input.baseKind === "allow" &&
+			/\bpr merge\b/u.test(input.baseAllowMatch ?? "") &&
+			units.length === 1 &&
+			unknown.length === 0 &&
+			argv.includes("pr") &&
+			argv.includes("merge");
+		if (ghReason && !isExplicitPrMergeAllow) return { kind: "prompt", reason: ghReason };
 
 		if (argv[0] === "cd") continue;
 		nonCdUnits++;
