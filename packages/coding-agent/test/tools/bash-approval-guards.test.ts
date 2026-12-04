@@ -253,6 +253,24 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("prompt");
 		});
 	});
+	it("tracks cd <worktree> across multiline commit + push commands in rawSegments", () => {
+		withGitRepo(cwd => {
+			const bash = createBashTool(
+				{
+					"bash.allowCompoundCommands": true,
+					"bash.patterns": [{ match: "git push *", approval: "prompt" }],
+				},
+				{ cwd: "/tmp" },
+			);
+			expect(
+				resolveApproval(
+					bash,
+					{ command: `cd ${cwd} && git commit -m "line1\n- line2" && git push -u origin feature/topic` },
+					"yolo",
+				).policy,
+			).toBe("allow");
+		});
+	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
 		withGitRepo((cwd, git) => {

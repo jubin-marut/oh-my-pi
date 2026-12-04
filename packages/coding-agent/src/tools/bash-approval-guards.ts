@@ -672,6 +672,7 @@ function extractCommandUnits(
 		curWords.push({ raw: token.raw, value: token.value });
 	}
 	flushSegment();
+	let dir = initialDir;
 	const literalVars = new Map<string, string>();
 	const SIMPLE_VAR_REF = /^"?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"?$/u;
 	for (const seg of rawSegments) {
@@ -721,8 +722,15 @@ function extractCommandUnits(
 			assignNames,
 			unknown,
 			strictlyLiteral: unknown.length === 0,
-			directory: initialDir,
+			directory: dir,
 		});
+		if (argv[0] === "cd") {
+			if (unknown.length === 0 && argv.length === 2) {
+				dir = advanceApprovalDirectory(dir, argv[1]!);
+			} else {
+				dir = { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
+			}
+		}
 	}
 	return { units, sawNonLiteralChain: true };
 }
