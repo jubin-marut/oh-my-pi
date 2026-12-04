@@ -808,7 +808,8 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 			if (/[\n;&|]/u.test(token.raw)) commandStart = true;
 			continue;
 		}
-		if (/[<>`$\r]/u.test(token.raw) || token.raw.startsWith("#")) return false;
+		const isSingleQuoted = token.raw.length >= 2 && token.raw.startsWith("'") && token.raw.endsWith("'");
+		if ((!isSingleQuoted && /[<>`$\r]/u.test(token.raw)) || token.raw.startsWith("#")) return false;
 		if (commandStart) {
 			if (!names.has(token.value)) return false;
 			commands++;
