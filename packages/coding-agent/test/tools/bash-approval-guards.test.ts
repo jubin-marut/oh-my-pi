@@ -144,6 +144,15 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			expect(resolveApproval(bash, { command: cmd }, "yolo").policy).toBe("allow");
 		});
 	});
+	it("allows read-only git config chained with non-git commands under git config * rule, while prompting writes", () => {
+		const bash = createBashTool({ "bash.patterns": [{ match: "git config *", approval: "prompt" }] }, { cwd: "/tmp" });
+		expect(resolveApproval(bash, { command: "printf 'tools\\n' && git config --get user.name" }, "yolo").policy).toBe(
+			"allow",
+		);
+		expect(resolveApproval(bash, { command: "printf 'tools\\n' && git config user.name foo" }, "yolo").policy).toBe(
+			"prompt",
+		);
+	});
 	it("allows git -C <dir> push -u origin <feature> under git -* push * rule, while still prompting git -c push", () => {
 		withGitRepo(cwd => {
 			const bash = createBashTool(

@@ -813,6 +813,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	let allGitPushesSafe = true;
 	let gitDiscardCount = 0;
 	let allGitDiscardsInWorktree = true;
+	let gitConfigCount = 0;
+	let allGitConfigsReadOnly = true;
 	for (const unit of units) {
 		const { argv, assignNames, unknown, directory, strictlyLiteral } = unit;
 		if (argv.length === 0) continue;
@@ -902,15 +904,13 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			continue;
 		}
 
-		if (
-			semanticEligible &&
-			sub === "config" &&
-			!git.configOverride &&
-			!git.unknown &&
-			isGitConfigRead(git.argv.slice(2))
-		) {
-			safeKinds.add("config");
-			continue;
+		if (sub === "config") {
+			gitConfigCount++;
+			if (!git.configOverride && !git.unknown && isGitConfigRead(git.argv.slice(2))) {
+				safeKinds.add("config");
+				continue;
+			}
+			allGitConfigsReadOnly = false;
 		}
 		if (semanticEligible && sub === "worktree" && git.argv[2] === "remove" && isSafeWorktreeRemoval(git)) {
 			safeKinds.add("worktree");
@@ -952,6 +952,9 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			return { kind: "allow" };
 		}
 		if (gitDiscardCount > 0 && allGitDiscardsInWorktree && isBroadGitPromptRule(promptMatch, "worktree-discard")) {
+			return { kind: "allow" };
+		}
+		if (gitConfigCount > 0 && allGitConfigsReadOnly && isBroadGitPromptRule(promptMatch, "config")) {
 			return { kind: "allow" };
 		}
 		if (allUnitsSafe && safeKinds.size === 1) {
