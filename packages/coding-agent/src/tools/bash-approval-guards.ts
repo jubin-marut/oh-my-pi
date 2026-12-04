@@ -582,24 +582,61 @@ function extractCommandUnits(
 		});
 		return { units, sawNonLiteralChain: false };
 	}
+	const SIMPLE_VAR_REF = /^"?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"?$/u;
 	if (analysis?.valid && analysis.andChain && !analysis.hasComment) {
 		let dir = initialDir;
 		let sawNonLiteralChain = false;
+		const literalVars = new Map<string, string>();
 		for (const clause of analysis.andChain) {
 			if (clause.simple) {
 				const simple = clause.simple;
-				const unknown = detectUnknownArgvIndices(simple);
+				if (simple.argv.length === 0) {
+					for (const tok of lexShellCommand(clause.text)) {
+						if (tok.kind !== "word") continue;
+						const eq = tok.value.indexOf("=");
+						if (eq <= 0) continue;
+						const rawName = tok.value.slice(0, eq);
+						if (rawName.endsWith("+")) {
+							literalVars.delete(rawName.slice(0, -1));
+						} else if (!rawWordIsDynamic(tok.raw)) {
+							literalVars.set(rawName, tok.value.slice(eq + 1));
+						} else {
+							literalVars.delete(rawName);
+						}
+					}
+					continue;
+				}
+				let unknown = detectUnknownArgvIndices(simple);
+				let argv = simple.argv;
+				if (unknown.length > 0 && literalVars.size > 0) {
+					const rawWords = lexShellCommand(clause.text).filter(t => t.kind === "word");
+					const resolvedArgv = [...simple.argv];
+					const remainingUnknown: number[] = [];
+					for (const idx of unknown) {
+						const raw = rawWords[idx + simple.assignNames.length]?.raw ?? "";
+						const m = SIMPLE_VAR_REF.exec(raw);
+						const varName = m?.[1] ?? m?.[2];
+						if (varName && literalVars.has(varName)) {
+							resolvedArgv[idx] = literalVars.get(varName)!;
+						} else {
+							remainingUnknown.push(idx);
+						}
+					}
+					argv = resolvedArgv;
+					unknown = remainingUnknown;
+				}
+				const strictlyLiteral = (simple.strictlyLiteral || unknown.length === 0) && unknown.length === 0;
 				units.push({
 					text: clause.text,
-					argv: simple.argv,
+					argv,
 					assignNames: simple.assignNames,
 					unknown,
-					strictlyLiteral: simple.strictlyLiteral,
+					strictlyLiteral,
 					directory: dir,
 				});
-				if (simple.argv[0] === "cd") {
-					if (simple.strictlyLiteral && simple.argv.length === 2) {
-						dir = advanceApprovalDirectory(dir, simple.argv[1]!);
+				if (argv[0] === "cd") {
+					if (strictlyLiteral && argv.length === 2) {
+						dir = advanceApprovalDirectory(dir, argv[1]!);
 					} else {
 						dir = { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
 						sawNonLiteralChain = true;
@@ -674,7 +711,6 @@ function extractCommandUnits(
 	flushSegment();
 	let dir = initialDir;
 	const literalVars = new Map<string, string>();
-	const SIMPLE_VAR_REF = /^"?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"?$/u;
 	for (const seg of rawSegments) {
 		const assignNames: string[] = [];
 		let start = 0;

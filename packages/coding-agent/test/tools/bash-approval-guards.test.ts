@@ -301,6 +301,20 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			fs.rmSync(wtRoot, { recursive: true, force: true });
 		}
 	});
+	it("resolves literal W=/path && cd \"$W\" && git push in andChain", () => {
+		withGitRepo(cwd => {
+			const bash = createBashTool(
+				{
+					"bash.allowCompoundCommands": true,
+					"bash.patterns": [{ match: "git push *", approval: "prompt" }],
+				},
+				{ cwd: "/tmp" },
+			);
+			expect(
+				resolveApproval(bash, { command: `W=${cwd} && cd "$W" && git push -u origin feature/topic` }, "yolo").policy,
+			).toBe("allow");
+		});
+	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
 		withGitRepo((cwd, git) => {
