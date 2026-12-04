@@ -41,6 +41,12 @@ export interface BashCliPolicy {
 	globalBoolFlags?: string[];
 	/** Global flags that always force a prompt (e.g. ["-c", "--git-dir", "--work-tree"]). */
 	promptGlobalFlags?: string[];
+	/**
+	 * Optional regex tested against values of `globalValueFlags` (e.g. `-p`/`--profile`).
+	 * When set, non-matching literal values skip this CLI policy (so non-prod profiles pass),
+	 * while matching, missing, or dynamic values remain governed (fail-closed).
+	 */
+	promptGlobalFlagValuePattern?: string;
 	/** Per-subcommand policies keyed by the actual subcommand token. */
 	subcommands: Record<string, BashCliSubcommandPolicy>;
 }

@@ -52,6 +52,8 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 
 	let i = unwrapped.start + 1;
 	let sawUncertainGlobalFlag = false;
+	const globalValues: string[] = [];
+	let sawDynamicGlobalValue = false;
 	while (i < argv.length) {
 		const token = argv[i]!;
 		if (token === "--") {
@@ -78,15 +80,25 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 				return { kind: "prompt", reason: `${unwrapped.cli} (${pf} requires approval)` };
 			}
 		}
-
 		const matchedValue = globalValueFlags.find(vf => matchesFlag(token, vf));
 		if (matchedValue) {
 			// `--flag=value` or attached short flag `-C/path` consumes 1 token; separate value consumes 2.
-			const attached = token.includes("=") || (matchedValue.length === 2 && token.length > 2);
-			i += attached ? 1 : 2;
+			const eqIdx = token.indexOf("=");
+			if (eqIdx >= 0) {
+				globalValues.push(token.slice(eqIdx + 1));
+				i += 1;
+			} else if (matchedValue.length === 2 && token.length > 2) {
+				globalValues.push(token.slice(2));
+				i += 1;
+			} else {
+				if (i + 1 < argv.length) {
+					if (unknown.has(i + 1)) sawDynamicGlobalValue = true;
+					else globalValues.push(argv[i + 1]!);
+				}
+				i += 2;
+			}
 			continue;
 		}
-
 		if (globalBoolFlags.some(bf => token === bf)) {
 			i++;
 			continue;
@@ -104,6 +116,12 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 	const subcommand = argv[i]!;
 	const subPolicy: BashCliSubcommandPolicy | undefined = policy.subcommands[subcommand];
 	if (!subPolicy) return { kind: "none" };
+	if (policy.promptGlobalFlagValuePattern && !sawDynamicGlobalValue && globalValues.length > 0) {
+		const re = new RegExp(policy.promptGlobalFlagValuePattern, "iu");
+		if (globalValues.every(v => !re.test(v))) {
+			return { kind: "none" };
+		}
+	}
 	if (sawUncertainGlobalFlag) {
 		return { kind: "prompt", reason: `${unwrapped.cli} (uncertain global flag)` };
 	}

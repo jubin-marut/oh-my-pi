@@ -124,6 +124,29 @@ describe("bash.cliPolicies argv-level approval matcher", () => {
 		expect(decision(bash, 'git --no-pager -C "$dir" status').policy).toBe("allow");
 		expect(decision(bash, 'git -C"$dir" config user.email x@y.com').policy).toBe("prompt");
 	});
+	it("gates only prod profiles when promptGlobalFlagValuePattern is set, allowing non-prod kstage/dev writes", () => {
+		const bash = makeBash({
+			marut: {
+				globalValueFlags: ["-p", "--profile"],
+				promptGlobalFlagValuePattern: "(?:^|[-_])prod(?:$|[-_0-9])",
+				subcommands: {
+					api: {
+						allow: ["GET"],
+						allowFlags: ["--help", "-h"],
+						promptFlags: ["--allow-write"],
+						default: "prompt",
+					},
+				},
+			},
+		});
+		expect(decision(bash, "marut -p auditless-kstage-v2 api POST /deploy --allow-write").policy).toBe("allow");
+		expect(decision(bash, "marut -p dev-garuda api POST /deploy --allow-write").policy).toBe("allow");
+		expect(decision(bash, "marut -p auditless-prod-2 api POST /deploy --allow-write").policy).toBe("prompt");
+		expect(decision(bash, "marut -p oath-user-prod api POST /execute/query").policy).toBe("prompt");
+		expect(decision(bash, "marut -p auditless-prod-2 api GET /status").policy).toBe("allow");
+		expect(decision(bash, "marut api POST /deploy --allow-write").policy).toBe("prompt");
+		expect(decision(bash, 'marut -p "$PROF" api POST /deploy --allow-write').policy).toBe("prompt");
+	});
 
 	it("supports deny default in cliPolicies", () => {
 		const bash = makeBash({
