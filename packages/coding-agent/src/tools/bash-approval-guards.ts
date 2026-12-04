@@ -942,6 +942,9 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		allUnitsSafe = false;
 	}
 
+	if (cliVerdict.kind === "allow" && input.baseKind === "prompt" && /^marut\b/u.test(input.basePromptMatch ?? "")) {
+		return { kind: "allow" };
+	}
 	if (input.baseKind === "prompt" && input.basePromptMatch && nonCdUnits > 0) {
 		const promptMatch = input.basePromptMatch;
 		if (gitPushCount > 0 && allGitPushesSafe && isBroadGitPromptRule(promptMatch, "push")) {

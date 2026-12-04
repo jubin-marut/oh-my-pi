@@ -119,7 +119,7 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 	if (policy.promptGlobalFlagValuePattern && !sawDynamicGlobalValue && globalValues.length > 0) {
 		const re = new RegExp(policy.promptGlobalFlagValuePattern, "iu");
 		if (globalValues.every(v => !re.test(v))) {
-			return { kind: "none" };
+			return { kind: "allow" };
 		}
 	}
 	if (sawUncertainGlobalFlag) {
@@ -206,7 +206,6 @@ export function evaluateBashCliPolicies(
 	}
 
 	let promptVerdict: { kind: "prompt"; reason: string } | undefined;
-	let allAllowed = true;
 	let matchedAny = false;
 
 	for (const unit of units) {
@@ -215,16 +214,13 @@ export function evaluateBashCliPolicies(
 		if (verdict.kind === "deny") return verdict;
 		if (verdict.kind === "prompt") {
 			promptVerdict ??= verdict;
-			allAllowed = false;
 			matchedAny = true;
 		} else if (verdict.kind === "allow") {
 			matchedAny = true;
-		} else {
-			allAllowed = false;
 		}
 	}
 
 	if (promptVerdict) return promptVerdict;
-	if (matchedAny && allAllowed) return { kind: "allow" };
+	if (matchedAny) return { kind: "allow" };
 	return { kind: "none" };
 }

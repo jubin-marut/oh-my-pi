@@ -146,6 +146,37 @@ describe("bash.cliPolicies argv-level approval matcher", () => {
 		expect(decision(bash, "marut -p auditless-prod-2 api GET /status").policy).toBe("allow");
 		expect(decision(bash, "marut api POST /deploy --allow-write").policy).toBe("prompt");
 		expect(decision(bash, 'marut -p "$PROF" api POST /deploy --allow-write').policy).toBe("prompt");
+		const withLegacyGlob = new BashTool({
+			cwd: "/tmp",
+			hasUI: true,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({
+				"bash.allowCompoundCommands": true,
+				"bash.patterns": [{ match: "marut *--allow-write*--header*", approval: "prompt" }],
+				"bash.cliPolicies": {
+					marut: {
+						globalValueFlags: ["-p", "--profile"],
+						promptGlobalFlagValuePattern: "(?:^|[-_])prod(?:$|[-_0-9])",
+						subcommands: {
+							api: { allow: ["GET"], promptFlags: ["--allow-write"], default: "prompt" },
+						},
+					},
+				},
+			}),
+		} as unknown as ToolSession);
+		expect(
+			decision(
+				withLegacyGlob,
+				"echo ok && marut -p auditless-kstage-v2 api POST /deploy --allow-write --header 'X-Test: 1'",
+			).policy,
+		).toBe("allow");
+		expect(
+			decision(
+				withLegacyGlob,
+				"echo ok && marut -p auditless-prod-2 api POST /deploy --allow-write --header 'X-Test: 1'",
+			).policy,
+		).toBe("prompt");
 	});
 
 	it("supports deny default in cliPolicies", () => {
