@@ -735,10 +735,13 @@ function extractCommandUnits(
 	return { units, sawNonLiteralChain: true };
 }
 
-function isBroadGitPromptRule(match: string, safeKind: "config" | "push" | "worktree"): boolean {
+function isBroadGitPromptRule(match: string, safeKind: "config" | "push" | "worktree" | "worktree-discard"): boolean {
 	if (safeKind === "config") return /^git config(?: \*)?$/u.test(match);
 	if (safeKind === "push") {
 		return /^(?:git (?:-\* )?push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
+	}
+	if (safeKind === "worktree-discard") {
+		return /^git (?:-C \* )?(?:reset\*?--hard\*?|restore(?: \*)?|checkout --(?: \*)?)$/u.test(match);
 	}
 	return /^git worktree remove(?: .*)?$/u.test(match);
 }
@@ -771,6 +774,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	let allUnitsSafe = true;
 	let gitPushCount = 0;
 	let allGitPushesSafe = true;
+	let gitDiscardCount = 0;
+	let allGitDiscardsInWorktree = true;
 	for (const unit of units) {
 		const { argv, assignNames, unknown, directory, strictlyLiteral } = unit;
 		if (argv.length === 0) continue;
@@ -866,6 +871,18 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			safeKinds.add("worktree");
 			continue;
 		}
+		if (sub === "reset" || sub === "restore" || sub === "checkout") {
+			gitDiscardCount++;
+			if (
+				!git.directory ||
+				git.pathUncertain ||
+				git.configOverride ||
+				git.repositoryOverride ||
+				!/(?:^|\/)\.worktrees\//u.test(git.directory)
+			) {
+				allGitDiscardsInWorktree = false;
+			}
+		}
 		if (
 			semanticEligible &&
 			!git.configOverride &&
@@ -884,6 +901,9 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	if (input.baseKind === "prompt" && input.basePromptMatch && nonCdUnits > 0) {
 		const promptMatch = input.basePromptMatch;
 		if (gitPushCount > 0 && allGitPushesSafe && isBroadGitPromptRule(promptMatch, "push")) {
+			return { kind: "allow" };
+		}
+		if (gitDiscardCount > 0 && allGitDiscardsInWorktree && isBroadGitPromptRule(promptMatch, "worktree-discard")) {
 			return { kind: "allow" };
 		}
 		if (allUnitsSafe && safeKinds.size === 1) {

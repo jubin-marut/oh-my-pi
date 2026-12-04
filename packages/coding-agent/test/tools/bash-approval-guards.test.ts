@@ -271,6 +271,36 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("allow");
 		});
 	});
+	it("allows git reset --hard and restore inside .worktrees/ via cd or WT= var, while prompting outside .worktrees/", () => {
+		const wtRoot = fs.realpathSync(fs.mkdtempSync("/tmp/omp-wt-test-"));
+		const wtDir = path.join(wtRoot, ".worktrees", "feature-x");
+		const mainDir = path.join(wtRoot, "main-checkout");
+		fs.mkdirSync(wtDir, { recursive: true });
+		fs.mkdirSync(mainDir, { recursive: true });
+		try {
+			const bash = createBashTool(
+				{
+					"bash.allowCompoundCommands": true,
+					"bash.patterns": [
+						{ match: "git reset*--hard*", approval: "prompt" },
+						{ match: "git -C * restore *", approval: "prompt" },
+					],
+				},
+				{ cwd: "/tmp" },
+			);
+			expect(
+				resolveApproval(bash, { command: `cd ${wtDir} && git reset --hard origin/main` }, "yolo").policy,
+			).toBe("allow");
+			expect(
+				resolveApproval(bash, { command: `WT=${wtDir}\ngit -C "$WT" restore --staged foo.ts` }, "yolo").policy,
+			).toBe("allow");
+			expect(
+				resolveApproval(bash, { command: `cd ${mainDir} && git reset --hard origin/main` }, "yolo").policy,
+			).toBe("prompt");
+		} finally {
+			fs.rmSync(wtRoot, { recursive: true, force: true });
+		}
+	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
 		withGitRepo((cwd, git) => {
