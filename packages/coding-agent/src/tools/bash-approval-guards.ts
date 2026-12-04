@@ -851,7 +851,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		}
 
 		const sub = git.argv[1] ?? "";
-		const isSafeWorktreeSubcmd = sub === "worktree" && (git.argv[2] === "list" || git.argv[2] === "prune");
+		const isSafeWorktreeSubcmd =
+			sub === "worktree" && (git.argv[2] === "list" || git.argv[2] === "prune" || git.argv[2] === "add");
 		const isReadOnlyConfig =
 			sub === "config" && !git.configOverride && !git.unknown && isGitConfigRead(git.argv.slice(2));
 		if (
