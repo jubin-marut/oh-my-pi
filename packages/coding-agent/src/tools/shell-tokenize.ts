@@ -67,6 +67,10 @@ export function lexShellCommand(command: string): ShellToken[] {
 		if (inDouble) {
 			if (ch === "\\" && i + 1 < command.length) {
 				const next = command[i + 1];
+				if (next === "\n") {
+					i++;
+					continue;
+				}
 				if (next === '"' || next === "\\" || next === "$" || next === "`") {
 					value += next;
 					i++;
@@ -75,6 +79,10 @@ export function lexShellCommand(command: string): ShellToken[] {
 			}
 			if (ch === '"') inDouble = false;
 			else value += ch;
+			continue;
+		}
+		if (ch === "\\" && command[i + 1] === "\n") {
+			i++;
 			continue;
 		}
 		if (

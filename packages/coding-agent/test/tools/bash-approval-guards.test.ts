@@ -137,6 +137,13 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		).toBe("allow");
 		expect(resolveApproval(bash, { command: 'git -C "$r" worktree remove foo' }, "yolo").policy).toBe("prompt");
 	});
+	it("allows safe feature push in multiline && \\ chain with $() under git push * rule", () => {
+		withGitRepo(cwd => {
+			const bash = createBashTool({ "bash.patterns": [{ match: "git push *", approval: "prompt" }] }, { cwd: "/tmp" });
+			const cmd = `W=${cwd} && cd "$W" && \\\necho ok && \\\ngit push -u origin feature/topic && \\\nPR=$(echo ok)`;
+			expect(resolveApproval(bash, { command: cmd }, "yolo").policy).toBe("allow");
+		});
+	});
 	it("allows git -C <dir> push -u origin <feature> under git -* push * rule, while still prompting git -c push", () => {
 		withGitRepo(cwd => {
 			const bash = createBashTool(
