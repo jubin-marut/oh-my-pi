@@ -772,13 +772,19 @@ function extractCommandUnits(
 	return { units, sawNonLiteralChain: true };
 }
 
-function isBroadGitPromptRule(match: string, safeKind: "config" | "push" | "worktree" | "worktree-discard"): boolean {
+function isBroadGitPromptRule(
+	match: string,
+	safeKind: "config" | "push" | "worktree" | "worktree-discard" | "worktree-force-remove",
+): boolean {
 	if (safeKind === "config") return /^git config(?: \*)?$/u.test(match);
 	if (safeKind === "push") {
 		return /^(?:git (?:-\* )?push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
 	}
 	if (safeKind === "worktree-discard") {
 		return /^git (?:-C \* )?(?:reset\*?--hard\*?|restore(?: \*)?|checkout --(?: \*)?)$/u.test(match);
+	}
+	if (safeKind === "worktree-force-remove") {
+		return /^git (?:-C \* )?worktree remove \*(?:-f|--force)\*$/u.test(match);
 	}
 	return /^git worktree remove(?: .*)?$/u.test(match);
 }
@@ -815,6 +821,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	let allGitDiscardsInWorktree = true;
 	let gitConfigCount = 0;
 	let allGitConfigsReadOnly = true;
+	let gitWorktreeRemoveCount = 0;
+	let allGitWorktreeRemovesNonForce = true;
 	for (const unit of units) {
 		const { argv, assignNames, unknown, directory, strictlyLiteral } = unit;
 		if (argv.length === 0) continue;
@@ -912,9 +920,18 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			}
 			allGitConfigsReadOnly = false;
 		}
-		if (semanticEligible && sub === "worktree" && git.argv[2] === "remove" && isSafeWorktreeRemoval(git)) {
-			safeKinds.add("worktree");
-			continue;
+		if (sub === "worktree" && git.argv[2] === "remove") {
+			gitWorktreeRemoveCount++;
+			const argsBeforeDashDash = git.argv.slice(3);
+			const ddIdx = argsBeforeDashDash.indexOf("--");
+			const flagScan = ddIdx >= 0 ? argsBeforeDashDash.slice(0, ddIdx) : argsBeforeDashDash;
+			if (flagScan.some(a => a === "-f" || a === "--force" || /^-[a-zA-Z]*f[a-zA-Z]*$/u.test(a))) {
+				allGitWorktreeRemovesNonForce = false;
+			}
+			if (semanticEligible && isSafeWorktreeRemoval(git)) {
+				safeKinds.add("worktree");
+				continue;
+			}
 		}
 		if (sub === "reset" || sub === "restore" || sub === "checkout") {
 			gitDiscardCount++;
@@ -955,6 +972,13 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			return { kind: "allow" };
 		}
 		if (gitConfigCount > 0 && allGitConfigsReadOnly && isBroadGitPromptRule(promptMatch, "config")) {
+			return { kind: "allow" };
+		}
+		if (
+			gitWorktreeRemoveCount > 0 &&
+			allGitWorktreeRemovesNonForce &&
+			isBroadGitPromptRule(promptMatch, "worktree-force-remove")
+		) {
 			return { kind: "allow" };
 		}
 		if (allUnitsSafe && safeKinds.size === 1) {

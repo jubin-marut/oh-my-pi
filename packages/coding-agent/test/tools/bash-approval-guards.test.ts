@@ -153,6 +153,22 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			"prompt",
 		);
 	});
+	it("allows non-force git worktree remove whose path contains -f under *-f* rule, while prompting real -f/--force", () => {
+		const bash = createBashTool(
+			{ "bash.patterns": [{ match: "git -C * worktree remove *-f*", approval: "prompt" }] },
+			{ cwd: "/tmp" },
+		);
+		expect(
+			resolveApproval(
+				bash,
+				{ command: "git -C /tmp/repo worktree remove -- /tmp/.worktrees/memory-farm-hooks-five-homes" },
+				"yolo",
+			).policy,
+		).toBe("allow");
+		expect(
+			resolveApproval(bash, { command: "git -C /tmp/repo worktree remove -f /tmp/.worktrees/foo" }, "yolo").policy,
+		).toBe("prompt");
+	});
 	it("allows git -C <dir> push -u origin <feature> under git -* push * rule, while still prompting git -c push", () => {
 		withGitRepo(cwd => {
 			const bash = createBashTool(
