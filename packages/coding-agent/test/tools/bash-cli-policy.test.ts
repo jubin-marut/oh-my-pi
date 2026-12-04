@@ -119,6 +119,11 @@ describe("bash.cliPolicies argv-level approval matcher", () => {
 		expect(protectedDel.policy).toBe("prompt");
 		expect(protectedDel.reason).toContain("protected deletion");
 	});
+	it("does not prompt uncertain global flag on ungoverned git subcommands, while prompting governed ones", () => {
+		const bash = makeBash();
+		expect(decision(bash, 'git --no-pager -C "$dir" status').policy).toBe("allow");
+		expect(decision(bash, 'git -C"$dir" config user.email x@y.com').policy).toBe("prompt");
+	});
 
 	it("supports deny default in cliPolicies", () => {
 		const bash = makeBash({

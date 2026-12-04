@@ -51,6 +51,7 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 	const globalBoolFlags = policy.globalBoolFlags ?? [];
 
 	let i = unwrapped.start + 1;
+	let sawUncertainGlobalFlag = false;
 	while (i < argv.length) {
 		const token = argv[i]!;
 		if (token === "--") {
@@ -60,9 +61,18 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 		if (!token.startsWith("-") || token === "-") break;
 
 		if (unknown.has(i)) {
-			return { kind: "prompt", reason: `${unwrapped.cli} (uncertain global flag)` };
+			// Attached value flags like -C"$dir" are safe for ungoverned subcommands;
+			// only prompt if the resolved subcommand is governed by policy.subcommands.
+			sawUncertainGlobalFlag = true;
+			const matchedValue = globalValueFlags.find(vf => matchesFlag(token, vf));
+			if (matchedValue) {
+				const attached = token.includes("=") || (matchedValue.length === 2 && token.length > 2);
+				i += attached ? 1 : 2;
+				continue;
+			}
+			i++;
+			continue;
 		}
-
 		for (const pf of promptGlobalFlags) {
 			if (matchesFlag(token, pf)) {
 				return { kind: "prompt", reason: `${unwrapped.cli} (${pf} requires approval)` };
@@ -94,6 +104,9 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 	const subcommand = argv[i]!;
 	const subPolicy: BashCliSubcommandPolicy | undefined = policy.subcommands[subcommand];
 	if (!subPolicy) return { kind: "none" };
+	if (sawUncertainGlobalFlag) {
+		return { kind: "prompt", reason: `${unwrapped.cli} (uncertain global flag)` };
+	}
 
 	const restStart = i + 1;
 	const allowVerbs = subPolicy.allow ?? [];
