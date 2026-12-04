@@ -21,22 +21,6 @@ import type {
 	ToolInfo,
 } from "../extensibility/extensions";
 import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes";
-
-const GEMINI_4_NEON_PREFIX_RE = /(?:^|\/)gemini-4-neon$/iu;
-
-/**
- * Whether mid-session base-prompt rebuilds and tool-roster churn should freeze
- * for `model` to preserve prefix caching. Explicit `thinking.prefixBinding` wins;
- * otherwise `gemini-4-neon` defaults to frozen.
- */
-export function isPrefixBoundModel(
-	model: { id?: string; thinking?: { prefixBinding?: boolean } } | null | undefined,
-): boolean {
-	if (!model) return false;
-	if (model.thinking?.prefixBinding === true) return true;
-	if (model.thinking?.prefixBinding === false) return false;
-	return GEMINI_4_NEON_PREFIX_RE.test(model.id ?? "");
-}
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
 import {
@@ -123,6 +107,22 @@ import {
 } from "../tools/settings";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "../tools/special-tools";
+
+const GEMINI_4_NEON_PREFIX_RE = /(?:^|\/)gemini-4-neon$/iu;
+
+/**
+ * Whether mid-session base-prompt rebuilds and tool-roster churn should freeze
+ * for `model` to preserve prefix caching. Explicit `thinking.prefixBinding` wins;
+ * otherwise `gemini-4-neon` defaults to frozen.
+ */
+export function isPrefixBoundModel(
+	model: { id?: string; thinking?: { prefixBinding?: boolean } } | null | undefined,
+): boolean {
+	if (!model) return false;
+	if (model.thinking?.prefixBinding === true) return true;
+	if (model.thinking?.prefixBinding === false) return false;
+	return GEMINI_4_NEON_PREFIX_RE.test(model.id ?? "");
+}
 
 /**
  * Registered tools a mode may activate mid-session that `active` leaves out, for {@link Agent.setStandbyTools}:

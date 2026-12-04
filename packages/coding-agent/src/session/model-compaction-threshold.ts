@@ -27,13 +27,17 @@ const GEMINI_4_NEON_RE = /(?:^|\/)gemini-4-neon$/iu;
 export const GEMINI_4_NEON_DEFAULT_COMPACTION_TOKENS = 225_000;
 
 function applyDefaultModelCompactionTarget(
+	scope: ScopeLike,
 	configured: CompactionSettings,
 	applied: CompactionSettings,
 	hasExplicitModelMatch: boolean,
 	model: { provider: string; id: string } | null | undefined,
 ): CompactionSettings {
-	if (hasExplicitModelMatch || !model || !GEMINI_4_NEON_RE.test(model.id)) return applied;
-	if (configured.thresholdTokens > 0) return applied;
+	if (!cfgCompactionModelThresholdsEnabled.get(scope)) return applied;
+	if (hasExplicitModelMatch || !model || typeof model.id !== "string" || !GEMINI_4_NEON_RE.test(model.id)) {
+		return applied;
+	}
+	if (configured.thresholdTokens > 0 || configured.thresholdPercent > 0) return applied;
 	return {
 		...applied,
 		thresholdPercent: -1,
@@ -50,9 +54,9 @@ export function resolveModelCompactionSettings(
 	const thresholds = cfgCompactionModelThresholdsEnabled.get(scope)
 		? cfgCompactionModelThresholds.get(scope)
 		: undefined;
-	const match = matchModelCompactionThreshold(thresholds, model);
+	const match = model ? matchModelCompactionThreshold(thresholds, model) : undefined;
 	const applied = applyModelCompactionThreshold(configured, thresholds, model);
-	return applyDefaultModelCompactionTarget(configured, applied, match !== undefined, model);
+	return applyDefaultModelCompactionTarget(scope, configured, applied, match !== undefined, model);
 }
 
 /** Where auto-compaction triggers for `model` and which setting decides it, for the model hub preview. */
@@ -63,7 +67,7 @@ export function describeModelCompactionPoint(scope: ScopeLike, model: Model): Mo
 		: undefined;
 	const match = matchModelCompactionThreshold(thresholds, model);
 	const applied = applyModelCompactionThreshold(configured, thresholds, model);
-	const settings = applyDefaultModelCompactionTarget(configured, applied, match !== undefined, model);
+	const settings = applyDefaultModelCompactionTarget(scope, configured, applied, match !== undefined, model);
 	const contextWindow = model.contextWindow ?? 0;
 	const trigger = settings.enabled && contextWindow > 0 ? resolveTrigger(settings, contextWindow) : undefined;
 	return {
@@ -156,7 +160,8 @@ function planModelCompactionEntry(
 		const { [`${model.provider}/${model.id}`]: _removed, ...others } = cfgCompactionModelThresholds.get(settings);
 		threshold = matchModelCompactionThreshold(others, model)?.threshold;
 	}
-	const applied = threshold ? applyCompactionThresholdPair(configured, threshold) : configured;
+	const baseApplied = threshold ? applyCompactionThresholdPair(configured, threshold) : configured;
+	const applied = applyDefaultModelCompactionTarget(settings, configured, baseApplied, threshold !== undefined, model);
 	const tokens = threshold && threshold.thresholdTokens > 0 ? threshold.thresholdTokens : undefined;
 	const fixed = threshold?.fixed === true;
 	// A base stands in for the window, so it needs a window at least that large;

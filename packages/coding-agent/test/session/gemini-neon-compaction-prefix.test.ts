@@ -5,6 +5,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	describeModelCompactionPoint,
 	GEMINI_4_NEON_DEFAULT_COMPACTION_TOKENS,
+	previewModelCompactionPoint,
 	resolveModelCompactionSettings,
 } from "@oh-my-pi/pi-coding-agent/session/model-compaction-threshold";
 import { isPrefixBoundModel } from "@oh-my-pi/pi-coding-agent/session/session-tools";
@@ -55,6 +56,38 @@ describe("gemini-4-neon compaction target (225K) and prefixBinding freeze", () =
 			"compaction.thresholdTokens": 300_000,
 		});
 		expect(resolveModelCompactionSettings(withGlobalOverride, neon).thresholdTokens).toBe(300_000);
+
+		const withGlobalPercentOverride = Settings.isolated({
+			"compaction.thresholdPercent": 70,
+		});
+		const pctResolved = resolveModelCompactionSettings(withGlobalPercentOverride, neon);
+		expect(pctResolved.thresholdPercent).toBe(70);
+		expect(pctResolved.thresholdTokens).toBe(-1);
+
+		const withPerAgentDisabled = Settings.isolated({
+			"compaction.modelThresholdsEnabled": false,
+			"compaction.thresholdPercent": 65,
+		});
+		const agentResolved = resolveModelCompactionSettings(withPerAgentDisabled, neon);
+		expect(agentResolved.thresholdPercent).toBe(65);
+		expect(agentResolved.thresholdTokens).toBe(-1);
+	});
+
+	it("handles null and undefined models safely without dereferencing", () => {
+		const settings = Settings.isolated({});
+		expect(() => resolveModelCompactionSettings(settings, null)).not.toThrow();
+		expect(() => resolveModelCompactionSettings(settings, undefined)).not.toThrow();
+		expect(resolveModelCompactionSettings(settings, null).thresholdTokens).toBe(-1);
+	});
+
+	it("aligns default-restore preview with the 225K Neon default instead of 690K", () => {
+		const neon = makeModel("f2-stage-gateway", "vertex_ai/gemini-4-neon", 1_000_000);
+		const settings = Settings.isolated({
+			"compaction.modelThresholds": { "f2-stage-gateway/vertex_ai/gemini-4-neon": "f300000" },
+		});
+		const preview = previewModelCompactionPoint(settings, neon, "", undefined);
+		expect(preview).toContain("resets:");
+		expect(preview).toContain("225K");
 	});
 
 	it("leaves unaffected models at their normal compaction thresholds", () => {
