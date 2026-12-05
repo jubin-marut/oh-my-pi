@@ -1,4 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import {
 	evaluateSemanticBashGuards,
 	type SemanticBashGuardInput,
@@ -148,9 +151,26 @@ export function localSemanticBashPdpEvaluator(
 	};
 }
 
+export function resolveDefaultBashPdpEvaluator(): BashApprovalPdpEvaluator {
+	if (process.env.OMP_USE_DURABLE_PDP === "1") {
+		const home = os.homedir();
+		const binPath =
+			process.env.OMP_DURABLE_PDP_BIN ?? path.join(home, "Git/jubin-marut/agent-runtime/bin/durable-pdp");
+		const cedarDir =
+			process.env.OMP_DURABLE_PDP_CEDAR_DIR ??
+			path.join(home, "Git/jubin-marut/agent-work-config/policies/cedar/bash");
+		const cedarConfig =
+			process.env.DURABLE_PDP_CEDAR_CONFIG ?? path.join(home, ".config/durable/cedar-runtime.json");
+		if (fs.existsSync(binPath) && fs.existsSync(cedarDir) && fs.existsSync(cedarConfig)) {
+			return createDurablePdpEvaluator({ binPath, cedarDir, cedarConfig });
+		}
+	}
+	return localSemanticBashPdpEvaluator;
+}
+
 export function evaluateBashApprovalViaPdp(
 	input: SemanticBashGuardInput,
-	evaluator: BashApprovalPdpEvaluator = localSemanticBashPdpEvaluator,
+	evaluator: BashApprovalPdpEvaluator = resolveDefaultBashPdpEvaluator(),
 ): SemanticBashGuardResult {
 	const request = buildBashAuthzenRequest(input);
 	const response = evaluator(request, input);
