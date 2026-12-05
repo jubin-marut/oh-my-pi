@@ -45,7 +45,7 @@ import {
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
-import { evaluateSemanticBashGuards } from "./bash-approval-guards";
+import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
@@ -1002,7 +1002,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
 		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
 		const effectiveEnvVars = authority === policy ? policy.allowedEnvVars : authority.allowedEnvVars;
-		const semantic = evaluateSemanticBashGuards({
+		const semantic = evaluateBashApprovalViaPdp({
 			command,
 			analysis,
 			allowedEnvVars: effectiveEnvVars,
