@@ -62,15 +62,14 @@ function canonicalDigest(value: unknown): string {
 }
 
 export function buildBashAuthzenRequest(input: SemanticBashGuardInput): AuthzenRequest {
+	const role = process.env.OMP_ROLE?.trim();
 	return {
-		subject: {
-			type: "omp_session",
-			id: input.cwd ?? "unknown",
-			properties: { host: "omp" },
-		},
+		subject: role
+			? { type: "durable_role", id: role, properties: { host: "omp" } }
+			: { type: "omp_session", id: "default", properties: { host: "omp" } },
 		resource: {
 			type: "bash_command",
-			id: input.cwd ?? "unknown",
+			id: "workspace",
 		},
 		action: {
 			name: "bash.execute",
