@@ -3,6 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+	classifyAmbiguousBashWithMaiPro,
+	type FuzzyClassificationInput,
+	type FuzzyClassificationResult,
+	isFuzzyClassifierEnabled,
+} from "./bash-approval-fuzzy-classifier";
+import {
 	evaluateSemanticBashGuards,
 	type SemanticBashGuardInput,
 	type SemanticBashGuardResult,
@@ -184,9 +190,12 @@ export function resolveDefaultBashPdpEvaluator(cwd?: string): BashApprovalPdpEva
 	return localSemanticBashPdpEvaluator;
 }
 
+export type FuzzyBashClassifier = (input: FuzzyClassificationInput) => FuzzyClassificationResult;
+
 export function evaluateBashApprovalViaPdp(
 	input: SemanticBashGuardInput,
 	evaluator: BashApprovalPdpEvaluator = resolveDefaultBashPdpEvaluator(input.cwd),
+	fuzzyClassifier?: FuzzyBashClassifier,
 ): SemanticBashGuardResult {
 	const request = buildBashAuthzenRequest(input);
 	const response = evaluator(request, input);
@@ -196,6 +205,18 @@ export function evaluateBashApprovalViaPdp(
 		return { kind: "deny", reason: reason ?? "Denied by PDP policy" };
 	}
 	if (disposition === "prompt") {
+		const isFailClosedNoMatch =
+			reason_codes.includes("no_matching_allow") ||
+			(typeof reason === "string" && reason.includes("No matching Cedar allow policy"));
+		if (isFailClosedNoMatch && (fuzzyClassifier || isFuzzyClassifierEnabled())) {
+			const classify = fuzzyClassifier ?? classifyAmbiguousBashWithMaiPro;
+			const role = process.env.OMP_ROLE?.trim() || (input.cwd ? path.basename(input.cwd) : "omp");
+			const fuzzy = classify({ command: input.command, cwd: input.cwd, role, cedarReason: reason });
+			if (fuzzy.verdict === "allow") {
+				return { kind: "allow" };
+			}
+			return { kind: "prompt", reason: `${reason ?? "Approval required"} (MAI-Pro: ${fuzzy.reason})` };
+		}
 		return { kind: "prompt", reason: reason ?? "Approval required by PDP policy" };
 	}
 	if (response.decision && disposition === "allow") {
