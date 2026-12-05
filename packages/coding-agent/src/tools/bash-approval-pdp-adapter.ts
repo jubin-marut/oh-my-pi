@@ -2,12 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
-	classifyAmbiguousBashWithMaiPro,
-	type FuzzyClassificationInput,
-	type FuzzyClassificationResult,
-	isFuzzyClassifierEnabled,
-} from "./bash-approval-fuzzy-classifier";
+import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
 import {
 	evaluateSemanticBashGuards,
 	type SemanticBashGuardInput,
@@ -85,6 +80,7 @@ export function buildBashAuthzenRequest(input: SemanticBashGuardInput): AuthzenR
 			properties: {
 				command: input.command,
 				cwd: input.cwd,
+				argv: input.analysis?.valid && input.analysis.single ? input.analysis.single.argv : undefined,
 				baseKind: input.baseKind,
 				basePromptMatch: input.basePromptMatch,
 				baseAllowMatch: input.baseAllowMatch,
@@ -205,13 +201,13 @@ export function evaluateBashApprovalViaPdp(
 		return { kind: "deny", reason: reason ?? "Denied by PDP policy" };
 	}
 	if (disposition === "prompt") {
-		const isFailClosedNoMatch =
-			reason_codes.includes("no_matching_allow") ||
-			(typeof reason === "string" && reason.includes("No matching Cedar allow policy"));
-		if (isFailClosedNoMatch && (fuzzyClassifier || isFuzzyClassifierEnabled())) {
-			const classify = fuzzyClassifier ?? classifyAmbiguousBashWithMaiPro;
+		if (
+			fuzzyClassifier &&
+			(reason_codes.includes("no_matching_allow") ||
+				(typeof reason === "string" && reason.includes("No matching Cedar allow policy")))
+		) {
 			const role = process.env.OMP_ROLE?.trim() || (input.cwd ? path.basename(input.cwd) : "omp");
-			const fuzzy = classify({ command: input.command, cwd: input.cwd, role, cedarReason: reason });
+			const fuzzy = fuzzyClassifier({ command: input.command, cwd: input.cwd, role, cedarReason: reason });
 			if (fuzzy.verdict === "allow") {
 				return { kind: "allow" };
 			}
