@@ -151,8 +151,24 @@ export function localSemanticBashPdpEvaluator(
 	};
 }
 
-export function resolveDefaultBashPdpEvaluator(): BashApprovalPdpEvaluator {
-	if (process.env.OMP_USE_DURABLE_PDP === "1") {
+function isCanaryEnabled(cwd?: string): boolean {
+	if (process.env.OMP_USE_LOCAL_PDP === "1") return false;
+	if (process.env.OMP_USE_DURABLE_PDP === "1") return true;
+	const canaryPath = path.join(os.homedir(), ".config/durable/pdp-canary-roles.json");
+	if (!fs.existsSync(canaryPath)) return false;
+	try {
+		const roles = JSON.parse(fs.readFileSync(canaryPath, "utf8")) as unknown;
+		if (!Array.isArray(roles)) return false;
+		if (roles.includes("*")) return true;
+		const role = process.env.OMP_ROLE?.trim() || (cwd ? path.basename(cwd) : "");
+		return Boolean(role && roles.includes(role));
+	} catch {
+		return false;
+	}
+}
+
+export function resolveDefaultBashPdpEvaluator(cwd?: string): BashApprovalPdpEvaluator {
+	if (isCanaryEnabled(cwd)) {
 		const home = os.homedir();
 		const binPath =
 			process.env.OMP_DURABLE_PDP_BIN ?? path.join(home, "Git/jubin-marut/agent-runtime/bin/durable-pdp");
@@ -170,7 +186,7 @@ export function resolveDefaultBashPdpEvaluator(): BashApprovalPdpEvaluator {
 
 export function evaluateBashApprovalViaPdp(
 	input: SemanticBashGuardInput,
-	evaluator: BashApprovalPdpEvaluator = resolveDefaultBashPdpEvaluator(),
+	evaluator: BashApprovalPdpEvaluator = resolveDefaultBashPdpEvaluator(input.cwd),
 ): SemanticBashGuardResult {
 	const request = buildBashAuthzenRequest(input);
 	const response = evaluator(request, input);
