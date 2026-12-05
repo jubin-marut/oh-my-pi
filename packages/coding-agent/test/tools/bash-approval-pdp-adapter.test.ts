@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import {
 	buildBashAuthzenRequest,
+	createDurablePdpEvaluator,
 	evaluateBashApprovalViaPdp,
 	localSemanticBashPdpEvaluator,
 	type AuthzenResponse,
@@ -73,3 +74,12 @@ describe("bash-approval-pdp-adapter (AuthZEN 1.0 seam)", () => {
 		});
 	});
 });
+
+	it("createDurablePdpEvaluator fails closed to prompt on missing binary / non-zero exit", () => {
+		const evaluator = createDurablePdpEvaluator({
+			binPath: "/nonexistent/durable-pdp",
+			cedarDir: "/tmp/no-cedar",
+		});
+		const res = evaluateBashApprovalViaPdp(makeInput({ command: "echo hi" }), evaluator);
+		expect(res.kind).toBe("prompt");
+	});

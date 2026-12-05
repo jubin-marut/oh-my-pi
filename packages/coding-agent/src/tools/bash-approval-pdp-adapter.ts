@@ -172,3 +172,77 @@ export function evaluateBashApprovalViaPdp(
 	// Fail-closed on unexpected UNKNOWN / non-allow responses from an external PDP.
 	return { kind: "prompt", reason: reason ?? "PDP returned unknown disposition" };
 }
+
+export interface DurablePdpClientOptions {
+	binPath: string;
+	cedarDir: string;
+	cedarConfig?: string;
+	timeoutMs?: number;
+}
+
+/**
+ * External PDP evaluator backed by `agent-runtime`'s `bin/durable-pdp evaluate --cedar-dir <dir>`.
+ * Fails closed (`disposition: "unknown"`) on non-zero exit, timeout, or malformed JSON.
+ */
+export function createDurablePdpEvaluator(options: DurablePdpClientOptions): BashApprovalPdpEvaluator {
+	return (request: AuthzenRequest): AuthzenResponse => {
+		const args = [options.binPath, "evaluate", "--cedar-dir", options.cedarDir];
+		if (options.cedarConfig) args.push("--cedar-config", options.cedarConfig);
+		let exitCode: number;
+		let stdoutText: string;
+		try {
+			const res = Bun.spawnSync(args, {
+				stdin: Buffer.from(JSON.stringify(request)),
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: options.timeoutMs ?? 5_000,
+			});
+			exitCode = res.exitCode;
+			stdoutText = res.stdout.toString();
+		} catch (err) {
+			return {
+				decision: false,
+				context: {
+					disposition: "unknown",
+					reason_codes: ["pdp_spawn_error"],
+					obligations: [],
+					catalog_digest: "sha256:unavailable",
+					input_digest: canonicalDigest(request),
+					reason: `durable-pdp spawn failed: ${err instanceof Error ? err.message : String(err)}`,
+				},
+			};
+		}
+		if (exitCode !== 0) {
+			return {
+				decision: false,
+				context: {
+					disposition: "unknown",
+					reason_codes: ["pdp_exec_error"],
+					obligations: [],
+					catalog_digest: "sha256:unavailable",
+					input_digest: canonicalDigest(request),
+					reason: `durable-pdp exited with code ${exitCode}`,
+				},
+			};
+		}
+		try {
+			const parsed = JSON.parse(stdoutText) as AuthzenResponse;
+			if (typeof parsed?.decision === "boolean" && typeof parsed?.context?.disposition === "string") {
+				return parsed;
+			}
+		} catch {
+			// fall through to fail-closed unknown
+		}
+		return {
+			decision: false,
+			context: {
+				disposition: "unknown",
+				reason_codes: ["pdp_malformed_response"],
+				obligations: [],
+				catalog_digest: "sha256:unavailable",
+				input_digest: canonicalDigest(request),
+				reason: "durable-pdp returned malformed AuthZEN JSON",
+			},
+		};
+	};
+}
