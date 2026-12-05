@@ -125,6 +125,20 @@ export function isPrefixBoundModel(
 }
 
 /**
+ * Whether background ephemeral side-turns (composer prediction, idle recap)
+ * invalidate the model's implicit prefix cache for subsequent shorter turns.
+ *
+ * Vertex AI's implicit prefix cache on `gemini-4-neon` advances its cached
+ * prefix to the side-turn's length (`P_N + ~350` tokens), so any following
+ * shorter turn (idle recap, durable-mail wake, or short user prompt) fails to
+ * match `messages[]` and collapses to `system + tools` only.
+ */
+export function ephemeralSideTurnInvalidatesPromptCache(model: { id?: string } | null | undefined): boolean {
+	if (!model) return false;
+	return GEMINI_4_NEON_PREFIX_RE.test(model.id ?? "");
+}
+
+/**
  * Registered tools a mode may activate mid-session that `active` leaves out, for {@link Agent.setStandbyTools}:
  * goal mode activates `goal`, and declaring it only then re-writes Anthropic's cached prompt (issue #19826).
  * Applied when the session's agent is created and on every active-tool change.

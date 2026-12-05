@@ -24,6 +24,7 @@ import {
 	cfgCompactionIdleTimeoutSeconds,
 } from "./context-settings";
 import { isSessionSettled, type SessionSettleState } from "./session-settle";
+import { ephemeralSideTurnInvalidatesPromptCache } from "./session-tools";
 
 /** Probes the owner of the session supplies. Both are re-read whenever work could start. */
 export interface IdleMaintenanceOptions {
@@ -170,7 +171,12 @@ export class IdleMaintenance {
 	}
 
 	#recapWanted(): boolean {
-		return cfgRecap.get(this.#session.settings).enabled && !this.#isBlocked() && this.#isSettled();
+		return (
+			cfgRecap.get(this.#session.settings).enabled &&
+			!ephemeralSideTurnInvalidatesPromptCache(this.#session.model) &&
+			!this.#isBlocked() &&
+			this.#isSettled()
+		);
 	}
 
 	#contextTokens(): number {
@@ -209,7 +215,7 @@ export class IdleMaintenance {
 	#armRecap(): void {
 		if (!this.#pending?.recap || this.#recapRun) return;
 		const recap = cfgRecap.get(this.#session.settings);
-		if (!recap.enabled) return;
+		if (!recap.enabled || ephemeralSideTurnInvalidatesPromptCache(this.#session.model)) return;
 		const seconds = Math.max(RECAP_MIN_SECONDS, Math.min(RECAP_MAX_SECONDS, recap.idleSeconds));
 		this.#recapTimer = setTimeout(() => this.#onRecapDue(), seconds * 1000);
 		this.#recapTimer.unref?.();
@@ -313,7 +319,11 @@ export class IdleMaintenance {
 		const run = new AbortController();
 		this.#recapRun = run;
 		try {
-			if (!session.model || !priorMessageWasGenerated(session.messages)) {
+			if (
+				!session.model ||
+				ephemeralSideTurnInvalidatesPromptCache(session.model) ||
+				!priorMessageWasGenerated(session.messages)
+			) {
 				this.#complete(pending, "recap");
 				return;
 			}

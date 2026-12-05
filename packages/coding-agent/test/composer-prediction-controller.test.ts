@@ -838,3 +838,36 @@ describe("ComposerPredictionController metrics", () => {
 		await metrics.shutdown();
 	});
 });
+
+describe("ComposerPredictionController Neon prefix-cache guard", () => {
+	it("skips composer-prediction side turns on gemini-4-neon while keeping them enabled on other models", () => {
+		const neonStage = {
+			id: "vertex_ai/gemini-4-neon",
+			provider: "f2-stage-gateway",
+			api: "openai-completions",
+		} as Model;
+		const neonDirect = {
+			id: "gemini-4-neon",
+			provider: "google-vertex",
+			api: "google-vertex",
+		} as Model;
+		const opus = {
+			id: "claude-opus-5-5",
+			provider: "anthropic",
+			api: "anthropic-messages",
+		} as Model;
+
+		const hStage = harness({ model: neonStage });
+		hStage.controller.request();
+		expect(hStage.turns).toHaveLength(0);
+
+		const hDirect = harness({ model: neonDirect });
+		hDirect.controller.request();
+		expect(hDirect.turns).toHaveLength(0);
+
+		const hOpus = harness({ model: opus });
+		hOpus.controller.request();
+		expect(hOpus.turns).toHaveLength(1);
+		hOpus.controller.cancel();
+	});
+});
