@@ -8,6 +8,7 @@ import composerPredictionPrompt from "../../prompts/system/composer-prediction-u
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
+import { ephemeralSideTurnInvalidatesPromptCache } from "../../session/session-tools";
 import { shouldDisableReasoning, takesPerMessageEffort } from "../../thinking/levels";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictions } from "../settings";
 import type { InteractiveModeContext } from "../types";
@@ -253,7 +254,15 @@ export class ComposerPredictionController {
 		// prediction), and a compaction would rewrite the history the prediction reads: skip the
 		// billed request either way.
 		const model = session.model;
-		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		if (
+			!model ||
+			ephemeralSideTurnInvalidatesPromptCache(model) ||
+			session.isStreaming ||
+			session.isCompacting ||
+			this.#ctx.composer.text()
+		) {
+			return;
+		}
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {

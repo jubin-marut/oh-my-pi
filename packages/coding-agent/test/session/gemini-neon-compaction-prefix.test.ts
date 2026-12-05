@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { resolveThresholdTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -8,7 +8,11 @@ import {
 	previewModelCompactionPoint,
 	resolveModelCompactionSettings,
 } from "@oh-my-pi/pi-coding-agent/session/model-compaction-threshold";
-import { isPrefixBoundModel } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { IdleMaintenance, type IdleMaintenanceSession } from "@oh-my-pi/pi-coding-agent/session/idle-maintenance";
+import {
+	ephemeralSideTurnInvalidatesPromptCache,
+	isPrefixBoundModel,
+} from "@oh-my-pi/pi-coding-agent/session/session-tools";
 
 function makeModel(provider: string, id: string, contextWindow = 1_000_000, prefixBinding?: boolean): Model {
 	return {
@@ -105,10 +109,87 @@ describe("gemini-4-neon compaction target (225K) and prefixBinding freeze", () =
 	it("freezes prefixBinding on gemini-4-neon by default while respecting explicit false and leaving other models unaffected", () => {
 		expect(isPrefixBoundModel(makeModel("f2-stage-gateway", "vertex_ai/gemini-4-neon"))).toBe(true);
 		expect(isPrefixBoundModel(makeModel("google-vertex", "gemini-4-neon"))).toBe(true);
-		expect(isPrefixBoundModel(makeModel("f2-stage-gateway", "vertex_ai/gemini-4-neon", 1_000_000, false))).toBe(false);
+		expect(isPrefixBoundModel(makeModel("f2-stage-gateway", "vertex_ai/gemini-4-neon", 1_000_000, false))).toBe(
+			false,
+		);
 		expect(isPrefixBoundModel(makeModel("anthropic", "claude-opus-5-5"))).toBe(false);
 		expect(isPrefixBoundModel(makeModel("anthropic", "claude-opus-5-5", 1_000_000, true))).toBe(true);
 		expect(isPrefixBoundModel(makeModel("f2-stage-gateway", "vertex_ai/gemini-3.1-pro-preview"))).toBe(false);
 		expect(isPrefixBoundModel(undefined)).toBe(false);
+	});
+
+	it("identifies gemini-4-neon as cache-busting for background ephemeral side-turns without affecting other models", () => {
+		expect(ephemeralSideTurnInvalidatesPromptCache(makeModel("f2-stage-gateway", "vertex_ai/gemini-4-neon"))).toBe(
+			true,
+		);
+		expect(ephemeralSideTurnInvalidatesPromptCache(makeModel("google-vertex", "gemini-4-neon"))).toBe(true);
+		expect(ephemeralSideTurnInvalidatesPromptCache(makeModel("anthropic", "claude-opus-5-5", 1_000_000, true))).toBe(
+			false,
+		);
+		expect(ephemeralSideTurnInvalidatesPromptCache(makeModel("openai-codex", "gpt-6.1-sol"))).toBe(false);
+		expect(ephemeralSideTurnInvalidatesPromptCache(undefined)).toBe(false);
+	});
+
+	it("skips idle recap ephemeral side-turns on gemini-4-neon while running them on non-Neon models", async () => {
+		vi.useFakeTimers();
+		try {
+			const runIdleCheck = async (model: Model) => {
+				let listener: ((event: any) => void) | undefined;
+				let ephemeralCalls = 0;
+				const settings = Settings.isolated({
+					"recap.enabled": true,
+					"recap.idleSeconds": 1,
+					"compaction.idleEnabled": false,
+				});
+				const messages = [
+					{ role: "user", content: "status?", timestamp: 1 },
+					{ role: "assistant", content: [{ type: "text", text: "all good" }], stopReason: "stop", timestamp: 2 },
+				];
+				const session = {
+					settings,
+					sessionManager: {
+						getSessionName: () => "test",
+						recordRecap: () => {},
+					},
+					isCompacting: false,
+					isSessionTransitioning: false,
+					isRunActive: false,
+					isStreaming: false,
+					hasAdmittedSubmission: false,
+					queuedMessageCount: 0,
+					model,
+					messages,
+					subscribe: (fn: (event: any) => void) => {
+						listener = fn;
+						return () => {};
+					},
+					waitForRunEnd: async () => {},
+					waitForAdmittedSubmissions: async () => {},
+					getContextUsage: () => ({ tokens: 100_000 }),
+					getGoalModeState: () => undefined,
+					getTodoPhases: () => [],
+					runIdleCompaction: async () => {},
+					promptCacheEntry: undefined,
+					runEphemeralTurn: async () => {
+						ephemeralCalls++;
+						return { replyText: "recap" };
+					},
+				} as unknown as IdleMaintenanceSession;
+
+				const maint = new IdleMaintenance(session, {});
+				listener?.({ type: "agent_end", messages });
+				await Promise.resolve();
+				await Promise.resolve();
+				vi.advanceTimersByTime(1_500);
+				await Promise.resolve();
+				maint.dispose();
+				return ephemeralCalls;
+			};
+
+			expect(await runIdleCheck(makeModel("f2-stage-gateway", "vertex_ai/gemini-4-neon"))).toBe(0);
+			expect(await runIdleCheck(makeModel("anthropic", "claude-opus-5-5"))).toBe(1);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
