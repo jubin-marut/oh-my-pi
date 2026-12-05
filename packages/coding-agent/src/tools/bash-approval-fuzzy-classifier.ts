@@ -84,7 +84,7 @@ export function isFuzzyClassifierEnabled(): boolean {
  */
 export function classifyAmbiguousBashWithMaiPro(
 	input: FuzzyClassificationInput,
-	timeoutMs = 4_000,
+	timeoutMs = 6_000,
 ): FuzzyClassificationResult {
 	const helper = `
 const fs = require("fs"), os = require("os"), path = require("path");
@@ -102,7 +102,7 @@ const resp = await fetch(prov.baseUrl.replace(/\\/$/, "") + "/chat/completions",
   body: JSON.stringify({
     model: "marutai/MAI-Pro",
     temperature: 0,
-    max_tokens: 160,
+    max_tokens: 600,
     messages: [
       { role: "system", content: req.system },
       { role: "user", content: JSON.stringify({ role: req.role, cwd: req.cwd, command: req.command }) },
