@@ -5,6 +5,7 @@ import path from "node:path";
 import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
 import {
 	evaluateSemanticBashGuards,
+	extractCommandUnits,
 	type SemanticBashGuardInput,
 	type SemanticBashGuardResult,
 } from "./bash-approval-guards";
@@ -26,6 +27,7 @@ export interface AuthzenAction {
 	properties: {
 		command: string;
 		cwd?: string;
+		argv?: readonly string[];
 		baseKind: SemanticBashGuardInput["baseKind"];
 		basePromptMatch?: string;
 		baseAllowMatch?: string;
@@ -237,7 +239,7 @@ export interface DurablePdpClientOptions {
  * Fails closed (`disposition: "unknown"`) on non-zero exit, timeout, or malformed JSON.
  */
 export function createDurablePdpEvaluator(options: DurablePdpClientOptions): BashApprovalPdpEvaluator {
-	return (request: AuthzenRequest): AuthzenResponse => {
+	const evaluateRequest = (request: AuthzenRequest): AuthzenResponse => {
 		const args = [options.binPath, "evaluate", "--cedar-dir", options.cedarDir];
 		if (options.cedarConfig) args.push("--cedar-config", options.cedarConfig);
 		let exitCode: number;
@@ -296,5 +298,34 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 				reason: "durable-pdp returned malformed AuthZEN JSON",
 			},
 		};
+	};
+	return (request, runtime) => {
+		const { units } = extractCommandUnits(runtime.command, runtime.analysis, {
+			directory: runtime.cwd,
+			sawSymlink: false,
+			uncertain: false,
+		});
+		if (units.length <= 1) return evaluateRequest(request);
+		let strictest: AuthzenResponse | undefined;
+		const rank = (response: AuthzenResponse): number =>
+			response.context.disposition === "deny" ? 2 :
+			response.decision && response.context.disposition === "allow" ? 0 : 1;
+		for (const unit of units) {
+			const response = evaluateRequest({
+				...request,
+				action: {
+					...request.action,
+					properties: {
+						...request.action.properties,
+						command: unit.text,
+						cwd: unit.directory.directory,
+						argv: unit.unknown.length === 0 ? unit.argv : undefined,
+					},
+				},
+			});
+			if (!strictest || rank(response) > rank(strictest)) strictest = response;
+			if (rank(response) === 2) break;
+		}
+		return strictest!;
 	};
 }

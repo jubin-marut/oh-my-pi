@@ -570,7 +570,7 @@ interface CommandUnit {
 	directory: ApprovalDirectory;
 }
 
-function extractCommandUnits(
+export function extractCommandUnits(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
 	initialDir: ApprovalDirectory,
