@@ -49,6 +49,7 @@ export * from "./ui/theme/service";
 // SDK for programmatic usage
 export * from "./sdk";
 export * from "./session/agent-session";
+export type { TrackedInputConsumption, TrackedInputDisposition, TrackedInputReceipt } from "./session/tracked-input";
 // Auth and model registry
 export * from "./session/auth-storage";
 export * from "./session/indexed-session-storage";

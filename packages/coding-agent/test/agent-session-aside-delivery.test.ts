@@ -509,10 +509,14 @@ describe("AgentSession aside delivery", () => {
 		}
 	});
 
-	it("keeps a cancelled queued tracked input unconfirmed after a different turn settles", async () => {
+	it("omits a tracked input cancelled before dispatch from the completing run's cohort", async () => {
 		const slow = createSlowTool();
 		const { session, agent } = createSession({ responses: [slowCall], tools: [slow.tool] });
-		const primary = session.prompt("ordinary prompt");
+		const primary = session.sendTrackedCustomMessage(
+			"canonical-running",
+			extAside("primary wake"),
+			new AbortController().signal,
+		)!;
 		await slow.started.promise;
 		try {
 			const enqueued = observeFollowUp(agent);
@@ -526,9 +530,91 @@ describe("AgentSession aside delivery", () => {
 			controller.abort();
 			expect(await queued.consumed).toBeNull();
 			expect(await queued.disposition).toEqual({ status: "unavailable" });
+			slow.release.resolve();
+			expect(await primary.disposition).toMatchObject({ status: "completed", consumedInputIds: [primary.inputId] });
 		} finally {
 			slow.release.resolve();
-			await primary;
+		}
+	});
+
+	it.each(["first", "second"] as const)("keeps both consumed inputs when the %s observer cancels", async cancelled => {
+		const slow = createSlowTool();
+		const { session, agent } = createSession({ responses: [slowCall], tools: [slow.tool] });
+		const firstObserver = new AbortController();
+		const secondObserver = new AbortController();
+		const payload = extAside("same tracked body");
+		const first = session.sendTrackedCustomMessage("canonical-first", payload, firstObserver.signal)!;
+		await slow.started.promise;
+		try {
+			const queued = observeFollowUp(agent);
+			const second = session.sendTrackedCustomMessage("canonical-second", payload, secondObserver.signal)!;
+			await queued;
+			slow.release.resolve();
+			const firstConsumption = await first.consumed;
+			const secondConsumption = await second.consumed;
+			expect(secondConsumption?.executionId).toBe(firstConsumption?.executionId);
+			const stopFirst = cancelled === "first";
+			const stopped = stopFirst ? first : second;
+			const survivor = stopFirst ? second : first;
+			(stopFirst ? firstObserver : secondObserver).abort();
+			const signal = new AbortController().signal;
+			expect(session.sendTrackedCustomMessage(stopped.inputId, payload, signal)).toBeUndefined();
+			expect(await stopped.disposition).toEqual({ status: "unavailable" });
+			expect(await survivor.disposition).toMatchObject({
+				...(await survivor.consumed),
+				status: "completed",
+				consumedInputIds: [first.inputId, second.inputId],
+			});
+			const next = session.sendTrackedCustomMessage("canonical-next-cohort", payload, signal)!;
+			expect(await next.disposition).toMatchObject({ status: "completed", consumedInputIds: [next.inputId] });
+		} finally {
+			slow.release.resolve();
+		}
+	});
+
+	it.each(["length", "toolUse"] as const)("preserves native consumption when %s ends a run", async stopReason => {
+		const { session } = createSession({ responses: [{ stopReason, content: ["incomplete fixture"] }] });
+		const receipt = session.sendTrackedCustomMessage(
+			"canonical-incomplete",
+			extAside("tracked incomplete run"),
+			new AbortController().signal,
+		)!;
+		const consumption = await receipt.consumed;
+		expect(consumption?.inputId).toBe(receipt.inputId);
+		expect(await receipt.disposition).toMatchObject({
+			...consumption,
+			status: "failed",
+			errorClass: "unknown",
+			consumedInputIds: [receipt.inputId],
+			endedAt: expect.any(String),
+		});
+	});
+
+	it("invalidates a consumed receipt at disposal before the old native run can finish", async () => {
+		const slow = createSlowTool();
+		const { session, agent } = createSession({ responses: [slowCall], tools: [slow.tool] });
+		const receipt = session.sendTrackedCustomMessage(
+			"canonical-disposed",
+			extAside("old execution"),
+			new AbortController().signal,
+		)!;
+		await slow.started.promise;
+		try {
+			const result = await receipt.consumed;
+			expect(result?.inputId).toBe(receipt.inputId);
+			const enqueued = observeFollowUp(agent);
+			const next = session.sendTrackedCustomMessage(
+				"canonical-disposed-queue",
+				extAside("old queued input"),
+				new AbortController().signal,
+			)!;
+			await enqueued;
+			session.beginDispose();
+			expect(await receipt.disposition).toEqual({ status: "unavailable" });
+			expect(await next.consumed).toBeNull();
+			expect(await next.disposition).toEqual({ status: "unavailable" });
+		} finally {
+			slow.release.resolve();
 		}
 	});
 

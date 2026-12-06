@@ -41,7 +41,7 @@ interface Pending {
 function classify(message: AssistantMessage | undefined) {
 	if (message?.stopReason === "stop") return { status: "completed" } as const;
 	if (message?.stopReason === "aborted") return { status: "aborted" } as const;
-	if (message?.stopReason !== "error") return { status: "unavailable" } as const;
+	if (message?.stopReason !== "error") return { status: "failed", errorClass: "unknown" } as const;
 	const errorClass = message.errorFromAgentLoop
 		? "internal"
 		: message.errorStatus === 429
@@ -56,10 +56,11 @@ function classify(message: AssistantMessage | undefined) {
 export class TrackedInputs {
 	readonly #pending = new Map<string, Pending>();
 	readonly #inputs = new WeakMap<AgentMessage, Pending>();
-	#executionId?: string;
+	// Native consumption outlives any individual observer's AbortSignal.
+	#execution?: { id: string; consumedInputIds: Set<string> };
 
 	open(inputId: string, sessionId: string, generation: number, signal: AbortSignal): Pending | undefined {
-		if (!inputId || this.#pending.has(inputId)) return;
+		if (!inputId || this.#pending.has(inputId) || this.#execution?.consumedInputIds.has(inputId)) return;
 		const consumption = Promise.withResolvers<TrackedInputConsumption | null>();
 		const disposition = Promise.withResolvers<TrackedInputDisposition>();
 		const receipt = { inputId, consumed: consumption.promise, disposition: disposition.promise };
@@ -94,34 +95,41 @@ export class TrackedInputs {
 			pending.started
 		)
 			return;
+		const execution = (this.#execution ??= { id: crypto.randomUUID(), consumedInputIds: new Set() });
+		execution.consumedInputIds.add(pending.receipt.inputId);
 		pending.started = {
 			inputId: pending.receipt.inputId,
-			executionId: (this.#executionId ??= crypto.randomUUID()),
+			executionId: execution.id,
 			sessionId: pending.sessionId,
 		};
 		pending.consumption.resolve(pending.started);
 	}
 
 	closeRun(messages?: readonly AgentMessage[]): void {
-		if (!this.#executionId) return;
-		this.#executionId = undefined;
-		const last = messages?.findLast((message): message is AssistantMessage => message.role === "assistant");
-		const disposition = classify(last);
-		const consumed = Array.from(this.#pending.values()).filter(pending => pending.started !== undefined);
-		if (disposition.status === "unavailable") {
-			for (const pending of consumed) pending.cancel();
-			return;
-		}
-		const endedAt = new Date().toISOString();
-		const consumedInputIds = Object.freeze(consumed.map(pending => pending.receipt.inputId));
-		for (const pending of consumed) {
-			this.#settle(pending, { ...pending.started!, ...disposition, endedAt, consumedInputIds });
+		const execution = this.#execution;
+		if (!execution) return;
+		this.#execution = undefined;
+		const disposition = messages
+			? classify(messages.findLast((message): message is AssistantMessage => message.role === "assistant"))
+			: undefined;
+		let result: { endedAt: string; consumedInputIds: readonly string[] } | undefined;
+		for (const inputId of execution.consumedInputIds) {
+			const pending = this.#pending.get(inputId);
+			if (!pending?.started) continue;
+			if (!disposition) pending.cancel();
+			else {
+				result ??= {
+					endedAt: new Date().toISOString(),
+					consumedInputIds: Object.freeze(Array.from(execution.consumedInputIds)),
+				};
+				this.#settle(pending, { ...pending.started, ...disposition, ...result });
+			}
 		}
 	}
 
 	abandon(): void {
+		this.#execution = undefined;
 		for (const pending of this.#pending.values()) pending.cancel();
-		this.#executionId = undefined;
 	}
 
 	#settle(pending: Pending, disposition: TrackedInputDisposition): void {

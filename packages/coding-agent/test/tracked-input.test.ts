@@ -58,9 +58,10 @@ it("cannot attribute a cloned input, stale generation or a closed run to a new r
 	registry.abandon();
 	expect(await old.receipt.disposition).toEqual({ status: "unavailable" });
 
-	const current = registry.open("canonical-current", "fixture", 3, new AbortController().signal)!;
+	const current = registry.open(old.receipt.inputId, "fixture", 3, new AbortController().signal)!;
 	const currentMessage = input();
 	expect(registry.bind(current, currentMessage, 3)).toBe(true);
+	registry.consume(oldMessage, 3);
 	registry.consume({ ...currentMessage }, 3);
 	registry.consume(currentMessage, 2);
 	registry.closeRun([end("stop")]);
@@ -68,5 +69,26 @@ it("cannot attribute a cloned input, stale generation or a closed run to a new r
 	const now = await current.receipt.consumed;
 	expect(now?.executionId).not.toBe(oldExecution);
 	registry.closeRun([end("aborted")]);
-	expect(await current.receipt.disposition).toMatchObject({ ...now, status: "aborted" });
+	expect(await current.receipt.disposition).toMatchObject({
+		...now,
+		status: "aborted",
+		consumedInputIds: [current.receipt.inputId],
+	});
+});
+
+it("keeps consumed provenance when the native ending carries no assistant result", async () => {
+	const registry = new TrackedInputs();
+	const pending = registry.open("canonical-missing-result", "fixture", 1, new AbortController().signal)!;
+	const message = input();
+	registry.bind(pending, message, 1);
+	registry.consume(message, 1);
+	const consumption = await pending.receipt.consumed;
+	registry.closeRun([]);
+	expect(await pending.receipt.disposition).toMatchObject({
+		...consumption,
+		status: "failed",
+		errorClass: "unknown",
+		consumedInputIds: [pending.receipt.inputId],
+		endedAt: expect.any(String),
+	});
 });
