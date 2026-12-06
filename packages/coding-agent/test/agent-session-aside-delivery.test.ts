@@ -10,6 +10,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -771,6 +773,47 @@ describe("AgentSession aside delivery", () => {
 		expect(irc.drainPending()).toEqual([]);
 		expect(irc.drainDeferredWakes()).toEqual([peerWake]);
 		expect(irc.hasPending()).toBe(false);
+	});
+
+	it("delivers the native receipt through the loaded extension API only after session initialization", async () => {
+		const sessionManager = SessionManager.inMemory(tempDir.path());
+		const runtime = new ExtensionRuntime();
+		const loadedApi = Promise.withResolvers<ExtensionAPI>();
+		const extension = await loadExtensionFromFactory(
+			pi => loadedApi.resolve(pi),
+			tempDir.path(),
+			new EventBus(),
+			runtime,
+			"tracked-wake-fixture",
+		);
+		const pi = await loadedApi.promise;
+		expect(pi.sendTrackedCustomMessage).toBeUndefined();
+		const extensionRunner = new ExtensionRunner([extension], runtime, tempDir.path(), sessionManager, modelRegistry);
+		const { session, mock } = createSession({ config: { sessionManager, extensionRunner } });
+		await initializeExtensions(session, {
+			reportSendError: (_action, error) => {
+				throw error;
+			},
+			reportRuntimeError: error => {
+				throw new Error(error.error);
+			},
+		});
+		const send = pi.sendTrackedCustomMessage;
+		expect(typeof send).toBe("function");
+		const payload = extAside("wake input through the real extension API");
+		expect(send?.("already-cancelled", payload, AbortSignal.abort())).toBeUndefined();
+		expect(mock.calls).toHaveLength(0);
+		const receipt = send?.("canonical-extension-input", payload, new AbortController().signal);
+		expect(await receipt?.consumed).toMatchObject({
+			inputId: "canonical-extension-input",
+			sessionId: session.sessionId,
+		});
+		expect(await receipt?.disposition).toMatchObject({
+			status: "completed",
+			consumedInputIds: ["canonical-extension-input"],
+		});
+		expect(sent(mock, 0)).toContain(payload.content);
+		expect(sent(mock, 0)).not.toContain("canonical-extension-input");
 	});
 
 	it("drops a queued aside before a committed newSession() hook finishes", async () => {

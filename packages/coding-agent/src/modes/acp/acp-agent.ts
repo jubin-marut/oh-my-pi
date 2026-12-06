@@ -3313,6 +3313,8 @@ export class AcpAgent implements Agent {
 						logger.warn("ACP extension sendMessage failed", { error });
 					});
 				},
+				sendTrackedCustomMessage: (id, message, signal) =>
+					record.session.sendTrackedCustomMessage(id, message, signal),
 				sendUserMessage: (content, options) => {
 					const task = record.session.sendUserMessage(content, options);
 					this.#trackExtensionUserMessage(record, task);
