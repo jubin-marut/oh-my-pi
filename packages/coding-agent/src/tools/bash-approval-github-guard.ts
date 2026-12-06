@@ -116,7 +116,13 @@ function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start:
 	}
 	if (dynamic.has(index)) return AMBIGUOUS_REASON;
 	if (argv[index]?.startsWith("-") && argv[index] !== "--help" && argv[index] !== "-h") return AMBIGUOUS_REASON;
-	return argv[index] === "merge" ? MUTATION_REASON : undefined;
+	if (argv[index] !== "merge") return undefined;
+	for (let j = index + 1; j < argv.length; j++) {
+		if (dynamic.has(j)) continue;
+		if (argv[j] === "--") break;
+		if (argv[j] === "--help" || argv[j] === "-h") return undefined;
+	}
+	return MUTATION_REASON;
 }
 
 /** Returns true only when `doc` is a syntactically read-only GraphQL query document (no top-level mutation/subscription). */
