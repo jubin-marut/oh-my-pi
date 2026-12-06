@@ -762,14 +762,19 @@ function approvalHeader(tool: ApprovalSubject, reason?: string): string[] {
 
 /** The tool's own detail rows for `args` (command, path, content), blanks dropped. */
 function approvalDetails(tool: ApprovalSubject, args: unknown): string[] {
+	const intent =
+		args && typeof args === "object" && "i" in args && typeof (args as { i?: unknown }).i === "string"
+			? (args as { i: string }).i.trim()
+			: "";
+	const prefix = intent ? [`Intent: ${intent}`] : [];
 	const details = tool.formatApprovalDetails?.(args);
 	if (details !== undefined) {
-		return (typeof details === "string" ? [details] : details).filter(detail => detail.length > 0);
+		return [...prefix, ...(typeof details === "string" ? [details] : details).filter(detail => detail.length > 0)];
 	}
 	if (tool.name.startsWith("mcp__")) {
-		return formatApprovalArguments(args);
+		return [...prefix, ...formatApprovalArguments(args)];
 	}
-	return [];
+	return prefix;
 }
 
 /** Format the approval prompt body shown to the user: the header, then the tool's own details. */
