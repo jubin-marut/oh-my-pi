@@ -199,12 +199,17 @@ function normalizeGitApprovalArgv(
 				? { ...location, directory: undefined, uncertain: true }
 				: advanceApprovalDirectory(location, value);
 		} else if (arg === "-c" || arg === "--config-env" || arg.startsWith("--config-env=")) {
-			configOverride = true;
 			if (arg === "-c" || arg === "--config-env") {
 				const value = argv[++i];
 				if (value === undefined) return undefined;
+				if (!(arg === "-c" && value === "core.fsmonitor=false" && !unknown.includes(i))) {
+					configOverride = true;
+				}
 				configArgv.push(arg, value);
-			} else configArgv.push("--config-env", arg.slice(13));
+			} else {
+				configOverride = true;
+				configArgv.push("--config-env", arg.slice(13));
+			}
 		} else if (/^--(?:git-dir|work-tree|namespace|super-prefix|attr-source|shallow-file)$/u.test(arg)) {
 			if (argv[++i] === undefined) return undefined;
 			repositoryOverride = true;
