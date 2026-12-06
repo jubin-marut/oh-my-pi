@@ -186,6 +186,16 @@ describe("AgentSession aside delivery", () => {
 		return { session: created, mock, agent };
 	}
 
+	function observeFollowUp(agent: Agent): Promise<void> {
+		const queued = Promise.withResolvers<void>();
+		const followUp = agent.followUp.bind(agent);
+		spyOn(agent, "followUp").mockImplementation(message => {
+			followUp(message);
+			queued.resolve();
+		});
+		return queued.promise;
+	}
+
 	async function createTargetSessionFile(sessionDir: string): Promise<string> {
 		const target = SessionManager.create(tempDir.path(), sessionDir);
 		target.appendMessage({ role: "user", content: "target", timestamp: Date.now() });
@@ -461,6 +471,127 @@ describe("AgentSession aside delivery", () => {
 		expect(await dispatched).toBe(false);
 		await session.waitForIdle();
 		expect(mock.calls).toHaveLength(0);
+	});
+
+	it("tracks same-body wakes by native consumption, including a follow-up in the active run", async () => {
+		const slow = createSlowTool();
+		const { session, mock, agent } = createSession({ responses: [slowCall], tools: [slow.tool] });
+		const signal = new AbortController().signal;
+		const payload = extAside("same wake body");
+		const first = session.sendTrackedCustomMessage("canonical-first", payload, signal)!;
+		await slow.started.promise;
+		try {
+			const receipt = await first.consumed;
+			expect(receipt?.inputId).toBe(first.inputId);
+			const queued = observeFollowUp(agent);
+			const second = session.sendTrackedCustomMessage("canonical-second", payload, signal)!;
+			expect(session.sendTrackedCustomMessage("canonical-second", payload, signal)).toBeUndefined();
+			let consumed = false;
+			void second.consumed.then(value => {
+				consumed = value !== null;
+			});
+			await queued;
+			expect(consumed).toBe(false);
+			expect(second.inputId).not.toBe(first.inputId);
+			slow.release.resolve();
+			const followUp = await second.consumed;
+			expect(followUp?.executionId).toBe(receipt?.executionId);
+			const consumedInputIds = [first.inputId, second.inputId];
+			expect(await first.disposition).toMatchObject({ ...receipt, status: "completed", consumedInputIds });
+			expect(await second.disposition).toMatchObject({ ...followUp, status: "completed", consumedInputIds });
+			expect(JSON.stringify(mock.calls.map(call => call.context.messages))).not.toContain(first.inputId);
+
+			const next = session.sendTrackedCustomMessage("canonical-next", payload, signal)!;
+			expect((await next.consumed)?.executionId).not.toBe(receipt?.executionId);
+			expect(await next.disposition).toMatchObject({ inputId: next.inputId, status: "completed" });
+		} finally {
+			slow.release.resolve();
+		}
+	});
+
+	it("keeps a cancelled queued tracked input unconfirmed after a different turn settles", async () => {
+		const slow = createSlowTool();
+		const { session, agent } = createSession({ responses: [slowCall], tools: [slow.tool] });
+		const primary = session.prompt("ordinary prompt");
+		await slow.started.promise;
+		try {
+			const enqueued = observeFollowUp(agent);
+			const controller = new AbortController();
+			const queued = session.sendTrackedCustomMessage(
+				"canonical-cancelled",
+				extAside("queued wake"),
+				controller.signal,
+			)!;
+			await enqueued;
+			controller.abort();
+			expect(await queued.consumed).toBeNull();
+			expect(await queued.disposition).toEqual({ status: "unavailable" });
+		} finally {
+			slow.release.resolve();
+			await primary;
+		}
+	});
+
+	it("does not dispatch an already cancelled tracked input", async () => {
+		const { session, mock } = createSession();
+		const receipt = session.sendTrackedCustomMessage(
+			"canonical-refused",
+			extAside("refused before dispatch"),
+			AbortSignal.abort(),
+		);
+		expect(receipt).toBeUndefined();
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	it("does not consume an input that opens an error turn but never dispatches a provider request", async () => {
+		const { session, agent, mock } = createSession();
+		agent.addBeforeModelCall(() => ({ stop: true, reason: "fixture preflight refusal" }));
+		const receipt = session.sendTrackedCustomMessage(
+			"canonical-gate-stop",
+			extAside("must not consume"),
+			new AbortController().signal,
+		)!;
+		expect(await receipt.consumed).toBeNull();
+		expect(await receipt.disposition).toEqual({ status: "unavailable" });
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	it("does not credit a new tracked input to an earlier end observer that finishes late", async () => {
+		const slow = createSlowTool();
+		const { session } = createSession({ responses: [{ content: ["old finished"] }, slowCall], tools: [slow.tool] });
+		const signal = new AbortController().signal;
+		const payload = extAside("same queued body");
+		const old = session.sendTrackedCustomMessage("canonical-old", payload, signal)!;
+		const later = Promise.withResolvers<ReturnType<AgentSession["sendTrackedCustomMessage"]>>();
+		const releaseOldEnd = Promise.withResolvers<void>();
+		const oldEndReturned = Promise.withResolvers<void>();
+		const dispose = session.subscribe(event => {
+			if (event.type !== "agent_end") return;
+			dispose();
+			later.resolve(session.sendTrackedCustomMessage("canonical-new", payload, signal));
+			void releaseOldEnd.promise.then(oldEndReturned.resolve);
+		});
+		try {
+			const next = (await later.promise)!;
+			await slow.started.promise;
+			const oldConsumption = await old.consumed;
+			const newConsumption = await next.consumed;
+			expect(newConsumption?.executionId).not.toBe(oldConsumption?.executionId);
+			expect(await old.disposition).toMatchObject({ status: "completed", consumedInputIds: [old.inputId] });
+			let newSettled = false;
+			void next.disposition.then(() => {
+				newSettled = true;
+			});
+			releaseOldEnd.resolve();
+			await oldEndReturned.promise;
+			expect(newSettled).toBe(false);
+			slow.release.resolve();
+			expect(await next.disposition).toMatchObject({ status: "completed", consumedInputIds: [next.inputId] });
+		} finally {
+			dispose();
+			releaseOldEnd.resolve();
+			slow.release.resolve();
+		}
 	});
 
 	it("marks parent IRC but not peer IRC across idle wake and plan-mode persistence", async () => {
