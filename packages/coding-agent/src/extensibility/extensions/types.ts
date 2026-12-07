@@ -99,6 +99,7 @@ import type { PythonResult } from "../../eval/py/executor";
 import type { BashResult } from "../../exec/bash-executor";
 import type { LiveTranscript } from "../../live/controller";
 import type { ExecOptions, ExecResult } from "../../exec/exec";
+import type { TrackedInputReceipt } from "../../session/tracked-input";
 import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
@@ -2277,6 +2278,17 @@ export interface ExtensionAPI {
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" | "aside" },
 	): void;
 
+	/**
+	 * Submit a follow-up with a host-correlated consumption and disposition receipt. Available
+	 * only on initialized hosts supporting native tracking. The id is opaque correlation,
+	 * not authorization; cancelling the signal stops observation, not the agent's turn.
+	 */
+	sendTrackedCustomMessage?<T = unknown>(
+		trackedInputId: string,
+		message: CustomMessagePayload<T>,
+		signal: AbortSignal,
+	): TrackedInputReceipt | undefined;
+
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
 	 *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
@@ -2589,6 +2601,7 @@ export interface ExtensionRuntimeState {
 /** Action implementations for ExtensionAPI methods. */
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
+	sendTrackedCustomMessage?: ExtensionAPI["sendTrackedCustomMessage"];
 	sendUserMessage: SendUserMessageHandler;
 	appendEntry: AppendEntryHandler;
 	setLabel: (targetId: string, label: string | undefined) => void;

@@ -562,6 +562,7 @@ import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./sess
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ToolChoiceQueue } from "./tool-choice-queue";
+import { type TrackedInputReceipt, TrackedInputs } from "./tracked-input";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
 import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue } from "./yield-queue";
@@ -1209,6 +1210,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * command.
 	 */
 	readonly #queuedMessageRawText = new WeakMap<AgentMessage, string>();
+	#trackedInputs?: TrackedInputs;
 
 	// Event subscription state
 	#unsubscribeAgent?: () => void;
@@ -6746,7 +6748,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const end = this.#loopEnd;
-		this.#closeRun();
+		this.#closeRun(this.isSessionTransitioning ? undefined : end.event.messages);
 		void this.#emitSessionEvent(end.event).catch(error =>
 			logger.warn("agent_end session event emission failed", { error: String(error) }),
 		);
@@ -6764,7 +6766,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
-	#closeRun(): void {
+	#closeRun(messages?: readonly AgentMessage[]): void {
+		this.#trackedInputs?.closeRun(messages);
 		this.#runActive = false;
 		this.#loopEnd = undefined;
 		this.#emitRunState("idle");
@@ -7494,6 +7497,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		this.#trackedInputs?.abandon();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		if (this.#runActive) this.#closeRun();
 		this.#modelDiscoveryAbortController.abort();
@@ -8002,6 +8006,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The cleared context is a new transcript: an aside or held message captured for the old one drops
 		// its record instead of landing here (mirrors newSession()).
 		this.#sessionGeneration++;
+		this.#trackedInputs?.abandon();
 		this.#irc.drainIdleWakes();
 		this.#pendingNextTurnMessages = [];
 		this.#pendingExcludedRows = [];
@@ -11997,6 +12002,50 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#admitSubmission(() => this.#sendCustomMessage(message, options));
 	}
 
+	/**
+	 * Host-only wake submission with a daemon-resolved tracked input id; never callable as a model tool.
+	 * A follow-up keeps its receipt until the loop consumes that exact input. The signal bounds
+	 * observation; cancelling the receipt does not cancel somebody else's running turn.
+	 */
+	sendTrackedCustomMessage<T>(
+		trackedInputId: string,
+		message: CustomMessagePayload<T>,
+		signal: AbortSignal,
+	): TrackedInputReceipt | undefined {
+		if (
+			signal.aborted ||
+			this.#isDisposed ||
+			this.isSessionTransitioning ||
+			this.#clientBridge?.deferAgentInitiatedTurns
+		) {
+			return;
+		}
+		if (!this.#trackedInputs) {
+			const inputs = (this.#trackedInputs = new TrackedInputs());
+			this.agent.setOnProviderInputs(messages => {
+				if (this.isSessionTransitioning || this.#isDisposed) return;
+				for (const message of messages) inputs.consume(message, this.#sessionGeneration);
+			});
+		}
+		const tracked = this.#trackedInputs.open(
+			trackedInputId,
+			this.sessionManager.getSessionId(),
+			this.#sessionGeneration,
+			signal,
+		);
+		if (!tracked) return;
+		void this.#admitSubmission(() =>
+			this.#sendCustomMessage(
+				{ ...message, attribution: "agent" },
+				{ triggerTurn: true, deliverAs: "followUp" },
+				tracked,
+			),
+		).then(started => {
+			if (!tracked.queued && (!started || !tracked.started)) tracked.cancel();
+		}, tracked.cancel);
+		return tracked.receipt;
+	}
+
 	/** Append a custom message to the agent context and persist it as a session entry. */
 	#appendCustomMessage<T>(message: CustomMessage<T>): void {
 		this.agent.appendMessage(message);
@@ -12021,6 +12070,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			queueChipText?: string;
 			acceptTerminalEmptyStop?: boolean;
 		},
+		tracked?: ReturnType<TrackedInputs["open"]>,
 	): Promise<boolean> {
 		// An extension command parked on a manual compaction may fire this
 		// (`pi.sendMessage(..., { triggerTurn: true })`) and return without awaiting
@@ -12030,9 +12080,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// live agent turn this message was queued into, counts as a claim.
 		const release = this.#maintenance.claimPendingResume();
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-		if (!release) return this.#dispatchCustomMessage(message, options, outcome);
+		if (!release) return this.#dispatchCustomMessage(message, options, outcome, tracked);
 		try {
-			return await this.#dispatchCustomMessage(message, options, outcome);
+			return await this.#dispatchCustomMessage(message, options, outcome, tracked);
 		} finally {
 			release(outcome.sessionClaimed);
 		}
@@ -12049,6 +12099,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			  }
 			| undefined,
 		outcome: PromptDispatchOutcome,
+		tracked?: ReturnType<TrackedInputs["open"]>,
 	): Promise<boolean> {
 		// Captured before the awaits below — see #sessionGeneration's doc comment.
 		const sessionGeneration = this.#sessionGeneration;
@@ -12099,6 +12150,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
+		if (
+			tracked &&
+			(this.#isDisposed ||
+				this.#clientBridge?.deferAgentInitiatedTurns ||
+				!this.#trackedInputs?.bind(tracked, normalizedAppMessage, this.#sessionGeneration))
+		)
+			return false;
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
@@ -12135,6 +12193,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(normalizedAppMessage);
+				if (tracked) tracked.queued = true;
 			} else {
 				this.agent.steer(normalizedAppMessage);
 			}
@@ -13363,6 +13422,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Abort can put claimed input back on the queues. Drop it after settlement,
 			// while nothing can start a continuation, and invalidate deliveries still in preparation.
 			this.#sessionGeneration++;
+			this.#trackedInputs?.abandon();
 			this.#irc.clearPending();
 			this.#pendingNextTurnMessages = [];
 			this.#scheduledHiddenNextTurnGeneration = undefined;
@@ -13613,6 +13673,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// outgoing session also drops its record instead of landing in this new one.
 			this.#irc.clearPending();
 			this.#sessionGeneration++;
+			this.#trackedInputs?.abandon();
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
@@ -15463,6 +15524,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// record on success but stays valid if the switch is rolled back to this same session.
 		const previousIrcPending = this.#irc.clearPending();
 		const previousSessionGeneration = this.#sessionGeneration++;
+		this.#trackedInputs?.abandon();
 		const generationSettled = Promise.withResolvers<void>();
 		const previousSessionGenerationSettled = this.#sessionGenerationSettled;
 		this.#sessionGenerationSettled = generationSettled.promise;

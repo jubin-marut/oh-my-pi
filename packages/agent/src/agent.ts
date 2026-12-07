@@ -493,6 +493,7 @@ export class Agent {
 	#onAssistantMessageEvent?: (message: AssistantMessage, event: AssistantMessageEvent) => void;
 	#onHarmonyLeak?: (event: HarmonyAuditEvent) => void | Promise<void>;
 	#onBeforeYield?: () => Promise<void> | void;
+	#onProviderInputs?: (messages: readonly AgentMessage[]) => void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
 	#beforeModelCall?: AgentBeforeModelCall;
@@ -1256,6 +1257,11 @@ export class Agent {
 
 	setOnBeforeYield(fn: (() => Promise<void> | void) | undefined): void {
 		this.#onBeforeYield = fn;
+	}
+
+	/** Observe native input identities at provider dispatch, not when they are queued or persisted. */
+	setOnProviderInputs(fn: (messages: readonly AgentMessage[]) => void): void {
+		this.#onProviderInputs = fn;
 	}
 	setOnTurnEnd(
 		fn:
@@ -2179,6 +2185,9 @@ export class Agent {
 			getFollowUpMessages: signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
+			onProviderInputs: messages => {
+				if (this.#abortController === loopAbortController) this.#onProviderInputs?.(messages);
+			},
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
 			telemetry: this.#telemetry,
 		};

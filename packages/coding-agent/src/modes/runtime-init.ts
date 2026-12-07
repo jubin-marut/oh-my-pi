@@ -105,6 +105,7 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 					reportSendError("extension_send", toError(e));
 				});
 			},
+			sendTrackedCustomMessage: (id, message, signal) => session.sendTrackedCustomMessage(id, message, signal),
 			sendUserMessage: (content, sendOptions) => {
 				const sendTask = session.sendUserMessage(content, sendOptions);
 				trackExtensionSend?.(sendTask);

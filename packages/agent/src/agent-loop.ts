@@ -1607,6 +1607,7 @@ async function runLoopBody(
 							if (config.isUndeliveredQueuedMessage) signal?.throwIfAborted();
 							emitTurnInputs();
 							inputsEmitted = true;
+							if (turnMessages.length > 0 && !signal?.aborted) config.onProviderInputs?.(turnMessages);
 						},
 						message => {
 							const finalToolCalls = message.content.filter(

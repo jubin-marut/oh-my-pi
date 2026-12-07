@@ -497,6 +497,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * immediately before polling follow-up messages.
 	 */
 	onBeforeYield?: () => Promise<void> | void;
+	/** Host observer for exact newly delivered inputs when the loop commits a provider request. */
+	onProviderInputs?: (messages: readonly AgentMessage[]) => void;
 
 	/**
 	 * Provides tool execution context, resolved per tool call.
