@@ -1065,18 +1065,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
 			};
 		}
-		if (semantic.kind === "allow") return { tier: "write", policy: "allow" };
-		if (!compoundSegments && criticalCommand) {
+		// Critical patterns are a floor: no policy verdict (Cedar allow included) may clear them.
+		if (
+			criticalCommand ||
+			compoundSegments?.some(segment =>
+				CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(segment.argv.join(" "))),
+			)
+		) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
-		if (compoundSegments) {
-			for (const segment of compoundSegments) {
-				const literalCommand = segment.argv.join(" ");
-				if (criticalCommand || CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(literalCommand))) {
-					return { tier: "exec", override: true, reason: "Critical pattern detected" };
-				}
-			}
-		}
+		if (semantic.kind === "allow") return { tier: "write", policy: "allow" };
 		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
 		return "exec";
 	};
