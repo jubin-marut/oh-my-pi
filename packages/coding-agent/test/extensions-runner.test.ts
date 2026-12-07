@@ -1701,6 +1701,34 @@ describe("ExtensionRunner", () => {
 			expect(prompt.compact).toContain(explanation);
 		});
 
+		it("scrubs untrusted intent on the real wrapper path without a secrets sanitizer", async () => {
+			const runner = bareRunner();
+			const approve = vi.fn(async (_prompt: { full: string; compact: string }) => "once" as const);
+			init(runner, { ui: uiWith(runner, { approve }) });
+			const fakeToken = `sk-proj-${"FAKE_not_a_real_credential_1234".repeat(3)}`;
+			await exec(
+				approvalTool,
+				runner,
+				{},
+				toolContext("always-ask", {
+					toolCall: {
+						batchId: "scrub-batch",
+						index: 0,
+						total: 1,
+						toolCalls: [],
+						intent: `Review \x1b[31mthe fix\x1b[0m\r\nScope: local\nRisk: ${fakeToken.slice(0, 20)}\x1b[31m${fakeToken.slice(20)}\x1b[0m\x1b]0;FAKE_OSC_PAYLOAD\x07`,
+					},
+				}),
+			);
+			const prompt = approve.mock.calls[0]![0];
+			for (const text of [prompt.full, prompt.compact]) {
+				expect(text).toContain("Intent: Review the fix\n  Scope: local\n  Risk: [openai_token_redacted]");
+				expect(text).not.toContain(fakeToken);
+				expect(text).not.toContain("FAKE_OSC_PAYLOAD");
+				expect(text).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+			}
+		});
+
 		it.each([
 			["denied", async (): Promise<string> => "Deny", "Tool call denied by user: dangerous_tool", "denied by user"],
 			[
