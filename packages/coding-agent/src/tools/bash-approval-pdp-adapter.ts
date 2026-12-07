@@ -232,27 +232,122 @@ export interface DurablePdpClientOptions {
 	cedarDir: string;
 	cedarConfig?: string;
 	timeoutMs?: number;
+	socketPath?: string;
 }
 
-/**
- * External PDP evaluator backed by `agent-runtime`'s `bin/durable-pdp evaluate --cedar-dir <dir>`.
- * Fails closed (`disposition: "unknown"`) on non-zero exit, timeout, or malformed JSON.
- */
+const SERVER_TIMEOUT_MS = 75;
+const START_RETRY_MS = 5_000;
+const serverStartAttempts = new Map<string, number>();
+
+function parsePdpResponse(stdout: Buffer): AuthzenResponse | undefined {
+	try {
+		const response = JSON.parse(stdout.toString()) as AuthzenResponse;
+		const context = response?.context;
+		if (
+			context &&
+			(context.disposition === "allow" ||
+				context.disposition === "prompt" ||
+				context.disposition === "deny" ||
+				context.disposition === "unknown") &&
+			response.decision === (context.disposition === "allow") &&
+			Array.isArray(context.reason_codes) &&
+			context.reason_codes.every(code => typeof code === "string" && code !== "no_semantic_override") &&
+			Array.isArray(context.obligations) &&
+			context.obligations.every(obligation => typeof obligation === "string") &&
+			(context.reason === undefined || typeof context.reason === "string")
+		) {
+			return response;
+		}
+	} catch {
+		// Malformed responses cannot authorize a command.
+	}
+	return undefined;
+}
+
+function startPdpServer(socketPath: string, binPath: string, cedarArgs: string[]): void {
+	const now = performance.now();
+	if (now - (serverStartAttempts.get(socketPath) ?? -Infinity) < START_RETRY_MS) return;
+	serverStartAttempts.set(socketPath, now);
+	try {
+		Bun.spawn([binPath, "serve", "--socket", socketPath, ...cedarArgs], {
+			detached: true,
+			stdio: ["ignore", "ignore", "ignore"],
+		}).unref();
+	} catch {
+		// An older or missing durable-pdp still uses the one-shot path.
+	}
+}
+
+/** Prefer the cached Cedar process; any transport failure uses the one-shot PDP. */
 export function createDurablePdpEvaluator(options: DurablePdpClientOptions): BashApprovalPdpEvaluator {
-	const evaluateRequest = (request: AuthzenRequest): AuthzenResponse => {
-		const args = [options.binPath, "evaluate", "--cedar-dir", options.cedarDir];
-		if (options.cedarConfig) args.push("--cedar-config", options.cedarConfig);
-		let exitCode: number;
-		let stdoutText: string;
+	const binPath = options.binPath;
+	const cedarDir = path.resolve(options.cedarDir);
+	const configuredPath = options.cedarConfig || process.env.DURABLE_PDP_CEDAR_CONFIG?.trim();
+	const cedarConfig = path.resolve(configuredPath || path.join(os.homedir(), ".config/durable/cedar-runtime.json"));
+	const cedarArgs = ["--cedar-dir", cedarDir, "--cedar-config", cedarConfig];
+	// Different binaries or policy packs must not share authorization results.
+	const key = canonicalDigest([path.resolve(binPath), cedarDir, cedarConfig]).slice(7, 23);
+	const socketPath = options.socketPath ?? path.join(os.homedir(), ".local/state/durable/pdp", `${key}.sock`);
+	const socketDir = path.dirname(socketPath);
+	const timeout = options.timeoutMs ?? 5_000;
+	const ncArgs =
+		process.platform === "darwin" ? ["/usr/bin/nc", "-U", socketPath] : ["/usr/bin/nc", "-N", "-U", socketPath];
+	const evaluateOnServer = (stdin: Buffer): AuthzenResponse | undefined => {
+		if (!process.getuid || (process.platform !== "darwin" && process.platform !== "linux")) return undefined;
 		try {
-			const res = Bun.spawnSync(args, {
-				stdin: Buffer.from(JSON.stringify(request)),
+			const uid = process.getuid();
+			const parent = fs.lstatSync(socketDir, { throwIfNoEntry: false });
+			if (parent && (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077) !== 0)) return undefined;
+			const socket = parent && fs.lstatSync(socketPath, { throwIfNoEntry: false });
+			if (!socket) {
+				startPdpServer(socketPath, binPath, cedarArgs);
+				return undefined;
+			}
+			if (!socket.isSocket() || socket.uid !== uid || (socket.mode & 0o777) !== 0o600) return undefined;
+			const result = Bun.spawnSync(ncArgs, {
+				stdin,
 				stdout: "pipe",
 				stderr: "pipe",
-				timeout: options.timeoutMs ?? 5_000,
+				env: { LC_ALL: "C" },
+				timeout: Math.min(timeout, SERVER_TIMEOUT_MS),
+				maxBuffer: 65_536,
 			});
-			exitCode = res.exitCode;
-			stdoutText = res.stdout.toString();
+			if (result.exitCode !== 0) {
+				if (/Connection refused|No such file or directory/i.test(result.stderr.toString())) {
+					startPdpServer(socketPath, binPath, cedarArgs);
+				}
+				return undefined;
+			}
+			serverStartAttempts.delete(socketPath);
+			const response = parsePdpResponse(result.stdout);
+			if (
+				!response ||
+				response.context.reason_codes.some(
+					code =>
+						code === "pdp:policy_or_engine_error" ||
+						code === "pdp:cedar_evaluation_error" ||
+						code === "pdp:malformed_json",
+				)
+			) {
+				return undefined;
+			}
+			return response;
+		} catch {
+			return undefined;
+		}
+	};
+	const evaluateRequest = (request: AuthzenRequest): AuthzenResponse => {
+		const stdin = Buffer.from(`${JSON.stringify(request)}\n`);
+		const fromServer = evaluateOnServer(stdin);
+		if (fromServer) return fromServer;
+		let result: Bun.SyncSubprocess<"pipe", "ignore">;
+		try {
+			result = Bun.spawnSync([binPath, "evaluate", ...cedarArgs], {
+				stdin,
+				stdout: "pipe",
+				stderr: "ignore",
+				timeout,
+			});
 		} catch (err) {
 			return {
 				decision: false,
@@ -266,7 +361,7 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 				},
 			};
 		}
-		if (exitCode !== 0) {
+		if (result.exitCode !== 0) {
 			return {
 				decision: false,
 				context: {
@@ -275,18 +370,12 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 					obligations: [],
 					catalog_digest: "sha256:unavailable",
 					input_digest: canonicalDigest(request),
-					reason: `durable-pdp exited with code ${exitCode}`,
+					reason: `durable-pdp exited with code ${result.exitCode}`,
 				},
 			};
 		}
-		try {
-			const parsed = JSON.parse(stdoutText) as AuthzenResponse;
-			if (typeof parsed?.decision === "boolean" && typeof parsed?.context?.disposition === "string") {
-				return parsed;
-			}
-		} catch {
-			// fall through to fail-closed unknown
-		}
+		const response = parsePdpResponse(result.stdout);
+		if (response) return response;
 		return {
 			decision: false,
 			context: {
