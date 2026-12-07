@@ -39,7 +39,15 @@ import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
-import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
+import {
+	APPROVAL_TIMEOUT_INBOX_STEER,
+	APPROVAL_TIMEOUT_STOP_STEER,
+	approvalAnswerForChoice,
+	approvalChoiceLabels,
+	approvalOnceLabel,
+	ToolApprovalTimeoutError,
+} from "../../tools/approval";
+import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../tools/settings";
 import {
 	cardQuestion,
 	choiceValue,
@@ -203,6 +211,8 @@ export class ExtensionUiController {
 	 * and does not answer it.
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
+	#timeoutRecoveryUsed = false;
+	#timeoutRecoveryUserMessage: AgentMessage | undefined;
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -584,18 +594,49 @@ export class ExtensionUiController {
 			const current = agent.peekSteeringQueue();
 			if (event.steering.length > steeringBaseline) {
 				const added = current.filter(message => !knownSteering.has(message));
-				this.#denyingSteering = added;
+				const userAdded = added.filter(
+					message => message.role === "user" && !message.synthetic && message.attribution !== "agent",
+				);
+				if (userAdded.length === 0) {
+					steeringBaseline = event.steering.length;
+					knownSteering = new Set(current);
+					return;
+				}
+				// Only genuine user-attributed input restarts the timeout recovery episode.
+				this.#timeoutRecoveryUsed = false;
+				this.#denyingSteering = userAdded;
 				// One-at-a-time delivery takes the oldest steer at the batch boundary; the
 				// message that denied this call must be the one that lands after the denial.
-				agent.prioritizeSteering(added);
+				agent.prioritizeSteering(userAdded);
 				steered.abort();
 			} else {
 				steeringBaseline = event.steering.length;
 				knownSteering = new Set(current);
 			}
 		});
+		const rawTimeoutSec = cfgToolsApprovalTimeout.get(this.ctx.settings);
+		const configuredTimeoutMs =
+			typeof rawTimeoutSec === "number" && Number.isFinite(rawTimeoutSec) && rawTimeoutSec > 0
+				? Math.round(rawTimeoutSec * 1000)
+				: 0;
+		const deadline = new AbortController();
+		let timedOut = false;
+		const deadlineTimer =
+			configuredTimeoutMs > 0
+				? setTimeout(() => {
+						timedOut = true;
+						deadline.abort();
+					}, configuredTimeoutMs)
+				: undefined;
+		const dialogTimeoutMs =
+			configuredTimeoutMs > 0
+				? dialogOptions?.timeout !== undefined
+					? Math.min(dialogOptions.timeout, configuredTimeoutMs)
+					: configuredTimeoutMs
+				: dialogOptions?.timeout;
 		try {
-			const choice = await this.#raceCollabDialog(request, linkedSignal(dialogOptions?.signal, steered), signal =>
+			const raceSignal = linkedSignal(linkedSignal(dialogOptions?.signal, steered), deadline);
+			const choice = await this.#raceCollabDialog(request, raceSignal, signal =>
 				this.#presentDialog({ kind: "permission", msg: prompt.compact }, signal, settle => {
 					const composer = this.ctx.composer;
 					const grants = prompt.grants ?? [];
@@ -628,7 +669,7 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
-										timeout: dialogOptions?.timeout,
+										timeout: dialogTimeoutMs,
 										onTimeout: dialogOptions?.onTimeout,
 										onTimeoutStart: dialogOptions?.onTimeoutStart,
 										onTimeoutReset: dialogOptions?.onTimeoutReset,
@@ -664,8 +705,29 @@ export class ExtensionUiController {
 					};
 				}),
 			);
+			if (timedOut && !dialogOptions?.signal?.aborted && !steered.signal.aborted) {
+				// Check delivered turns too: genuine input can arrive while no approval dialog is open.
+				const latestUserMessage = session.messages.findLast(
+					message => message.role === "user" && !message.synthetic && message.attribution !== "agent",
+				);
+				if (!this.#timeoutRecoveryUsed || latestUserMessage !== this.#timeoutRecoveryUserMessage) {
+					this.#timeoutRecoveryUsed = true;
+					this.#timeoutRecoveryUserMessage = latestUserMessage;
+					const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
+					const steerText = routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER;
+					// Decouple settlement from recovery enqueue: denial must settle immediately even if steer stalls.
+					void Promise.resolve()
+						.then(() => session.steer(steerText, undefined, { attribution: "agent" }))
+						.catch(() => this.ctx.showWarning("Tool approval timeout recovery could not be queued."));
+				}
+				throw new ToolApprovalTimeoutError();
+			}
+			if (choice !== undefined) {
+				this.#timeoutRecoveryUsed = false;
+			}
 			return approvalAnswerForChoice(prompt, choice);
 		} finally {
+			clearTimeout(deadlineTimer);
 			unsubscribe();
 		}
 	}

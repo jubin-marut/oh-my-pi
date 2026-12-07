@@ -16,6 +16,12 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import {
+	APPROVAL_TIMEOUT_INBOX_STEER,
+	APPROVAL_TIMEOUT_STOP_STEER,
+	ToolApprovalTimeoutError,
+} from "../../../src/tools/approval";
+import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../../src/tools/settings";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -39,6 +45,9 @@ function makeHarness() {
 	const ctx: InteractiveModeContext = createInteractiveModeContext({
 		session: {
 			agent,
+			get messages() {
+				return agent.state.messages;
+			},
 			setUsageFallbackConfirmer: vi.fn(),
 			getQueuedMessages: () => ({ steering: steeringChips(), followUp: [], liveSteered: 0 }),
 			subscribe: ((listener: (event: { type: string; steering?: string[] }) => void) =>
@@ -682,6 +691,143 @@ describe("ExtensionUiController tool approval", () => {
 		expect(await h.controller.showCollabAwareApproval(prompt, { timeout: 10, onTimeout })).toBe("deny");
 		expect(onTimeout).toHaveBeenCalledTimes(1);
 		expect(h.approvalSlot()).toBe(false);
+	});
+
+	it("rejects tools.approvalTimeout values that would round to no deadline or overflow the timer", () => {
+		for (const value of ["60", -1, 0.0004, 2_147_484, 3_000_000, Number.POSITIVE_INFINITY]) {
+			expect(() => Settings.isolated({ "tools.approvalTimeout": value })).toThrow("Invalid tools.approvalTimeout");
+		}
+		for (const value of [0, 0.001, 0.02, 60, 2_147_483]) {
+			expect(cfgToolsApprovalTimeout.get(Settings.isolated({ "tools.approvalTimeout": value }))).toBe(value);
+		}
+	});
+
+	it.each([
+		[true, APPROVAL_TIMEOUT_INBOX_STEER],
+		[false, APPROVAL_TIMEOUT_STOP_STEER],
+	] as const)("routes timeout recovery with exact safe steer text (routeToInbox=%s)", async (routeToInbox, text) => {
+		const h = makeHarness();
+		const steer = vi.fn(async (text: string, _images, opts) => {
+			h.agent.steer({ role: "user", content: text, attribution: opts?.attribution, timestamp: Date.now() });
+		}) as Mock<InteractiveModeContext["session"]["steer"]>;
+		h.ctx.session.steer = steer;
+		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
+		cfgToolsApprovalTimeoutRouteToInbox.override(h.ctx.settings, routeToInbox);
+		const secret = "SECRET_APPROVAL_ARGS_9371";
+		const sensitivePrompt = { ...prompt, full: `${prompt.full}\nArgs: ${secret}`, compact: `Command: ${secret}` };
+		const error = await h.controller.showCollabAwareApproval(sensitivePrompt).catch(error => error);
+		expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
+		expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
+		await flushMicrotasks();
+		expect(h.approvalSlot()).toBe(false);
+		expect(steer).toHaveBeenCalledTimes(1);
+		expect(steer).toHaveBeenCalledWith(text, undefined, { attribution: "agent" });
+		expect(steer.mock.calls[0]![0]).not.toContain(secret);
+		expect(steer.mock.calls[0]![0]).not.toContain(prompt.full);
+		expect(steer.mock.calls[0]![0]).not.toContain("rm -rf build");
+	});
+
+	it("emits at most one timeout recovery steer per episode; agent steers do not reset it, genuine human input does", async () => {
+		const h = makeHarness();
+		const steerCalls: string[] = [];
+		h.ctx.session.steer = async text => {
+			steerCalls.push(text);
+			h.agent.steer({ role: "user", content: text, attribution: "agent", timestamp: Date.now() });
+		};
+		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
+		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toThrow("Tool approval timed out");
+		await Promise.resolve();
+		// An agent-attributed steer arriving on the queue must NOT reset the recovery episode.
+		h.agent.steer({ role: "user", content: "synthetic agent note", attribution: "agent", timestamp: Date.now() });
+		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toThrow("Tool approval timed out");
+		await Promise.resolve();
+		expect(steerCalls).toHaveLength(1);
+
+		// Genuine human approval before deadline resets the episode without adding a steer.
+		cfgToolsApprovalTimeout.override(h.ctx.settings, 5);
+		const approved = h.controller.showCollabAwareApproval(prompt);
+		now = 2_000;
+		h.press("enter");
+		expect(await approved).toBe("once");
+		expect(steerCalls).toHaveLength(1);
+
+		// Next timeout after genuine human input emits one new recovery steer.
+		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
+		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toThrow("Tool approval timed out");
+		await Promise.resolve();
+		expect(steerCalls).toHaveLength(2);
+	});
+
+	it("renews recovery for each genuine user turn delivered without an open dialog, not agent or synthetic input", async () => {
+		const h = makeHarness();
+		const steer = vi.fn(async (text: string) => {
+			h.agent.steer({ role: "user", content: text, attribution: "agent", timestamp: Date.now() });
+		});
+		h.ctx.session.steer = steer;
+		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
+		h.agent.appendMessage({ role: "user", content: "continue", timestamp: 1_000 });
+		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
+		await flushMicrotasks();
+		expect(steer).toHaveBeenCalledTimes(1);
+		expect(h.approvalSlot()).toBe(false);
+
+		for (const message of [
+			{ role: "user", content: "agent steer", attribution: "agent", timestamp: 1_000 },
+			{ role: "user", content: "synthetic input", synthetic: true, timestamp: 1_000 },
+		] as const) {
+			h.agent.steer(message);
+			h.agent.appendMessage(message);
+		}
+		await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
+		await flushMicrotasks();
+		expect(steer).toHaveBeenCalledTimes(1);
+
+		for (let turns = 2; turns <= 3; turns++) {
+			expect(h.approvalSlot()).toBe(false);
+			// Identical content and timestamps still identify separate genuine user turns.
+			h.agent.appendMessage({ role: "user", content: "continue", timestamp: 1_000 });
+			await expect(h.controller.showCollabAwareApproval(prompt)).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
+			await flushMicrotasks();
+			expect(steer).toHaveBeenCalledTimes(turns);
+		}
+	});
+
+	it("settles typed denial while recovery steer enqueue remains stalled", async () => {
+		const h = makeHarness();
+		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
+		const stalled = Promise.withResolvers<void>();
+		const steer = vi.fn(() => stalled.promise);
+		h.ctx.session.steer = steer;
+		const [first, second] = await Promise.allSettled([
+			h.controller.showCollabAwareApproval(prompt),
+			h.controller.showCollabAwareApproval({ ...prompt, full: "Allow tool: write" }),
+		]);
+		for (const result of [first, second]) {
+			expect(result.status).toBe("rejected");
+			if (result.status === "rejected") {
+				expect(result.reason).toBeInstanceOf(ToolApprovalTimeoutError);
+				expect(result.reason.code).toBe("TOOL_APPROVAL_TIMEOUT");
+			}
+		}
+		expect(steer).toHaveBeenCalledTimes(1);
+		expect(h.approvalSlot()).toBe(false);
+	});
+
+	it("reports rejected recovery enqueue separately while preserving typed timeout denial", async () => {
+		const h = makeHarness();
+		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
+		const enqueue = Promise.withResolvers<void>();
+		h.ctx.session.steer = () => enqueue.promise;
+		const warning = spyOn(h.ctx, "showWarning");
+		const error = await h.controller.showCollabAwareApproval(prompt).catch(error => error);
+		expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
+		expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
+		expect(h.approvalSlot()).toBe(false);
+		expect(warning).not.toHaveBeenCalled();
+		enqueue.reject(new Error("queue unavailable"));
+		await flushMicrotasks();
+		expect(warning).toHaveBeenCalledTimes(1);
+		expect(warning).toHaveBeenCalledWith("Tool approval timeout recovery could not be queued.");
 	});
 });
 
