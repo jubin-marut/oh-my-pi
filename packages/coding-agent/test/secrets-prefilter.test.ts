@@ -33,14 +33,14 @@ const TOKENS: Record<string, string[]> = {
 	],
 	AWSAccessKey: [`AKIA${"A".repeat(16)}`, `ASIA${"B".repeat(16)}`],
 	GoogleAPIKey: [`AIza${"c".repeat(30)}`],
-	SlackToken: ["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"].map(prefix => `${prefix}${"d".repeat(12)}`),
+	SlackToken: ["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-", "xapp-"].map(prefix => `${prefix}${"d".repeat(12)}`),
 	NpmToken: [`npm_${"e".repeat(30)}`],
 	StripeKey: ["sk_live_", "sk_test_", "rk_live_", "rk_test_"].map(prefix => `${prefix}${"f".repeat(20)}`),
 	StripeWebhookSecret: [`whsec_${"g".repeat(20)}`],
 	HuggingFaceToken: [`hf_${"h".repeat(30)}`],
 	SendGridKey: [`SG.${"i".repeat(22)}.${"j".repeat(43)}`],
 	JWT: [`eyJ${"k".repeat(10)}.eyJ${"l".repeat(10)}.${"m".repeat(10)}`],
-	BearerToken: [`Bearer ${"n".repeat(24)}`, `BEARER ${"o".repeat(24)}`, `bearer ${"p".repeat(24)}`],
+	BearerToken: [`Bearer ${"n".repeat(24)}`, `BEARER  ${"o".repeat(24)}`, `bearer\t${"p".repeat(24)}`],
 	PrivateKey: [
 		`${"-".repeat(5)}BEGIN PRIVATE KEY${"-".repeat(5)}\nMIIB\n${"-".repeat(5)}END PRIVATE KEY${"-".repeat(5)}`,
 	],
@@ -58,8 +58,8 @@ describe("credential regex literal prefilter", () => {
 			for (const token of tokens) {
 				const text = `prefix text ${token} suffix text`;
 				const expected = full.obfuscate(text);
-				expect(expected, `${name}: ${token} must be redacted by the unfiltered scan`).not.toContain(token);
-				expect(gated.obfuscate(text), `${name}: ${token}`).toBe(expected);
+				expect(expected.includes(token), `${name} must be redacted by the unfiltered scan`).toBe(false);
+				expect(gated.obfuscate(text) === expected, `${name}: prefix gating preserves redaction`).toBe(true);
 			}
 		}
 	});

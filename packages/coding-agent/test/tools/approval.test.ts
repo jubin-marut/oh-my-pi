@@ -15,6 +15,7 @@ import {
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import * as natives from "@oh-my-pi/pi-natives";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { Settings } from "../../src/config/settings";
 import { EditTool } from "../../src/edit";
 import { MCPTool } from "../../src/mcp/tool-bridge";
@@ -24,7 +25,12 @@ import type { ToolSession } from "../../src/tools";
 type ApprovalTool = Pick<AgentTool, "name" | "approval" | "formatApprovalDetails">;
 type Policy = "allow" | "prompt" | "deny";
 type Overrides = Record<string, unknown>;
-type ApprovalPrompt = { full: string; compact: string };
+type ApprovalPrompt = {
+	full: string;
+	compact: string;
+	explanation?: { start: number; lines: readonly string[] };
+	compactCommandLine?: number;
+};
 
 function tool(
 	name: string,
@@ -872,6 +878,110 @@ describe("bash compound (&&) approval", () => {
 	});
 });
 
+describe("approval explanations", () => {
+	it("keeps agent line breaks and whitespace-normalized scope and risk above the reason", async () => {
+		const { ui, prompts } = recordingUi();
+		await requestApproval(ui, tool("mcp__deploy"), {}, {
+			intent: "Deploy   the fix\r\nScope:\t staging only\n\nRisk:   reversible",
+			reason: "External effect",
+		});
+		const expected = [
+			"Allow tool: mcp__deploy",
+			"Origin: MCP server tool",
+			"Intent: Deploy the fix",
+			"  Scope: staging only",
+			"  Risk: reversible",
+			"Reason: External effect",
+		].join("\n");
+		expect(prompts[0]).toEqual({
+			full: expected,
+			compact: expected,
+			explanation: { start: 2, lines: ["Intent: Deploy the fix", "  Scope: staging only", "  Risk: reversible"] },
+		});
+	});
+
+	it.each(["", " \t\n\r\n "])("omits a blank explanation %j", async intent => {
+		const { ui, prompts } = recordingUi();
+		await requestApproval(ui, tool("test"), {}, { intent });
+		expect(prompts[0]).toEqual({ full: "Allow tool: test", compact: "Allow tool: test" });
+	});
+
+	it("preserves paragraphs without inserting hard wraps in prompt strings", async () => {
+		const { ui, prompts } = recordingUi();
+		const intent = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ");
+		await requestApproval(ui, tool("test"), {}, { intent });
+		const rows = prompts[0]!.compact.split("\n").slice(1);
+		expect(rows).toEqual([`Intent: ${intent}`]);
+		expect(prompts[0]!.full).toBe(prompts[0]!.compact);
+	});
+
+	it("caps explanation lines and only marks omitted nonblank content", async () => {
+		const { ui, prompts } = recordingUi();
+		const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`);
+		await requestApproval(ui, tool("test"), {}, { intent: `${lines.join("\n")}\n \t` });
+		expect(prompts[0]!.compact.split("\n").slice(1)).toEqual([
+			`Intent: ${lines[0]}`,
+			...lines.slice(1).map(line => `  ${line}`),
+		]);
+		await requestApproval(ui, tool("test"), {}, { intent: [...lines, "omitted"].join("\n") });
+		const rows = prompts[1]!.compact.split("\n").slice(1);
+		expect(rows).toHaveLength(20);
+		expect(rows[19]).toBe("  line 19… (more in chat)");
+		expect(prompts[1]!.full).toBe(prompts[1]!.compact);
+	});
+
+	it("caps display cells including labels, indentation and line breaks without pre-wrapping", async () => {
+		const { ui, prompts } = recordingUi();
+		await requestApproval(ui, tool("test"), {}, { intent: "x".repeat(4_000) });
+		const explanation = prompts[0]!.compact.split("\n").slice(1).join("\n");
+		expect(explanation).toHaveLength(1_600);
+		expect(explanation.endsWith("… (more in chat)")).toBe(true);
+		expect(explanation.split("\n")).toHaveLength(1);
+		expect(prompts[0]!.full).toBe(prompts[0]!.compact);
+	});
+
+	it.each(["界", "😀", "👩‍💻", "e\u0301"])("bounds %s by terminal cells without splitting graphemes", async glyph => {
+		const { ui, prompts } = recordingUi();
+		await requestApproval(ui, tool("test"), {}, { intent: glyph.repeat(2_000) });
+		const rows = prompts[0]!.compact.split("\n").slice(1);
+		expect(rows).toHaveLength(1);
+		expect(rows.reduce((total, row) => total + visibleWidth(row), rows.length - 1)).toBeLessThanOrEqual(1_600);
+		expect(rows.length).toBeLessThanOrEqual(20);
+		expect(rows.at(-1)!.endsWith("… (more in chat)")).toBe(true);
+		for (const row of rows) {
+			const content = row.replace(/^Intent: |^  /, "").replace(/… \(more in chat\)$/, "");
+			expect(content).toBe(glyph.repeat(content.length / glyph.length));
+		}
+		expect(prompts[0]!.full).toBe(prompts[0]!.compact);
+	});
+
+	it("sanitizes secrets in both explanation views and the select fallback", async () => {
+		const { ui, prompts } = recordingUi();
+		const sanitizeText = (text: string) => text.replaceAll("sk-secret-token", "[REDACTED]");
+		const options = { intent: "Use sk-secret-token\nRisk: token exposure", sanitizeText };
+		await requestApproval(ui, tool("test"), {}, options);
+		const expected = "Allow tool: test\nIntent: Use [REDACTED]\n  Risk: token exposure";
+		expect(prompts[0]).toEqual({
+			full: expected,
+			compact: expected,
+			explanation: { start: 1, lines: ["Intent: Use [REDACTED]", "  Risk: token exposure"] },
+		});
+		let selected = "";
+		await requestApproval(
+			{
+				select: async text => {
+					selected = text;
+					return "Deny";
+				},
+			},
+			tool("test"),
+			{},
+			options,
+		);
+		expect(selected).toBe(expected);
+	});
+});
+
 describe("compound bash approval prompts", () => {
 	const bash = createBashTool(compound(["git status*", "allow"], ["git diff*", "allow"], ["go get*", "prompt"]));
 	const segments = (...rows: string[]) => ["Allow tool: bash", "Command:", ...rows];
@@ -970,6 +1080,33 @@ describe("compound bash approval prompts", () => {
 		expect(promptLines(rmAllowed, { command: "git status && rm -rf /" })).toEqual(
 			segments("  ✓ git status (allowed: git status*)", "  ? rm -rf / (critical pattern)"),
 		);
+	});
+
+	it("keeps explanations separate from compound command segments in both views", async () => {
+		const { ui, prompts } = recordingUi();
+		await requestApproval(ui, bash, { command: "git status && rm -rf /" }, {
+			intent: "Clean scratch files\nScope: scratch directory\nRisk: irreversible",
+			reason: "Critical pattern detected",
+		});
+		const expected = [
+			"Allow tool: bash",
+			"Intent: Clean scratch files",
+			"  Scope: scratch directory",
+			"  Risk: irreversible",
+			"Reason: Critical pattern detected",
+			"Command:",
+			"  ✓ git status (allowed: git status*)",
+			"  ? rm -rf / (critical pattern)",
+		].join("\n");
+		expect(prompts[0]).toEqual({
+			full: expected,
+			compact: expected,
+			compactCommandLine: 5,
+			explanation: {
+				start: 1,
+				lines: ["Intent: Clean scratch files", "  Scope: scratch directory", "  Risk: irreversible"],
+			},
+		});
 	});
 
 	it("keeps the command on one line with allowCompoundCommands disabled", () => {

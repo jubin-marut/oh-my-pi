@@ -43,6 +43,7 @@ export const CREDENTIAL_PREFIX_RULES: readonly CredentialPrefixRule[] = [
 	{ source: "github_pat_", mode: "token" },
 	{ source: "glpat-", mode: "token" },
 	{ source: "xox[abprs]-", mode: "token" },
+	{ source: "xapp-", mode: "token" },
 	{ source: "AKIA", mode: "token" },
 	{ source: "ASIA", mode: "token" },
 	{ source: "AIza", mode: "token" },
@@ -69,8 +70,8 @@ export const CREDENTIAL_PATTERNS: readonly CredentialPattern[] = [
 	{ name: "GoogleAPIKey", source: `${B}AIza[A-Za-z0-9_-]{30,}${E}`, literalPrefixes: ["AIza"] },
 	{
 		name: "SlackToken",
-		source: `${B}xox[abprs]-[A-Za-z0-9-]{10,}${E}`,
-		literalPrefixes: ["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"],
+		source: `${B}(?:xox[abprs]|xapp)-[A-Za-z0-9-]{10,}${E}`,
+		literalPrefixes: ["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-", "xapp-"],
 	},
 	{ name: "NpmToken", source: `${B}npm_[A-Za-z0-9]{30,}${E}`, literalPrefixes: ["npm_"] },
 	{
@@ -88,9 +89,23 @@ export const CREDENTIAL_PATTERNS: readonly CredentialPattern[] = [
 	},
 	{
 		name: "BearerToken",
-		source: `(?<=\\bBearer )[A-Za-z0-9._~+/=-]{20,}${E}`,
+		source: `(?<=\\bBearer\\s+)[A-Za-z0-9._~+/=-]{20,}${E}`,
 		flags: "i",
-		literalPrefixes: ["Bearer "],
+		literalPrefixes: ["Bearer"],
 	},
 	{ name: "PrivateKey", source: PEM_PRIVATE_KEY_SOURCE, literalPrefixes: ["-----BEGIN "] },
 ];
+
+const CREDENTIAL_REDACTORS = CREDENTIAL_PATTERNS.map(pattern => ({
+	regex: new RegExp(pattern.source, `${pattern.flags ?? ""}g`),
+	replacement: `[${pattern.name}_redacted]`,
+}));
+
+/** Irreversible display redaction: every built-in shape, independent of session secrets settings. */
+export function redactBuiltInCredentials(text: string): string {
+	let result = text;
+	for (const { regex, replacement } of CREDENTIAL_REDACTORS) {
+		result = result.replace(regex, replacement);
+	}
+	return result;
+}

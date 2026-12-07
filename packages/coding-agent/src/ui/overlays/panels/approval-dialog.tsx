@@ -54,6 +54,9 @@ export type ApprovalChoice =
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
+	/** Sanitized explanation content and placement, never inferred from tool text. */
+	readonly explanation?: { readonly start: number; readonly lines: readonly string[] };
+	readonly compactCommandLine?: number;
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
@@ -163,16 +166,26 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	};
 	/** First details row the terminal shows (it clamps to the details). */
 	const offset = signal(0);
+	// The terminal painter measures wrapped rows; paging must reach their tail, not
+	// stop at the number of source lines (which can be much smaller).
+	const detailLayout = { rows: 0 };
 	const scrollBy = (by: ScrollRequest["by"]) => {
 		scroll.set({ by, n: untrack(scroll).n + 1 });
 		const page = DETAIL_ROWS - 1;
 		offset.set(
-			Math.max(0, Math.min(untrack(offset) + (by === "page-down" ? page : -page), details().length - DETAIL_ROWS)),
+			Math.max(
+				0,
+				Math.min(
+					untrack(offset) + (by === "page-down" ? page : -page),
+					Math.max(details().length, detailLayout.rows) - DETAIL_ROWS,
+				),
+			),
 		);
 	};
 	const toggle = () => {
 		if (!full) return;
 		expanded.set(!untrack(expanded));
+		detailLayout.rows = 0;
 		offset.set(0);
 	};
 	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
@@ -207,7 +220,9 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				draftHost: options.draft !== undefined,
 				expandable: full !== undefined,
 				expanded: expanded(),
+				compactCommandLine: options.compactCommandLine,
 				offset: offset(),
+				detailLayout,
 			})}
 			onKey={key => {
 				if (key.kind === "release") return false;
@@ -274,13 +289,26 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					<list key="details-scroll" max={{ lines: DETAIL_ROWS }}>
 						<col key="details" role="omp.approval.details" scroll={scroll}>
 							{() => {
-								const cut = !(expanded() && full);
+								const boundary = options.explanation;
 								return details().map((line, i) => {
-									const spans = segmentSpans(line);
+									const explanationLine = boundary?.lines[i + 1 - boundary.start];
+									const explanation = explanationLine !== undefined;
+									const explanationPrefix = explanation
+										? i + 1 === boundary!.start
+											? "Intent: "
+											: "  "
+										: undefined;
+									const cut = !(expanded() && full) && !explanation;
+									const spans = explanation ? undefined : segmentSpans(line);
 									return spans ? (
 										<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} />
 									) : (
-										<text key={String(i)} text={line} truncate={cut ? "end" : undefined} />
+										<text
+											key={String(i)}
+											text={explanationLine ?? line}
+											term={{ explanationPrefix }}
+											truncate={cut ? "end" : undefined}
+										/>
 									);
 								});
 							}}

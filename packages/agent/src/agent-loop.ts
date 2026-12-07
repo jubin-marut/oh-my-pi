@@ -3844,6 +3844,7 @@ async function executeToolCalls(
 						index,
 						total: toolCalls.length,
 						toolCalls: toolCallInfos,
+						intent: toolCall.intent,
 						steeringSignal: steeringSoftController.signal,
 						providerMetadata: toolCall.providerMetadata,
 						...(hasActiveSpeculation ? { hasActiveSpeculation } : {}),

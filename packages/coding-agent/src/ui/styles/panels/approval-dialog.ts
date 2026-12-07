@@ -7,12 +7,13 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, truncate, wrap, wrapBeside } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
 import { findNode } from "../../node-tree";
 import { appApproveKeys } from "../../../config/keybindings/matchers";
 import { expandKeyLabel } from "../../keys/hints";
+import { capApprovalExplanation } from "../../../tools/approval";
 
 const DETAIL_ROWS = 8;
 
@@ -22,7 +23,9 @@ interface ApprovalTerm {
 	readonly draftHost: boolean;
 	readonly expandable: boolean;
 	readonly expanded: boolean;
+	readonly compactCommandLine?: number;
 	readonly offset: number;
+	readonly detailLayout: { rows: number };
 }
 
 defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
@@ -31,15 +34,86 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	const inner = cx.width - 4;
 	const term = termOf<ApprovalTerm>(node);
 	const details = findNode(node, child => child.key() === "details");
-	const entries = (details?.children() ?? []).map((line: UiNode) => {
+	let entries = (details?.children() ?? []).map((line: UiNode) => {
 		const props = propsOf<TspTextProps>(line);
+		const explanationPrefix = termOf<{ explanationPrefix: string }>(line).explanationPrefix;
 		const text = props.spans ? styledText(theme, props.spans) : theme.fg("accent", props.text ?? "");
-		return { text, wraps: props.truncate === undefined };
+		const segment = props.spans?.find(span => span.t.trim())?.t;
+		const raw = segment === "✓" ? props.spans?.at(-1)?.t ?? "" : props.text ?? "";
+		return { text, raw, wraps: props.truncate === undefined, explanationPrefix, segment };
 	});
-	// Whole details (no truncation) wrap: they scroll by row.
-	const layout = (width: number) => entries.flatMap(entry => (entry.wraps ? wrap(entry.text, width) : [entry.text]));
+	if (!term.expanded && term.compactCommandLine !== undefined) {
+		// Reserve the action rows using the formatter's position, not text in the
+		// title, reason, or appendix that can look like another command heading.
+		const command = term.compactCommandLine - 1; // The title is not a detail row.
+		if (command >= 0) {
+			let firstPrompt = command + 1;
+			while (entries[firstPrompt]?.segment === "✓") firstPrompt++;
+			const prompted = entries[firstPrompt]?.segment === "?";
+			const prelude = entries.slice(0, command);
+			const contextRows = prelude.filter(entry => entry.explanationPrefix === undefined).length;
+			const allowed = prompted ? firstPrompt - command - 1 : 0;
+			const required = prompted ? 2 : 1;
+			if (contextRows + allowed + required > DETAIL_ROWS) {
+				const slots = Math.max(1, DETAIL_ROWS - required - contextRows);
+				const elide = allowed > slots ? allowed - slots + 1 : 0;
+				const shownAllowed = elide > 0 ? allowed - elide + 1 : allowed;
+				let dropContext = contextRows + shownAllowed + required - DETAIL_ROWS;
+				const kept = prelude.filter(entry => {
+					if (entry.explanationPrefix !== undefined || dropContext <= 0) return true;
+					dropContext--;
+					return false;
+				});
+				const hidden = entries.slice(command + 1, command + 1 + elide).reduce(
+					(total, entry) => total + Number(/^… \((\d+) allowed segments?\)$/.exec(entry.raw)?.[1] ?? 1),
+					0,
+				);
+				const tail = entries.slice(command + 1 + elide);
+				entries = [...kept, entries[command]!];
+				if (hidden > 0) {
+					entries.push({
+						text: theme.fg("dim", `  ✓ … (${hidden} allowed segments)`),
+						raw: "",
+						wraps: false,
+						explanationPrefix: undefined,
+						segment: "✓",
+					});
+				}
+				entries.push(...tail);
+			}
+		}
+	}
+	// Explanation paragraphs wrap once at the available terminal width. Their
+	// continuation indent is always two spaces; other detail layouts stay unchanged.
+	const layout = (width: number): string[] => {
+		const lines: string[] = [];
+		const detailRows = entries.reduce(
+			(total, entry) =>
+				total + (entry.explanationPrefix === undefined ? (entry.wraps ? wrap(entry.text, width).length : 1) : 0),
+			0,
+		);
+		const explanationBudget = term.expanded ? undefined : Math.max(0, DETAIL_ROWS - detailRows);
+		for (let i = 0; i < entries.length; i++) {
+			const entry = entries[i]!;
+			if (entry.explanationPrefix === undefined) {
+				lines.push(...(entry.wraps ? wrap(entry.text, width) : [entry.text]));
+				continue;
+			}
+			const wrapped: string[] = [];
+			do {
+				const paragraph = entries[i]!;
+				const prefix = paragraph.explanationPrefix!;
+				wrapped.push(...wrapBeside(prefix, paragraph.raw.slice(prefix.length), width, "  "));
+				i++;
+			} while (i < entries.length && entries[i]!.explanationPrefix !== undefined);
+			i--;
+			lines.push(...capApprovalExplanation(wrapped, width, explanationBudget).map(row => theme.fg("accent", row)));
+		}
+		return lines;
+	};
 	let lines = layout(inner);
 	if (lines.length > DETAIL_ROWS) lines = layout(inner - 1);
+	if (term.detailLayout) term.detailLayout.rows = lines.length;
 	const content: string[] = [];
 	if (lines.length === 0) content.push("");
 	else if (lines.length <= DETAIL_ROWS)

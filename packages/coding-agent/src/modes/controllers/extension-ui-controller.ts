@@ -669,6 +669,8 @@ export class ExtensionUiController {
 									onDeny: () => settle("Deny"),
 									options: {
 										fullPrompt: prompt.full,
+										explanation: prompt.explanation,
+										compactCommandLine: prompt.compactCommandLine,
 										timeout: dialogTimeoutMs,
 										onTimeout: dialogOptions?.onTimeout,
 										onTimeoutStart: dialogOptions?.onTimeoutStart,

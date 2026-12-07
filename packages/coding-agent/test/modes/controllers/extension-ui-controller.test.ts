@@ -5,6 +5,7 @@ import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, Settings } from "../../../src/config/settings";
 import type {
@@ -16,10 +17,13 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import { builtinCredentialSecretEntries } from "../../../src/secrets";
+import { SecretObfuscator } from "../../../src/secrets/obfuscator";
 import {
 	APPROVAL_TIMEOUT_INBOX_STEER,
 	APPROVAL_TIMEOUT_STOP_STEER,
 	ToolApprovalTimeoutError,
+	requestApproval,
 } from "../../../src/tools/approval";
 import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../../src/tools/settings";
 import { initTheme } from "../../../src/ui/theme/service";
@@ -36,7 +40,7 @@ import { attachTerminal, createInteractiveModeContext } from "../../helpers/inte
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
 
-function makeHarness() {
+function makeHarness(columns = 100) {
 	let uiContext: ExtensionUIContext | undefined;
 	// A real agent-core queue: approvals track and reorder its steering messages.
 	const agent = new Agent();
@@ -61,7 +65,7 @@ function makeHarness() {
 		},
 		addAutocompleteProvider: vi.fn(),
 	});
-	const term = attachTerminal(ctx);
+	const term = attachTerminal(ctx, { columns });
 	const controller = new ExtensionUiController(ctx);
 	const composer = ctx.composer;
 	const steer = (text: string) => agent.steer({ role: "user", content: text, timestamp: Date.now() });
@@ -563,6 +567,223 @@ describe("ExtensionUiController tool approval", () => {
 		now = 2_000;
 		return { h, pending };
 	}
+
+	it.each([
+		[60, "lines"],
+		[80, "lines"],
+		[60, "cells"],
+		[80, "cells"],
+	] as const)("renders a multiline approval at %i columns with the %s cap", async (columns, cap) => {
+		const h = makeHarness(columns);
+		const pending = requestApproval(
+			{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
+			{
+				name: "bash",
+				approval: "exec",
+				formatApprovalDetails: () => [
+					"Command:",
+					"  ✓ git status (allowed: git status*)",
+					"  ? rm -rf scratch (requires approval)",
+				],
+			},
+			{},
+			{
+				reason: "Execution needs approval",
+				intent:
+					cap === "lines"
+						? `TL;DR: ${"Review 界 😀 e\u0301 safely before removing scratch files. ".repeat(4)}\nScope: scratch only\nRisk: reversible\n${"Extra context\n".repeat(25)}`
+						: `TL;DR: ${"Review 界 😀 e\u0301 safely before removing scratch files. ".repeat(4)}\nScope: scratch only\nRisk: reversible\n${"Extra context 界 😀 e\u0301 ".repeat(100)}`,
+			},
+		);
+		const first = h.screen().split("\n");
+		expect(first.every(row => visibleWidth(row) <= columns)).toBe(true);
+		expect(first.join("\n")).toContain("Intent: TL;DR:");
+		const explanationRows = first.slice(2, 6).map(row => row.slice(2, -3).trimEnd());
+		expect(explanationRows.slice(1).every(row => row.startsWith("  "))).toBe(true);
+		expect(explanationRows.some(row => row.trim() === "removing")).toBe(false);
+		expect(first.join("\n")).toContain("… (more in chat)");
+		expect(first.join("\n")).toContain("Command:");
+		expect(first.join("\n")).toContain("? rm -rf scratch (requires approval)");
+		h.press("ctrl+o");
+		for (let page = 0; page < 10; page++) h.press("pageDown");
+		const last = h.screen().split("\n");
+		expect(last.every(row => visibleWidth(row) <= columns)).toBe(true);
+		expect(last.slice(2, 6).every(row => row.slice(2, -3).startsWith("  "))).toBe(true);
+		// The suffix may wrap between words; it must remain readable across rows.
+		expect(last.map(row => row.slice(2, -3).trim()).join(" ")).toContain("… (more in chat)");
+		h.press("escape");
+		expect(await pending).toBe("deny");
+		h.term.dispose();
+	});
+
+	it.each([
+		[60, "expand"],
+		[80, "expand"],
+		[60, "remove"],
+		[80, "remove"],
+	] as const)("keeps sanitized title boundaries in local and guest prompts at %i columns (%s)", async (columns, mode) => {
+		type GuestRequest = Parameters<NonNullable<InteractiveModeContext["collabHost"]>["requestGuestUi"]>[0];
+		const requestGuestUi = vi.fn(async (_request: GuestRequest) => ({ kind: "unavailable" } as const));
+		const h = makeHarness(columns);
+		const guest = makeHarness(columns);
+		h.ctx.collabHost = { requestGuestUi } as unknown as NonNullable<InteractiveModeContext["collabHost"]>;
+		const fake = `xapp-${"FAKE".repeat(6)}`;
+		const pending = requestApproval(
+			{
+				select: async () => undefined,
+				approve: prompt => {
+					for (const text of [prompt.full, prompt.compact]) {
+						expect(text.includes(fake), "synthetic title credential stays private").toBe(false);
+					}
+					expect(prompt.explanation).toEqual({
+						start: mode === "expand" ? 3 : 1,
+						lines: ["Intent: Apply fix", "  Scope: scratch"],
+					});
+					return h.controller.showCollabAwareApproval(prompt);
+				},
+			},
+			{
+				name: `TOOL\n${fake}`,
+				approval: "exec",
+				formatApprovalDetails: () => ["Command:", "  ? rm -rf scratch (requires approval)"],
+			},
+			{},
+			{
+				intent: "Apply fix\nScope: scratch",
+				reason: "REASON",
+				sanitizeText: text => (mode === "expand"
+					? text.replaceAll("TOOL", "bash\nSanitized title row")
+					: text.replaceAll("TOOL\n", "bash ")
+				).replaceAll("REASON", "Approval needed\nReason continuation"),
+			},
+		);
+		let guestPending: Promise<string | undefined> | undefined;
+		try {
+			const mirrored = requestGuestUi.mock.calls[0]![0];
+			if (mirrored.kind !== "select") throw new Error("Expected a collaboration selector");
+			expect(mirrored.title.includes(fake), "guest title credential stays private").toBe(false);
+			// This is the same selector seam CollabGuest uses for a mirrored approval.
+			guestPending = guest.controller.showHookSelector(mirrored.title, mirrored.options, undefined, { kind: "permission" });
+			for (const rows of [h.screen().split("\n"), guest.screen().split("\n")]) {
+				const screen = rows.join("\n");
+				expect(screen.includes(fake), "rendered credential stays private").toBe(false);
+				expect(screen).toContain("Intent: Apply fix");
+				expect(screen).toContain("Scope: scratch");
+				expect(screen).toContain("Reason: Approval needed");
+				expect(screen).toContain("Reason continuation");
+				expect(screen).toContain("Command:");
+				expect(screen).toContain("? rm -rf scratch (requires approval)");
+				expect(rows.every(row => visibleWidth(row) <= columns)).toBe(true);
+			}
+			h.press("escape");
+			guest.press("escape");
+			expect(await pending).toBe("deny");
+			expect(await guestPending).toBeUndefined();
+		} finally {
+			h.press("escape");
+			guest.press("escape");
+			await Promise.all([pending, guestPending]);
+			h.term.dispose();
+			guest.term.dispose();
+		}
+	});
+
+	it.each([false, true])("redacts Bearer whitespace variants on approval surfaces (secrets.enabled=%p)", async enabled => {
+		type GuestRequest = Parameters<NonNullable<InteractiveModeContext["collabHost"]>["requestGuestUi"]>[0];
+		const requestGuestUi = vi.fn(async (_request: GuestRequest) => ({ kind: "unavailable" } as const));
+		const h = makeHarness(80);
+		h.ctx.collabHost = { requestGuestUi } as unknown as NonNullable<InteractiveModeContext["collabHost"]>;
+		const token = `OBVIOUSLY_FAKE_BEARER_${"FAKE".repeat(5)}`;
+		const intent = [" ", "  ", "     ", "\t"].map((gap, i) => `Example ${i + 1}: Bearer${gap}${token}`).join("\n");
+		const obfuscator = enabled ? new SecretObfuscator(builtinCredentialSecretEntries(), "approval-test-only-key") : undefined;
+		const options = { intent, sanitizeText: obfuscator?.obfuscate.bind(obfuscator) };
+		const tool = { name: "bash", approval: "exec" } as const;
+		const assertRedacted = (text: string) => {
+			expect(text.includes(token), "synthetic bearer value stays private").toBe(false);
+			expect(text.match(/Example [1-4]: Bearer /g)).toHaveLength(4);
+		};
+		const pending = requestApproval(
+			{
+				select: async () => undefined,
+				approve: prompt => {
+					assertRedacted(prompt.compact);
+					assertRedacted(prompt.full);
+					return h.controller.showCollabAwareApproval(prompt);
+				},
+			},
+			tool,
+			{},
+			options,
+		);
+		try {
+			assertRedacted(requestGuestUi.mock.calls[0]![0].title);
+			expect(h.screen().includes(token), "terminal keeps the bearer value private").toBe(false);
+			await requestApproval(
+				{
+					select: async title => {
+						assertRedacted(title);
+						return "Deny";
+					},
+				},
+				tool,
+				{},
+				options,
+			);
+		} finally {
+			h.press("escape");
+			expect(await pending).toBe("deny");
+			h.term.dispose();
+		}
+	});
+
+	it.each([
+		[60, false],
+		[80, false],
+		[60, true],
+		[80, true],
+	] as const)("shows the first prompted command at %i columns (explanation=%p)", async (columns, withIntent) => {
+		const h = makeHarness(columns);
+		const pending = requestApproval(
+			{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
+			{
+				name: "bash TITLE",
+				approval: "exec",
+				formatApprovalDetails: () => [
+					"Command:",
+					...Array.from(
+						{ length: 6 },
+						(_, i) => `  ✓ git status ${i === 5 ? "\\\n  " : ""}dir${i} (allowed: git status*)`,
+					),
+					"  ? touch scratch.txt (requires approval)",
+				],
+			},
+			{},
+			{
+				reason: "Execution needs approval\nThe working tree will change",
+				intent: withIntent ? "Create a scratch file\nScope: working directory\nRisk: low" : undefined,
+				appendix: ["Command: text in an appendix is not the action"],
+				sanitizeText: text => text.replace(" TITLE", "\nTitle row 1\nTitle row 2\nTitle row 3\nTitle row 4\nTitle row 5"),
+			},
+		);
+		try {
+			const first = h.screen();
+			expect(first).toContain("Command:");
+			expect(first).toContain("? touch scratch.txt (requires approval)");
+			expect(first).toContain("❯ Approve");
+			expect(first).toContain("… (6 allowed segments)");
+			expect(first).toContain("Reason: Execution needs approval");
+			expect(first).not.toContain("Title row 1");
+			expect(first.split("\n").every(row => visibleWidth(row) <= columns)).toBe(true);
+			h.press("ctrl+o");
+			expect(h.screen()).toContain("Title row 1");
+			h.press("pageDown");
+			expect(h.screen()).toContain("✓ git status dir0 (allowed: git status*)");
+		} finally {
+			h.press("escape");
+			expect(await pending).toBe("deny");
+			h.term.dispose();
+		}
+	});
 
 	it("lists the choices over the live composer: the arrows and Enter take the session approval", async () => {
 		const { h, pending } = approving({ session: "Approve bash for this session" });
