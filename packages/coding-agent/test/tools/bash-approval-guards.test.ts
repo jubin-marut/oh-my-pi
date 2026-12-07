@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
+import { extractCommandUnits, stripHeredocBodies } from "../../src/tools/bash-approval-guards";
 
 function createBashTool(
 	settingsOverrides: Record<string, unknown> = {},
@@ -438,5 +440,40 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				fs.rmSync(linkParent, { recursive: true, force: true });
 			}
 		});
+	});
+});
+
+describe("heredoc payloads are data, never command units", () => {
+	const unitsOf = (command: string) =>
+		extractCommandUnits(command, analyzeBashApproval(command, "bash"), {
+			directory: "/tmp",
+			sawSymlink: false,
+			uncertain: false,
+		}).units.map(unit => unit.text);
+
+	it("drops payload lines with apostrophes and keeps later quoted arguments intact", () => {
+		const command = [
+			"cat > /tmp/x.md <<'EOF'",
+			"v3.1 assumed the producer's identity. It doesn't hold.",
+			"- attach facts to Neon's wake summary",
+			"EOF",
+			'mcp__durable_ack id "posted: facts for Neon\'s summary." >/dev/null && echo ok',
+		].join("\n");
+		const units = unitsOf(command);
+		expect(units.some(text => text.includes("producer's") || text.includes("wake summary"))).toBe(false);
+		expect(units).toContain('mcp__durable_ack id "posted: facts for Neon\'s summary." >/dev/null');
+		expect(units).toContain("echo ok");
+	});
+
+	it("handles <<- tab stripping, a spaced delimiter, several heredocs and here-strings", () => {
+		expect(stripHeredocBodies("cat <<-END\n\tbody's\n\tEND\necho done")).toBe("cat <<-END\necho done");
+		expect(stripHeredocBodies("cat << EOF\nit's\nEOF\necho done")).toBe("cat << EOF\necho done");
+		expect(stripHeredocBodies('a <<A && b <<"B"\none\nA\ntwo\nB\necho done')).toBe('a <<A && b <<"B"\necho done');
+		expect(stripHeredocBodies('grep x <<<"it\'s"\necho done')).toBe('grep x <<<"it\'s"\necho done');
+	});
+
+	it("returns undefined for an unclosed heredoc so the caller keeps its fallback", () => {
+		expect(stripHeredocBodies("cat <<EOF\nnever closed")).toBeUndefined();
+		expect(stripHeredocBodies("cat <<")).toBeUndefined();
 	});
 });

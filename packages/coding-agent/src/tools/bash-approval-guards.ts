@@ -570,6 +570,39 @@ interface CommandUnit {
 	directory: ApprovalDirectory;
 }
 
+/**
+ * Removes heredoc payload lines from `command`, keeping every command line and its quoting intact.
+ * A heredoc opens on a word starting `<<` (not `<<<`), with the delimiter in the same word (`<<'EOF'`,
+ * `<<-END`) or the next one (`<< EOF`); `<<-` allows leading tabs on the closing line. Returns
+ * undefined when a delimiter is missing or never closes, so callers keep their fallback.
+ */
+export function stripHeredocBodies(command: string): string | undefined {
+	const kept: string[] = [];
+	const open: { delimiter: string; stripTabs: boolean }[] = [];
+	for (const line of command.split("\n")) {
+		const current = open[0];
+		if (current) {
+			if ((current.stripTabs ? line.replace(/^\t+/u, "") : line) === current.delimiter) open.shift();
+			continue;
+		}
+		kept.push(line);
+		const words = lexShellCommand(line).filter(token => token.kind === "word");
+		for (let i = 0; i < words.length; i++) {
+			const word = words[i]!;
+			if (!word.raw.startsWith("<<") || word.raw.startsWith("<<<")) continue;
+			const stripTabs = word.raw.startsWith("<<-");
+			let delimiter = word.value.slice(stripTabs ? 3 : 2);
+			if (delimiter === "") {
+				const next = words[++i];
+				if (!next) return undefined;
+				delimiter = next.value;
+			}
+			open.push({ delimiter, stripTabs });
+		}
+	}
+	return open.length === 0 ? kept.join("\n") : undefined;
+}
+
 export function extractCommandUnits(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
@@ -680,12 +713,10 @@ export function extractCommandUnits(
 	// Non-simple shell forms (redirects, pipelines, semicolons, subshells, comments, or syntax errors):
 	// split the original raw command text so single/double quotes stay intact for `rawWordIsDynamic`
 	// (Rust's `restrictionSegments` strips quotes, which would make quoted `{path,sha}` look dynamic).
-	// When a heredoc is present, Rust's `restrictionSegments` already strips quoted heredoc bodies
-	// so we never scan heredoc payload lines as executable commands.
-	const sourceText =
-		command.includes("<<") && analysis?.valid && analysis.restrictionSegments.length > 0
-			? analysis.restrictionSegments.join("\n")
-			: command;
+	// Heredoc payload lines are data, never commands: drop them from the raw text (quotes intact).
+	// Re-lexing Rust's quote-stripped `restrictionSegments` instead turns a quoted apostrophe
+	// (`"Neon's"`) into an unbalanced quote that swallows the following commands.
+	const sourceText = command.includes("<<") ? (stripHeredocBodies(command) ?? command) : command;
 	const tokens = lexShellCommand(sourceText);
 	const rawSegments: { text: string; words: { raw: string; value: string }[] }[] = [];
 	let curText = "";
