@@ -614,6 +614,78 @@ describe("ExtensionUiController tool approval", () => {
 		h.term.dispose();
 	});
 
+	it.each([
+		[60, "expand"],
+		[80, "expand"],
+		[60, "remove"],
+		[80, "remove"],
+	] as const)("keeps sanitized title boundaries in local and guest prompts at %i columns (%s)", async (columns, mode) => {
+		type GuestRequest = Parameters<NonNullable<InteractiveModeContext["collabHost"]>["requestGuestUi"]>[0];
+		const requestGuestUi = vi.fn(async (_request: GuestRequest) => ({ kind: "unavailable" } as const));
+		const h = makeHarness(columns);
+		const guest = makeHarness(columns);
+		h.ctx.collabHost = { requestGuestUi } as unknown as NonNullable<InteractiveModeContext["collabHost"]>;
+		const fake = `xapp-${"FAKE".repeat(6)}`;
+		const pending = requestApproval(
+			{
+				select: async () => undefined,
+				approve: prompt => {
+					for (const text of [prompt.full, prompt.compact]) {
+						expect(text.includes(fake), "synthetic title credential stays private").toBe(false);
+					}
+					expect(prompt.explanation).toEqual({
+						start: mode === "expand" ? 3 : 1,
+						lines: ["Intent: Apply fix", "  Scope: scratch"],
+					});
+					return h.controller.showCollabAwareApproval(prompt);
+				},
+			},
+			{
+				name: `TOOL\n${fake}`,
+				approval: "exec",
+				formatApprovalDetails: () => ["Command:", "  ? rm -rf scratch (requires approval)"],
+			},
+			{},
+			{
+				intent: "Apply fix\nScope: scratch",
+				reason: "REASON",
+				sanitizeText: text => (mode === "expand"
+					? text.replaceAll("TOOL", "bash\nSanitized title row")
+					: text.replaceAll("TOOL\n", "bash ")
+				).replaceAll("REASON", "Approval needed\nReason continuation"),
+			},
+		);
+		let guestPending: Promise<string | undefined> | undefined;
+		try {
+			const mirrored = requestGuestUi.mock.calls[0]![0];
+			if (mirrored.kind !== "select") throw new Error("Expected a collaboration selector");
+			expect(mirrored.title.includes(fake), "guest title credential stays private").toBe(false);
+			// This is the same selector seam CollabGuest uses for a mirrored approval.
+			guestPending = guest.controller.showHookSelector(mirrored.title, mirrored.options, undefined, { kind: "permission" });
+			for (const rows of [h.screen().split("\n"), guest.screen().split("\n")]) {
+				const screen = rows.join("\n");
+				expect(screen.includes(fake), "rendered credential stays private").toBe(false);
+				expect(screen).toContain("Intent: Apply fix");
+				expect(screen).toContain("Scope: scratch");
+				expect(screen).toContain("Reason: Approval needed");
+				expect(screen).toContain("Reason continuation");
+				expect(screen).toContain("Command:");
+				expect(screen).toContain("? rm -rf scratch (requires approval)");
+				expect(rows.every(row => visibleWidth(row) <= columns)).toBe(true);
+			}
+			h.press("escape");
+			guest.press("escape");
+			expect(await pending).toBe("deny");
+			expect(await guestPending).toBeUndefined();
+		} finally {
+			h.press("escape");
+			guest.press("escape");
+			await Promise.all([pending, guestPending]);
+			h.term.dispose();
+			guest.term.dispose();
+		}
+	});
+
 	it("lists the choices over the live composer: the arrows and Enter take the session approval", async () => {
 		const { h, pending } = approving({ session: "Approve bash for this session" });
 		expect(h.approvalSlot()).toBe(true);

@@ -1720,27 +1720,44 @@ describe("ExtensionRunner", () => {
 			);
 			const prompt = approve.mock.calls[0]![0];
 			for (const text of [prompt.full, prompt.compact]) {
-				expect(text).toContain("Intent: Review the fix\n  Scope: local\n  Risk: [openai_token_redacted]");
-				expect(text).not.toContain(fakeToken);
+				expect(text).toContain("Intent: Review the fix\n  Scope: local\n  Risk: [Credential_redacted]");
+				expect(text.includes(fakeToken), "synthetic credential stays private").toBe(false);
 				expect(text).not.toContain("FAKE_OSC_PAYLOAD");
 				expect(text).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
 			}
 		});
 
-		it("uses the owning session's real configured secrets before exposing approval strings", async () => {
+		it.each([false, true])("always redacts built-ins with secrets.enabled=%p", async enabled => {
 			const cwd = tempDir.join("approval-secrets");
 			const agentDir = path.join(cwd, "agent");
 			fs.mkdirSync(path.join(cwd, ".omp"), { recursive: true });
 			fs.mkdirSync(agentDir, { recursive: true });
 			const literal = "OBVIOUSLY_FAKE_APPROVAL_LITERAL_7654321";
-			const slack = `xoxb-${"FAKE1234".repeat(5)}`;
-			const privateKey =
-				"-----BEGIN PRIVATE KEY-----\nTHIS_IS_OBVIOUSLY_FAKE_KEY_MATERIAL_1234\n-----END PRIVATE KEY-----";
+			const credentials = [
+				...["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"].map(prefix => prefix + "FAKE".repeat(9)),
+				`glpat-${"FAKE".repeat(6)}`,
+				`sk-proj-${"FAKE".repeat(9)}`,
+				`sk-ant-${"FAKE".repeat(9)}`,
+				`sk-${"FAKE".repeat(12)}`,
+				...["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-", "xapp-"].map(prefix => prefix + "FAKE".repeat(6)),
+				...["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED "].map(
+					label => `-----BEGIN ${label}PRIVATE KEY-----\nOBVIOUSLY_FAKE_KEY_MATERIAL_1234\n-----END ${label}PRIVATE KEY-----`,
+				),
+				...["AKIA", "ASIA"].map(prefix => prefix + "F".repeat(16)),
+				`AIza${"FAKE".repeat(8)}`,
+				`npm_${"FAKE".repeat(8)}`,
+				...["sk_live_", "sk_test_", "rk_live_", "rk_test_"].map(prefix => prefix + "FAKE".repeat(6)),
+				`whsec_${"FAKE".repeat(6)}`,
+				`hf_${"FAKE".repeat(8)}`,
+				`SG.${"F".repeat(22)}.${"A".repeat(43)}`,
+				`eyJ${"FAKE".repeat(3)}.eyJ${"FAKE".repeat(3)}.${"FAKE".repeat(3)}`,
+				`Bearer ${"FAKE".repeat(6)}`,
+			];
 			fs.writeFileSync(
 				path.join(cwd, ".omp", "secrets.yml"),
 				JSON.stringify([{ type: "plain", content: literal, mode: "replace", replacement: "[configured-secret]" }]),
 			);
-			const obfuscator = await buildSecretObfuscator(cwd, agentDir, agentDir);
+			const obfuscator = enabled ? await buildSecretObfuscator(cwd, agentDir, agentDir) : undefined;
 			const runner = bareRunner();
 			const approve = vi.fn(async (_prompt: { full: string; compact: string }) => "once" as const);
 			init(runner, { ui: uiWith(runner, { approve }) });
@@ -1750,30 +1767,33 @@ describe("ExtensionRunner", () => {
 				modelRegistry,
 				extensionRunner: runner,
 				obfuscator,
-				settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+				settings: Settings.isolated({ "secrets.enabled": enabled, "compaction.enabled": false, "retry.enabled": false }),
 			});
 			try {
-				await exec(
-					approvalTool,
-					runner,
-					{},
-					toolContext("always-ask", {
-						toolCall: {
-							batchId: "configured-secrets",
-							index: 0,
-							total: 1,
-							toolCalls: [],
-							intent: `Scope: ${literal}\nRisk: ${slack}\n${privateKey}`,
-						},
-					}),
-				);
-				const prompt = approve.mock.calls[0]![0];
-				for (const text of [prompt.full, prompt.compact]) {
-					for (const secret of [literal, slack, privateKey, "THIS_IS_OBVIOUSLY_FAKE_KEY_MATERIAL_1234"]) {
-						expect(text).not.toContain(secret);
+				for (const credential of credentials) {
+					await exec(
+						approvalTool,
+						runner,
+						{},
+						toolContext("always-ask", {
+							toolCall: {
+								batchId: "configured-secrets",
+								index: 0,
+								total: 1,
+								toolCalls: [],
+								intent: `Scope: ${literal}\nRisk: ${credential}`,
+							},
+						}),
+					);
+					const prompt = approve.mock.calls.at(-1)![0];
+					for (const text of [prompt.full, prompt.compact]) {
+						expect(text.includes(credential), "built-in credential stays private").toBe(false);
+						expect(text.includes("OBVIOUSLY_FAKE_KEY_MATERIAL_1234"), "PEM body stays private").toBe(false);
+						expect(text.includes(literal), "configured literals follow the session setting").toBe(!enabled);
+						expect(text).toContain(enabled ? "[configured-secret]" : literal);
+						expect(text).toContain("Risk:");
+						expect(text.includes("BEGIN PRIVATE KEY"), "PEM armor stays private").toBe(false);
 					}
-					expect(text).toContain("[configured-secret]");
-					expect(text).not.toContain("BEGIN PRIVATE KEY");
 				}
 			} finally {
 				await session.dispose();

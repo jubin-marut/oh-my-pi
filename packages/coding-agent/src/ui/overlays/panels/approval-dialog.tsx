@@ -54,8 +54,8 @@ export type ApprovalChoice =
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
-	/** Boundary supplied by the formatter, never inferred from untrusted command text. */
-	readonly explanation?: { readonly start: number; readonly count: number };
+	/** Sanitized explanation content and placement, never inferred from tool text. */
+	readonly explanation?: { readonly start: number; readonly lines: readonly string[] };
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
@@ -289,10 +289,8 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 							{() => {
 								const boundary = options.explanation;
 								return details().map((line, i) => {
-									const explanation =
-										boundary !== undefined &&
-										i + 1 >= boundary.start &&
-										i + 1 < boundary.start + boundary.count;
+									const explanationLine = boundary?.lines[i + 1 - boundary.start];
+									const explanation = explanationLine !== undefined;
 									const explanationPrefix = explanation
 										? i + 1 === boundary!.start
 											? "Intent: "
@@ -305,7 +303,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 									) : (
 										<text
 											key={String(i)}
-											text={line}
+											text={explanationLine ?? line}
 											term={{ explanationPrefix }}
 											truncate={cut ? "end" : undefined}
 										/>
