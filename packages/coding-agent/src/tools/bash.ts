@@ -175,8 +175,7 @@ const CRITICAL_RM_PATTERN = new RegExp(
 /**
  * Bash patterns flagged as safety critical for approval policy.
  *
- * Kept intentionally tight: outside yolo, built-in critical patterns force a
- * prompt even when the user allows bash.
+ * Built-in critical patterns deny execution in every approval mode.
  * New patterns should target shapes that are virtually never legitimate in automation.
  */
 export const CRITICAL_BASH_PATTERNS = [
@@ -224,6 +223,23 @@ export const CRITICAL_BASH_PATTERNS = [
 	// Network-shell exfil.
 	/\bnc\b[^|;]*\s-[a-zA-Z]*[ec][a-zA-Z]*\s/i, // `nc -e` / `nc -c`.
 ] as const;
+
+const CRITICAL_BASH_CATEGORIES = [
+	{ start: 0, end: 2, reason: "Blocked: Recursive delete of a root or home folder is never run by agents. Delete the specific path with `trash <path>` instead." },
+	{ start: 2, end: 3, reason: "Blocked: Agents don't run sudo rm. Use `trash <path>` on a path you own, or send Inbox an ask if root access is truly needed." },
+	{ start: 3, end: 6, reason: "Blocked: Recursive permission or ownership changes on system roots are never run by agents. Change only the specific path you own, or send Inbox an ask." },
+	{ start: 6, end: 7, reason: "Blocked: Fork bombs are never run by agents. Use a bounded process test instead." },
+	{ start: 7, end: 12, reason: "Blocked: Disk and device writes are never run by agents. Send Inbox an ask if this is really required." },
+	{ start: 12, end: 14, reason: "Blocked: Writes to system authentication files are never run by agents. Send Inbox an ask for the required account or privilege change." },
+	{ start: 14, end: 17, reason: "Blocked: Don't execute fetched scripts directly. Download to a file, read it, then run it, or install through Nix." },
+	{ start: 17, end: 18, reason: "Blocked: Killing PID 1 is never run by agents. Stop the specific service instead, or send Inbox an ask." },
+	{ start: 18, end: 20, reason: "Blocked: Host shutdown or reboot is never run by agents. Send Inbox an ask if this is really required." },
+	{ start: 20, end: 21, reason: "Blocked: Netcat shell execution is never run by agents. Use SSH for authorized remote access instead." },
+] as const;
+
+const CRITICAL_BASH_RULES = CRITICAL_BASH_CATEGORIES.flatMap(({ start, end, reason }) =>
+	CRITICAL_BASH_PATTERNS.slice(start, end).map(pattern => ({ pattern, reason })),
+);
 
 function normalizeBashApprovalPattern(value: string): string {
 	return value.trim().replace(/\s+/gu, " ");
@@ -946,7 +962,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (isToolCommandLine(command, toolCommands)) return "read";
 		const { session: policy, authority } = this.#patternPolicies();
 		if (query?.prompts === false && policy.rules.length === 0 && authority.rules.length === 0 && !this.session.cwd) {
-			return "exec";
+			const critical = CRITICAL_BASH_RULES.find(({ pattern }) => pattern.test(command));
+			return critical ? { tier: "exec", override: true, policy: "deny", reason: critical.reason } : "exec";
 		}
 		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
 		const shell = this.session.settings.getShellConfig().shell;
@@ -992,11 +1009,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			};
 		}
 		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
-		const criticalCommand =
-			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(command) || (singleArgvLine !== undefined && pattern.test(singleArgvLine)),
-			);
+		// Critical patterns are a floor, ahead of prompts and every local or Cedar allow.
+		const critical = CRITICAL_BASH_RULES.find(
+			({ pattern }) =>
+				pattern.test(command) ||
+				(singleArgvLine !== undefined && pattern.test(singleArgvLine)) ||
+				compoundSegments?.some(segment => pattern.test(segment.argv.join(" "))),
+		);
+		if (critical) return { tier: "exec", override: true, policy: "deny", reason: critical.reason };
 		const prompted =
 			authorityDecision.kind === "prompt" ? authorityDecision : decision.kind === "prompt" ? decision : undefined;
 		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
@@ -1046,9 +1066,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					reason: `Blocked by bash pattern: ${matchedDeny.match}`,
 				};
 			}
-			if (criticalCommand) {
-				return { tier: "exec", override: true, reason: "Critical pattern detected" };
-			}
 			const reasonMatch = prompted?.rule.match ?? semantic.reason;
 			return {
 				tier: "exec",
@@ -1064,15 +1081,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				policy: "prompt",
 				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
 			};
-		}
-		// Critical patterns are a floor: no policy verdict (Cedar allow included) may clear them.
-		if (
-			criticalCommand ||
-			compoundSegments?.some(segment =>
-				CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(segment.argv.join(" "))),
-			)
-		) {
-			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
 		if (semantic.kind === "allow") return { tier: "write", policy: "allow" };
 		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
@@ -1133,23 +1141,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			}
 		}
 		const clauseEligibility = clauses.map(clause => isCompoundLiteralClauseEligible(clause));
-		const segmentCritical = clauses.map((clause, idx) => {
-			const literalCommand = clauseEligibility[idx] ? clause.simple!.argv.join(" ") : undefined;
-			return CRITICAL_BASH_PATTERNS.some(
-				pattern => pattern.test(clause.text) || (literalCommand !== undefined && pattern.test(literalCommand)),
-			);
-		});
-		const wholeChainOnlyCritical =
-			command !== "" &&
-			CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command)) &&
-			!segmentCritical.some(Boolean);
-		if (wholeChainOnlyCritical) return null;
 
 		let chainUntainted = true;
 		const rows: string[] = [];
 		for (let i = 0; i < clauses.length; i++) {
 			const clause = clauses[i]!;
-			const isCritical = segmentCritical[i]!;
 			const literalEligible = clauseEligibility[i]!;
 			const mutatesShellState = clauseMutatesShellState(clause, literalEligible);
 			const segmentRule = resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, policy);
@@ -1166,7 +1162,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const covered =
 				chainUntainted &&
 				literalEligible &&
-				!isCritical &&
 				!promptRule &&
 				authorityRule?.approval !== "deny" &&
 				segmentRule?.approval === "allow";
@@ -1174,11 +1169,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (covered && segmentRule) {
 				rows.push(`  ✓ ${truncateForPrompt(clause.text)} (allowed: ${segmentRule.match})`);
 			} else {
-				const reason = promptRule
-					? `prompt: ${promptRule.match}`
-					: isCritical
-						? "critical pattern"
-						: "requires approval";
+				const reason = promptRule ? `prompt: ${promptRule.match}` : "requires approval";
 				rows.push(`  ? ${truncateForPrompt(clause.text)} (${reason})`);
 			}
 		}
