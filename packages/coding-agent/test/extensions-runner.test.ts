@@ -62,13 +62,18 @@ import type { ToolApprovalResolvedData } from "@oh-my-pi/pi-coding-agent/session
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import { APPROVAL_TIMEOUT_INBOX_STEER, ToolApprovalTimeoutError } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import {
+	APPROVAL_TIMEOUT_INBOX_STEER,
+	APPROVAL_TIMEOUT_STOP_STEER,
+	ToolApprovalTimeoutError,
+} from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { ApprovalGrants, approvalGrantKey, getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
-import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, getProjectAgentDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
@@ -79,6 +84,7 @@ type InlineHandler = (event: never) => unknown;
 
 interface RunnerOptions {
 	settings?: Settings;
+	cwd?: string;
 	sessionManager?: SessionManager;
 	memory?: () => MemoryRuntimeContext | undefined;
 }
@@ -277,7 +283,7 @@ describe("ExtensionRunner", () => {
 		new ExtensionRunner(
 			loaded.extensions,
 			loaded.runtime,
-			tempDir.path(),
+			options.cwd ?? tempDir.path(),
 			options.sessionManager ?? sessionManager,
 			modelRegistry,
 			options.memory,
@@ -1628,6 +1634,21 @@ describe("ExtensionRunner", () => {
 		const selectWith = (runner: ExtensionRunner, select: ExtensionUIContext["select"]) =>
 			init(runner, { ui: uiWith(runner, { select }) });
 
+		/** Settings discovery also consults process-scoped getAgentDir(); keep all reads in the fixture. */
+		async function loadTemporarySettings(cwd: string, agentDir: string): Promise<Settings> {
+			const restoreDirs = __saveDirsForTests();
+			const configFiles = process.env.PI_CONFIG_FILES;
+			try {
+				setAgentDir(agentDir);
+				delete process.env.PI_CONFIG_FILES;
+				return await Settings.loadReadOnly({ cwd, agentDir });
+			} finally {
+				restoreDirs();
+				if (configFiles === undefined) delete process.env.PI_CONFIG_FILES;
+				else process.env.PI_CONFIG_FILES = configFiles;
+			}
+		}
+
 		it("emits requested before waiting and resolved after approval", async () => {
 			const { runner } = await setup({ "approval-events.ts": approvalEvents });
 			const select = vi.fn(async () => {
@@ -1826,7 +1847,7 @@ describe("ExtensionRunner", () => {
 				path.join(agentDir, "config.yml"),
 				"tools:\n  approvalMode: always-ask-cached\n  approvalTimeout: 0.02\n  approvalTimeoutRouteToInbox: true\n",
 			);
-			const settings = await Settings.loadReadOnly({ cwd: tempDir.path(), agentDir });
+			const settings = await loadTemporarySettings(tempDir.path(), agentDir);
 			const sessionDir = tempDir.join("approval-sessions");
 			sessionManager = SessionManager.create(tempDir.path(), sessionDir);
 			const { runner } = await setup({ "approval-events.ts": approvalEvents }, { settings });
@@ -1896,6 +1917,118 @@ describe("ExtensionRunner", () => {
 			});
 			expect(
 				JSON.stringify([steer.mock.calls, rec, resolution, logCalls, warning.mock.calls, errorNotice.mock.calls, status.mock.calls]),
+			).not.toContain(secret);
+		});
+
+		it("uses the Inbox role cwd project config to override profile routing with STOP and never self-route", async () => {
+			initTheme();
+			const logCalls: unknown[][] = [];
+			for (const level of ["debug", "info", "warn", "error"] as const) {
+				vi.spyOn(logger, level).mockImplementation((...args) => {
+					logCalls.push(args);
+				});
+			}
+			const roleCwd = tempDir.join("roles", "inbox");
+			const projectDir = path.join(roleCwd, ".omp");
+			const agentDir = tempDir.join("profile", "agent");
+			fs.mkdirSync(projectDir, { recursive: true });
+			fs.mkdirSync(agentDir, { recursive: true });
+			fs.writeFileSync(
+				path.join(agentDir, "config.yml"),
+				"tools:\n  approvalMode: always-ask-cached\n  approvalTimeoutRouteToInbox: true\n",
+			);
+			fs.writeFileSync(
+				path.join(projectDir, "config.yml"),
+				"tools:\n  approvalTimeout: 0.02\n  approvalTimeoutRouteToInbox: false\n",
+			);
+			const profile = await loadTemporarySettings(tempDir.path(), agentDir);
+			expect(cfgToolsApprovalTimeoutRouteToInbox.get(profile)).toBe(true);
+			expect(profile.getProvenance(cfgToolsApprovalTimeoutRouteToInbox)).toBe("global");
+			const settings = await loadTemporarySettings(roleCwd, agentDir);
+			expect(cfgToolsApprovalTimeoutRouteToInbox.get(settings)).toBe(false);
+			expect(settings.getProvenance(cfgToolsApprovalTimeoutRouteToInbox)).toBe("project");
+			expect(cfgToolsApprovalTimeout.get(settings)).toBe(0.02);
+			expect(settings.getProvenance(cfgToolsApprovalTimeout)).toBe("project");
+			const sessionDir = tempDir.join("approval-sessions");
+			sessionManager = SessionManager.create(roleCwd, sessionDir);
+			const { runner } = await setup({ "approval-events.ts": approvalEvents }, { settings, cwd: roleCwd });
+			const cancel = vi.fn();
+			runner.setToolCallPreflight({ before: async () => undefined, cancel });
+			const grantSession = vi.spyOn(runner, "grantSessionApproval");
+			const recordGrant = vi.spyOn(ApprovalGrants.prototype, "record");
+			const agent = new Agent();
+			const steer = vi.fn<InteractiveModeContext["session"]["steer"]>(async (text, _images, options) => {
+				agent.steer({ role: "user", content: text, attribution: options?.attribution, timestamp: Date.now() });
+			});
+			const ctx = createInteractiveModeContext({
+				settings,
+				sessionManager,
+				session: {
+					agent,
+					get messages() {
+						return agent.state.messages;
+					},
+					getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
+					steer,
+				},
+				setToolUIContext: vi.fn(),
+				addAutocompleteProvider: vi.fn(),
+			});
+			const warning = vi.spyOn(ctx, "showWarning");
+			const errorNotice = vi.spyOn(ctx, "showError");
+			const status = vi.spyOn(ctx, "showStatus");
+			const controller = new ExtensionUiController(ctx);
+			await controller.initHooksAndCustomTools();
+			init(runner, { ui: controller.getToolUIContext() });
+			const approve = vi.spyOn(controller, "showCollabAwareApproval");
+			const execute = vi.fn(approvalTool.execute);
+			const target = "timeout-test://inbox-role-action";
+			const tool: AgentTool = { ...promptTool(), approvalCacheTargets: () => [target], execute };
+			const secret = "SECRET_INBOX_ROLE_APPROVAL_ARGS_9753";
+			const error = await wrap(tool, runner)
+				.execute("call-inbox-role-timeout", { command: secret }, undefined, undefined, toolContext(undefined, { settings }))
+				.catch(error => error);
+			expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
+			expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
+			expect(approve.mock.calls[0]![0].full).toContain(secret);
+			expect(steer).toHaveBeenCalledTimes(1);
+			expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_STOP_STEER, undefined, { attribution: "agent" });
+			expect(steer).not.toHaveBeenCalledWith(APPROVAL_TIMEOUT_INBOX_STEER, undefined, { attribution: "agent" });
+			const recovery = agent.peekSteeringQueue();
+			expect(recovery).toMatchObject([{ role: "user", content: APPROVAL_TIMEOUT_STOP_STEER, attribution: "agent" }]);
+			expect(cancel).toHaveBeenCalledTimes(1);
+			expect(cancel).toHaveBeenCalledWith("call-inbox-role-timeout");
+			expect(execute).not.toHaveBeenCalled();
+			expect(grantSession).not.toHaveBeenCalled();
+			expect(runner.hasSessionApproval("prompt_tool:exec")).toBe(false);
+			expect(recordGrant).not.toHaveBeenCalled();
+			const grants = getApprovalGrants(settings.getAgentDir(), sessionManager.getSessionId());
+			expect(grants.present([approvalGrantKey("exec", target)]).size).toBe(0);
+			expect(rec[1]).toMatchObject({
+				type: "tool_approval_resolved",
+				approved: false,
+				reason: "Tool approval timed out (tools.approvalTimeout).",
+				outcome: "timed_out",
+			});
+			const sessionFile = sessionManager.getSessionFile()!;
+			const reloaded = await SessionManager.open(sessionFile, sessionDir, undefined, { suppressBreadcrumb: true });
+			const resolution = reloaded
+				.getEntries()
+				.find(entry => entry.type === "custom" && entry.customType === "tool_approval_resolved");
+			expect(resolution).toMatchObject({
+				data: { approved: false, reason: "Tool approval timed out (tools.approvalTimeout).", outcome: "timed_out" },
+			});
+			expect(
+				JSON.stringify([
+					steer.mock.calls,
+					recovery,
+					rec,
+					fs.readFileSync(sessionFile, "utf8"),
+					logCalls,
+					warning.mock.calls,
+					errorNotice.mock.calls,
+					status.mock.calls,
+				]),
 			).not.toContain(secret);
 		});
 
