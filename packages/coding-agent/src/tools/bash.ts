@@ -430,18 +430,89 @@ function findNonCompoundBashRestrictionRule(
 	return promptRule;
 }
 
+type MatchedBashRule = BashApprovalPatternRule & { operandPrompt?: true };
+
+const REMOVAL_COMMAND = /(?:^|\/)(?:rm|rmdir|unlink)$/u;
+const UNPROVEN_REMOVAL_OPERAND: MatchedBashRule = {
+	match: "every removal operand must be allowed",
+	approval: "prompt",
+	operandPrompt: true,
+};
+
+function checkRemovalOperands(
+	simple: ApprovalSimpleCommand | undefined,
+	allow: BashApprovalPatternRule,
+	rules: readonly BashApprovalPatternRule[],
+	allowedEnvVars: readonly string[],
+): MatchedBashRule {
+	if (!simple?.expansionFree) return UNPROVEN_REMOVAL_OPERAND;
+
+	// Use native argv for flag and operand boundaries, keeping the source spelling
+	// for the pattern match. If the lexer cannot map those words, do not grant an allow.
+	const words = lexShellCommand(simple.text).filter(token => token.kind === "word");
+	const start = simple.assignNames.length;
+	const { argv } = simple;
+	if (words.length !== start + argv.length || argv.some((arg, i) => words[start + i]!.value !== arg)) {
+		return UNPROVEN_REMOVAL_OPERAND;
+	}
+
+	let endOfOptions = 1;
+	while (endOfOptions < argv.length) {
+		const arg = argv[endOfOptions]!;
+		if (arg === "--") {
+			endOfOptions++;
+			break;
+		}
+		if (!arg.startsWith("-") || arg === "-") break;
+		endOfOptions++;
+	}
+	const prefix = words.slice(0, start + endOfOptions).map(word => word.raw);
+	const withAssigns = prefix.join(" ");
+	const withoutAssigns = start ? prefix.slice(start).join(" ") : withAssigns;
+	const argvPrefix = argv.slice(0, endOfOptions).join(" ");
+	const terminated = argv[endOfOptions - 1] === "--";
+	let prompt: MatchedBashRule | undefined = simple.globWordIndices.length > 0 ? UNPROVEN_REMOVAL_OPERAND : undefined;
+	for (let i = endOfOptions; i < argv.length; i++) {
+		if (simple.globWordIndices.includes(i)) continue;
+		const operand = argv[i]!;
+		// GNU and BSD utilities need not agree about options after the first path.
+		if (!terminated && operand.startsWith("-") && operand !== "-") prompt ??= UNPROVEN_REMOVAL_OPERAND;
+		const word = words[start + i]!.raw;
+		const text = `${withAssigns} ${word}`;
+		const withoutAssignsText = `${withoutAssigns} ${word}`;
+		const projected = { ...simple, text, withoutAssignsText };
+		const segments = [withoutAssignsText, `${argvPrefix} ${operand}`];
+		const match = rules.find(rule =>
+			rule.approval === "allow"
+				? simpleCommandAllowsRule(text, projected, rule, allowedEnvVars)
+				: commandSegmentMatchesBashApprovalPattern(text, rule.match, segments),
+		);
+		if (match?.approval === "deny") return match;
+		if (match?.approval === "prompt") prompt ??= { ...match, operandPrompt: true };
+		if (!match) prompt ??= UNPROVEN_REMOVAL_OPERAND;
+	}
+	return prompt ?? allow;
+}
+
 function matchAllowOrRestrictionRule(
 	command: string,
 	simple: ApprovalSimpleCommand | undefined,
 	restrictionSegments: readonly string[],
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
-): BashApprovalPatternRule | undefined {
-	return rules.find(rule =>
+): MatchedBashRule | undefined {
+	const match = rules.find(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
 			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments),
 	);
+	if (match?.approval !== "allow") return match;
+	const executable = simple
+		? simple.argv[0]
+		: tokenizeShellSegments(command)[0]?.find(word => !isShellEnvironmentAssignment(word));
+	return executable && REMOVAL_COMMAND.test(executable)
+		? checkRemovalOperands(simple, match, rules, allowedEnvVars)
+		: match;
 }
 
 function restrictionSegmentsFor(text: string, segments: readonly string[], incomplete: boolean): readonly string[] {
@@ -453,7 +524,7 @@ function resolveClauseRule(
 	literalEligible: boolean,
 	restrictionSegments: readonly string[],
 	policy: BashPatternPolicy,
-): BashApprovalPatternRule | undefined {
+): MatchedBashRule | undefined {
 	return literalEligible
 		? matchAllowOrRestrictionRule(
 				clause.text,
@@ -471,7 +542,7 @@ function findBashApprovalPatternRule(
 	extraRestrictionSegments: readonly string[],
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
-): BashApprovalPatternRule | undefined {
+): MatchedBashRule | undefined {
 	const baseSegments = analysis?.valid
 		? restrictionSegmentsFor(command, analysis.restrictionSegments, analysis.restrictionIncomplete)
 		: fallbackBashRestrictionSegments(command);
@@ -482,14 +553,25 @@ function findBashApprovalPatternRule(
 		extraRestrictionSegments.length === 0 &&
 		(analysis ? isSimpleAllowEligible(simple, analysis.hasComment) : isNonPosixAllowEligible(command));
 	if (!allowEligible) {
-		return findNonCompoundBashRestrictionRule(command, rules, restrictionSegments);
+		const restriction = findNonCompoundBashRestrictionRule(command, rules, restrictionSegments);
+		if (
+			!restriction &&
+			extraRestrictionSegments.length === 0 &&
+			!analysis?.hasComment &&
+			simple &&
+			!simple.expansionFree &&
+			REMOVAL_COMMAND.test(simple.argv[0] ?? "")
+		) {
+			return matchAllowOrRestrictionRule(command, simple, restrictionSegments, rules, allowedEnvVars);
+		}
+		return restriction;
 	}
 	return matchAllowOrRestrictionRule(command, simple, restrictionSegments, rules, allowedEnvVars);
 }
 
 type BashPatternDecision =
 	| { kind: "deny"; rule: BashApprovalPatternRule }
-	| { kind: "prompt"; rule: BashApprovalPatternRule }
+	| { kind: "prompt"; rule: MatchedBashRule }
 	| { kind: "allow"; rule?: BashApprovalPatternRule }
 	| { kind: "unmatched" };
 
@@ -508,7 +590,7 @@ function resolveBashPatternDecision(
 	allowedEnvVars: readonly string[],
 ): BashPatternDecision {
 	if (compoundClauses) {
-		let promptRule: BashApprovalPatternRule | undefined;
+		let promptRule: MatchedBashRule | undefined;
 		for (const rule of patternRules) {
 			if (
 				rule.approval !== "allow" &&
@@ -531,7 +613,7 @@ function resolveBashPatternDecision(
 				allowedEnvVars,
 			);
 			if (segmentRule?.approval === "deny") return { kind: "deny", rule: segmentRule };
-			if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
+			if (segmentRule?.approval === "prompt" && (!promptRule || segmentRule.operandPrompt)) promptRule = segmentRule;
 			if (!segmentRule) hasUnmatchedSegment = true;
 		}
 		if (promptRule) return { kind: "prompt", rule: promptRule };
@@ -1027,8 +1109,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				compoundSegments?.some(segment => pattern.test(segment.argv.join(" "))),
 		);
 		if (critical) return { tier: "exec", override: true, policy: "deny", reason: critical.reason };
-		const prompted =
-			authorityDecision.kind === "prompt" ? authorityDecision : decision.kind === "prompt" ? decision : undefined;
+		const sessionPrompt = decision.kind === "prompt" ? decision : undefined;
+		const authorityPrompt = authorityDecision.kind === "prompt" ? authorityDecision : undefined;
+		const prompted = sessionPrompt?.rule.operandPrompt ? sessionPrompt : authorityPrompt ?? sessionPrompt;
 		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
 		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
 		const effectiveEnvVars = authority === policy ? policy.allowedEnvVars : authority.allowedEnvVars;
@@ -1085,7 +1168,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${reasonMatch}`,
 			};
 		}
-		if (prompted && semantic.kind !== "allow") {
+		if (prompted && (prompted.rule.operandPrompt || semantic.kind !== "allow")) {
 			return {
 				tier: "exec",
 				override: true,

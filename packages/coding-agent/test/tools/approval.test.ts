@@ -457,6 +457,57 @@ describe("bash.patterns", () => {
 		expect(bashApproval("echo hello", overrides)).toEqual(prompted("*"));
 	});
 
+	it("requires pattern coverage for every removal operand", () => {
+		const overrides = compound(
+			["ls", "allow"],
+			["rm -f /tmp/oath-*", "allow"],
+			["rm -rf /tmp/*", "allow"],
+			["rm -rf -- /tmp/*", "allow"],
+			["rmdir /tmp/*", "allow"],
+			["unlink /tmp/*", "allow"],
+		);
+		for (const command of [
+			"rm -rf /tmp/oath-x /nix/store/abc",
+			"rm -rf /tmp/oath-x ../../other",
+			"rm -rf /tmp/oath-x /Volumes/Data",
+			"rm -rf /tmp/oath-x ~/Documents",
+			"rm -rf /tmp/oath-*",
+			'rm -rf /tmp/oath-x "$target"',
+			'rm -rf /tmp/oath-x "$(printf other)"',
+			"rm -rf -- /tmp/oath-x -other",
+			"rmdir /tmp/oath-x ../../other",
+			"unlink /tmp/oath-x ../../other",
+			"ls && rm -rf /tmp/oath-x /nix/store/abc",
+		]) {
+			expect(bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
+		}
+		for (const command of [
+			"rm -rf /tmp/oath-a /tmp/oath-b",
+			"rm -f /tmp/oath-a",
+			"rm -rf -- /tmp/oath-a /tmp/oath-b",
+			"rm -rf /tmp/oath-a /tmp/oath-b\\ with\\ spaces",
+			"ls && rm -rf /tmp/oath-a /tmp/oath-b",
+		]) {
+			expect(bashApproval(command, overrides)).toEqual(ALLOW);
+		}
+		expect(bashApproval("rm -rf /tmp/oath-x /", overrides)).toEqual(CRITICAL);
+	});
+
+	it("prefers a removal operand's deny to another operand's prompt", () => {
+		const overrides = patterns(
+			["rm -f /opt/blocked", "deny"],
+			["rm -f /Volumes/Data", "prompt"],
+			["rm -f /tmp/*", "allow"],
+		);
+		expect(bashApproval("rm -f /tmp/oath-x /Volumes/Data", overrides)).toEqual(prompted("rm -f /Volumes/Data"));
+		expect(bashApproval("rm -f /tmp/oath-x /Volumes/Data /opt/blocked", overrides)).toEqual(
+			denied("rm -f /opt/blocked"),
+		);
+		expect(bashApproval("rm -f /tmp/oath-x /tmp/oath-* /opt/blocked", overrides)).toEqual(
+			denied("rm -f /opt/blocked"),
+		);
+	});
+
 	it("matches multi-wildcard bash patterns in linear time on long commands", () => {
 		const overrides = patterns(["*git* *push* *:main", "deny"]);
 		const body = Array.from({ length: 120 }, (_, i) => `git push origin feature-${i}`).join("\n");
