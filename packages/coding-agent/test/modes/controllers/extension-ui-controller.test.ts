@@ -587,12 +587,16 @@ describe("ExtensionUiController tool approval", () => {
 		const first = h.screen().split("\n");
 		expect(first.every(row => visibleWidth(row) <= columns)).toBe(true);
 		expect(first.join("\n")).toContain("Intent: TL;DR:");
+		const explanationRows = first.slice(2, 10).map(row => row.slice(2, -3).trimEnd());
+		expect(explanationRows.slice(1).every(row => row.startsWith("  "))).toBe(true);
+		expect(explanationRows.some(row => row.trim() === "removing")).toBe(false);
 		expect(first.map(row => row.slice(2, -3).trim()).join(" ")).toContain(
 			`Intent: TL;DR: ${"Review 界 😀 e\u0301 safely before removing scratch files. ".repeat(4).trim()}`,
 		);
 		for (let page = 0; page < 10; page++) h.press("pageDown");
 		const last = h.screen().split("\n");
 		expect(last.every(row => visibleWidth(row) <= columns)).toBe(true);
+		expect(last.slice(2, 9).every(row => row.slice(2, -3).startsWith("  "))).toBe(true);
 		// The suffix may wrap between words; it must remain readable across rows.
 		expect(last.map(row => row.slice(2, -3).trim()).join(" ")).toContain("… (more in chat)");
 		h.press("escape");

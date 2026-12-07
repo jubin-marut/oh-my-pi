@@ -290,7 +290,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 									if (line.startsWith("Intent: ")) explanation = true;
 									else if (!line.startsWith("  ")) explanation = false;
 									const cut = !(expanded() && full) && !explanation;
-									const spans = segmentSpans(line);
+									const spans = explanation ? undefined : segmentSpans(line);
 									return spans ? (
 										<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} />
 									) : (

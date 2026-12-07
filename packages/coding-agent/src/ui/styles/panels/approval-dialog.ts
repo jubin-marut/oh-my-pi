@@ -7,12 +7,13 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { padTo, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, truncate, wrap, wrapBeside } from "@oh-my-pi/pi-tui/text/width";
 import type { TspItemProps, TspListProps, TspTextProps } from "@oh-my-pi/pi-wire";
 import { bindingGlyph, boxRows, keyLabels, plainText, propsOf, selectNavGlyphs, termOf } from "./common";
 import { findNode } from "../../node-tree";
 import { appApproveKeys } from "../../../config/keybindings/matchers";
 import { expandKeyLabel } from "../../keys/hints";
+import { capApprovalExplanation } from "../../../tools/approval";
 
 const DETAIL_ROWS = 8;
 
@@ -32,13 +33,38 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	const inner = cx.width - 4;
 	const term = termOf<ApprovalTerm>(node);
 	const details = findNode(node, child => child.key() === "details");
+	let explanation = false;
 	const entries = (details?.children() ?? []).map((line: UiNode) => {
 		const props = propsOf<TspTextProps>(line);
+		if (props.text?.startsWith("Intent: ")) explanation = true;
+		else if (!props.text?.startsWith("  ")) explanation = false;
 		const text = props.spans ? styledText(theme, props.spans) : theme.fg("accent", props.text ?? "");
-		return { text, wraps: props.truncate === undefined };
+		return { text, raw: props.text ?? "", wraps: props.truncate === undefined, explanation };
 	});
-	// Whole details (no truncation) wrap: they scroll by row.
-	const layout = (width: number) => entries.flatMap(entry => (entry.wraps ? wrap(entry.text, width) : [entry.text]));
+	// Explanation paragraphs wrap once at the available terminal width. Their
+	// continuation indent is always two spaces; other detail layouts stay unchanged.
+	const layout = (width: number): string[] => {
+		const lines: string[] = [];
+		for (let i = 0; i < entries.length; i++) {
+			const entry = entries[i]!;
+			if (!entry.explanation) {
+				lines.push(...(entry.wraps ? wrap(entry.text, width) : [entry.text]));
+				continue;
+			}
+			const paragraphs: string[] = [];
+			do {
+				paragraphs.push(entries[i]!.raw);
+				i++;
+			} while (i < entries.length && entries[i]!.explanation);
+			i--;
+			const wrapped = paragraphs.flatMap(paragraph => {
+				const prefix = paragraph.startsWith("Intent: ") ? "Intent: " : "  ";
+				return wrapBeside(prefix, paragraph.slice(prefix.length), width, "  ");
+			});
+			lines.push(...capApprovalExplanation(wrapped, width).map(row => theme.fg("accent", row)));
+		}
+		return lines;
+	};
 	let lines = layout(inner);
 	if (lines.length > DETAIL_ROWS) lines = layout(inner - 1);
 	if (term.detailLayout) term.detailLayout.rows = lines.length;
