@@ -6,7 +6,6 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { redactSensitiveCredentials, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { sliceCells, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "../utils/text-width";
@@ -21,6 +20,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import * as path from "node:path";
 import type { Settings } from "../config/settings";
+import { redactBuiltInCredentials } from "../secrets/patterns";
 import type {
 	ExtensionApprovalAnswer,
 	ExtensionApprovalGrant,
@@ -801,14 +801,18 @@ export function capApprovalExplanation(
 	return rows;
 }
 
+/** Sanitize each logical part once, before sharing it across local and collaboration variants. */
+function sanitizeApprovalText(text: string, sanitizeSecrets?: (text: string) => string): string {
+	const plain = sanitizeText(text);
+	return redactBuiltInCredentials(sanitizeSecrets ? sanitizeText(sanitizeSecrets(plain)) : plain);
+}
+
 /** Agent paragraphs stay unwrapped until the terminal knows their available width. */
 function* approvalIntent(intent: string | undefined, sanitizeSecrets?: (text: string) => string): Generator<string> {
 	if (intent === undefined) return;
 	// Scrub before either capping or wrapping: escapes cannot hide credentials or
 	// split a token across rows, even without a session secret obfuscator.
-	const plain = sanitizeText(intent);
-	const scrubbed = sanitizeSecrets ? sanitizeText(sanitizeSecrets(plain)) : plain;
-	const clean = withCredentialRedaction(true, () => redactSensitiveCredentials(scrubbed));
+	const clean = sanitizeApprovalText(intent, sanitizeSecrets);
 	let first = true;
 	for (const line of clean.split("\n")) {
 		const normalized = line.replace(/[ \t]+/g, " ").trim();
@@ -825,7 +829,8 @@ function approvalHeader(
 	intent?: string,
 	sanitizeSecrets?: (text: string) => string,
 ): { lines: string[]; explanation?: ExtensionApprovalPrompt["explanation"] } {
-	const lines = [`Allow tool: ${tool.name}`];
+	// Split only after the final sanitizer: configured replacements may add or remove newlines.
+	const lines = sanitizeApprovalText(`Allow tool: ${tool.name}`, sanitizeSecrets).split("\n");
 
 	if (tool.name.startsWith("mcp__") && tool.approval === undefined) {
 		lines.push("Origin: MCP server tool");
@@ -835,9 +840,9 @@ function approvalHeader(
 	lines.push(...explanation);
 
 	if (reason) {
-		lines.push(`Reason: ${reason}`);
+		lines.push(...sanitizeApprovalText(`Reason: ${reason}`, sanitizeSecrets).split("\n"));
 	}
-	return { lines, ...(explanation.length > 0 ? { explanation: { start, count: explanation.length } } : {}) };
+	return { lines, ...(explanation.length > 0 ? { explanation: { start, lines: explanation } } : {}) };
 }
 
 /** The tool's own detail rows for `args` (command, path, content), blanks dropped. */
@@ -854,7 +859,10 @@ function approvalDetails(tool: ApprovalSubject, args: unknown): string[] {
 
 /** Format the approval prompt body shown to the user: the header, then the tool's own details. */
 export function formatApprovalPrompt(tool: ApprovalSubject, args: unknown, reason?: string): string {
-	return [...approvalHeader(tool, reason).lines, ...approvalDetails(tool, args)].join("\n");
+	return [
+		...approvalHeader(tool, reason).lines,
+		...approvalDetails(tool, args).map(detail => sanitizeApprovalText(detail)),
+	].join("\n");
 }
 
 const COMPOUND_COMMAND_COMPACT_MAX_SEGMENTS = 6;
@@ -999,15 +1007,20 @@ export async function requestApproval(
 ): Promise<ExtensionApprovalAnswer> {
 	const { reason, intent, appendix = [], sessionSubject, sanitizeText, signal } = options;
 	const { lines: header, explanation } = approvalHeader(tool, reason, intent, sanitizeText);
-	const details = approvalDetails(tool, args);
+	const details = approvalDetails(tool, args).map(detail => sanitizeApprovalText(detail, sanitizeText));
+	const safeAppendix = appendix.map(line => sanitizeApprovalText(line, sanitizeText));
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;
 	const grants = options.grants ? approvalGrantChoices(tool, args, folder) : [];
 	// A directory answer names what it covers: the folder's own entries, listed in the prompt.
 	const listing = folder ? await approvalFolderListing(folder.key, APPROVAL_FOLDER_FULL_LISTING) : undefined;
 	const folderBlock = approvalFolderPromptBlock(folder?.label, listing, APPROVAL_FOLDER_FULL_LISTING);
-	const fullText = [...header, ...details, ...(folderBlock ? [folderBlock] : []), ...appendix].join("\n");
-	const full = sanitizeText ? sanitizeText(fullText) : fullText;
+	const full = [
+		...header,
+		...details,
+		...(folderBlock ? [sanitizeApprovalText(folderBlock, sanitizeText)] : []),
+		...safeAppendix,
+	].join("\n");
 	const dialogOptions = signal ? { signal } : undefined;
 	if (ui.approve) {
 		const summary = approvalSummary(details);
@@ -1015,8 +1028,8 @@ export async function requestApproval(
 		const compact = [
 			...header,
 			...(summary ? [summary] : []),
-			...(compactBlock ? [compactBlock] : []),
-			...appendix,
+			...(compactBlock ? [sanitizeApprovalText(compactBlock, sanitizeText)] : []),
+			...safeAppendix,
 		].join("\n");
 		const answer = await ui.approve(
 			{

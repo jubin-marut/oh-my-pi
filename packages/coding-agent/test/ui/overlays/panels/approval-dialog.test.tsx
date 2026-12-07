@@ -81,7 +81,7 @@ describe("approval explanation boundaries", () => {
 				dock: (
 					<ApprovalDialog
 						prompt={prompt}
-						options={{ explanation: { start: 1, count: 1 } }}
+						options={{ explanation: { start: 1, lines: ["Intent: actual explanation"] } }}
 						onApprove={noop}
 						onDeny={noop}
 					/>

@@ -353,8 +353,8 @@ export type AutocompleteProviderFactory = (current: AutocompleteProvider) => Aut
 export interface ExtensionApprovalPrompt {
 	full: string;
 	compact: string;
-	/** Explicit explanation boundary in both prompt strings (zero-based line index and count). */
-	explanation?: { start: number; count: number };
+	/** Independently sanitized explanation rows, placed after the final sanitized title/origin rows. */
+	explanation?: { start: number; lines: readonly string[] };
 	/** Label of the "approve for this session" choice; absent when the call must be approved each time. */
 	session?: string;
 	/**
