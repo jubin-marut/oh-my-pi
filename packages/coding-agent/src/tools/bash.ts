@@ -941,6 +941,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
+		const shell = this.session.settings.getShellConfig().shell;
+		const dialect = bashApprovalDialect(shell);
+		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
+		// Invalid syntax cannot be made runnable by approval, including tool-command lines.
+		if (analysis && !analysis.valid) {
+			return {
+				tier: "exec",
+				override: true,
+				policy: "deny",
+				reason:
+					"Blocked: this command's quoting doesn't parse (often an apostrophe inside single quotes). Put long text in a file with the write tool and pass the file instead: `@/tmp/msg.md` for tool commands like mcp__durable_send, or the CLI's file flag (e.g. `bd comments add <id> -f /tmp/msg.md`, `gh pr comment -F`, `git commit -F`).",
+			};
+		}
 		// An intercepted call is refused outright; asking first would only approve a doomed call.
 		const cwdCommand = extractLeadingCdTarget(command)?.rest ?? command;
 		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
@@ -966,9 +979,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			return critical ? { tier: "exec", override: true, policy: "deny", reason: critical.reason } : "exec";
 		}
 		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
-		const shell = this.session.settings.getShellConfig().shell;
-		const dialect = bashApprovalDialect(shell);
-		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
 		const repaired = dialect ? repairHeredocContinuations(command) : null;
 		const extraRestrictionSegments = repaired ? analyzeBashApproval(repaired, dialect!).restrictionSegments : [];
 		const compoundSegments =

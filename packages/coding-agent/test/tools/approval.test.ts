@@ -14,7 +14,6 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import * as natives from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { EditTool } from "../../src/edit";
 import { MCPTool } from "../../src/mcp/tool-bridge";
@@ -439,20 +438,6 @@ describe("bash critical patterns", () => {
 			expect(resolveApproval(createBashTool(), { command }, "write", { bash: "allow" }).policy).toBe(policy);
 		}
 	});
-
-	it("resolves yolo bash calls without the native analyzer when no bash.patterns apply", () => {
-		// A native addon without the analyzer (stale build) must not fail every bash call under yolo.
-		const analyze = spyOn(natives, "analyzeBashApproval").mockImplementation(() => {
-			throw new Error("analyzer unavailable");
-		});
-		try {
-			const args = { command: "sudo rm -rf /" };
-			expect(resolveApproval(createBashTool(), args, "yolo").policy).toBe("deny");
-			expect(() => resolveApproval(createBashTool(), args, "always-ask")).toThrow("analyzer unavailable");
-		} finally {
-			analyze.mockRestore();
-		}
-	});
 });
 
 describe("bash.patterns", () => {
@@ -637,6 +622,62 @@ describe("bash.patterns", () => {
 
 describe("bash reinterpretable flags and quoting", () => {
 	const ALLOW_ALL_BUT_ROOT_RM = patterns(["rm -rf /*", "deny"], ["*", "allow"]);
+	const INVALID_SYNTAX = {
+		tier: "exec",
+		override: true,
+		policy: "deny",
+		reason:
+			"Blocked: this command's quoting doesn't parse (often an apostrophe inside single quotes). Put long text in a file with the write tool and pass the file instead: `@/tmp/msg.md` for tool commands like mcp__durable_send, or the CLI's file flag (e.g. `bd comments add <id> -f /tmp/msg.md`, `gh pr comment -F`, `git commit -F`).",
+	} as const;
+
+	it.each([
+		`mcp__durable_send firstmate 'it'"'"'s broken`,
+		"cd /tmp/beads && bd comments add fm-7n5ue.1 'doesn't work' && bd comments add fm-7n5ue.1 'next'",
+		"echo 'x",
+		"git status 'unterminated",
+		"cmp before after &&",
+		"cmp before after && echo 'unterminated",
+	])("denies unparseable %s with file-argument guidance", command => {
+		const bash = createBashTool(ALLOW_ALL_BUT_ROOT_RM);
+		expect(dynamicApproval(bash)({ command })).toEqual(INVALID_SYNTAX);
+		for (const mode of ["yolo", "write"] as const) {
+			expectPolicy(bash, { command }, mode, "deny", { bash: "allow" });
+			expect(resolveApproval(bash, { command }, mode).reason).toBe(INVALID_SYNTAX.reason);
+			// The prompt-free preflight must not bypass syntax denial either.
+			expect(dynamicApproval(bash)({ command }, undefined, { prompts: false })).toEqual(INVALID_SYNTAX);
+		}
+	});
+
+	it("keeps file arguments and parseable shell commands on their existing approval paths", () => {
+		const settings = Settings.isolated();
+		const bash = new BashTool({
+			settings,
+			toolCommands: { mountedNames: new Set(["mcp__durable_send"]) },
+			isToolActive: () => true,
+		} as unknown as ToolSession);
+		spyOn(settings, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: {},
+			prefix: undefined,
+		});
+		for (const malformed of [
+			`mcp__durable_send firstmate 'it'"'"'s broken`,
+			"bd comments add fm-7n5ue.1 'doesn't work'",
+			"echo 'x",
+		]) {
+			expect(dynamicApproval(bash)({ command: malformed }, undefined, { prompts: false })).toEqual(INVALID_SYNTAX);
+			for (const mode of ["yolo", "write"] as const) {
+				expectPolicy(bash, { command: malformed }, mode, "deny");
+				expect(resolveApproval(bash, { command: malformed }, mode).reason).toBe(INVALID_SYNTAX.reason);
+			}
+		}
+		const command = "mcp__durable_send firstmate @/tmp/msg.md";
+		expect(dynamicApproval(bash)({ command })).toBe("read");
+		for (const mode of ["yolo", "write"] as const) expectPolicy(bash, { command }, mode, "allow");
+		expect(bashApproval("bd comments add fm-7n5ue.1 -f /tmp/msg.md", ALLOW_ALL_BUT_ROOT_RM)).toEqual(ALLOW);
+		expect(bashApproval("echo 'x'", ALLOW_ALL_BUT_ROOT_RM)).toEqual(ALLOW);
+	});
 
 	it.each([
 		['go test -race -run "Test(A|B)"', 'go test -bench "Benchmark(A|B)"', 'rg -e "(foo|bar)" src/'],
@@ -699,8 +740,6 @@ describe("bash reinterpretable flags and quoting", () => {
 		["setsid sh -c 'x; y'", "strace sh -c 'x; y'", "chrt 1 sh -c 'x; y'", "ionice sh -c 'x; y'"],
 		["timeout -vs KILL 5 python3 -c 'import os'", "uv run -- bash -c 'id; whoami'"],
 		["docker exec c -- sh -c 'id'", "flock /tmp/l -- sh -c 'id'"],
-		// malformed syntax
-		["git status 'unterminated"],
 	] satisfies string[][])("gates reinterpretable flags and wrappers under an allow-all rule: %j", (...commands) => {
 		for (const command of commands) expect(bashApproval(command, ALLOW_ALL_BUT_ROOT_RM)).toBe("exec");
 	});
@@ -903,7 +942,7 @@ describe("bash compound (&&) approval", () => {
 	});
 
 	it.each([
-		["malformed", ["cmp before after &&", "cmp before after && echo 'unterminated", "cmp before after && ''"]],
+		["empty command word", ["cmp before after && ''"]],
 		["unsupported operators", ["cmp a b || rm -f a b", "cmp a b > result && rm -f a b", "cmp a b\nrm -f a b"]],
 		["non-literal words", ['cmp "$BEFORE" after && rm -f a', "cmp *.old after && rm -f a", "cmp a b && echo $(id)"]],
 		["non-literal words", ["cmp a b && echo ~/file", "cmp a b && echo {one,two}", "cmp a b && echo ok # comment"]],
