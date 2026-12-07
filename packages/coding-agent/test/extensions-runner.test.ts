@@ -42,11 +42,13 @@ import type {
 	InputEventResult,
 	LoadExtensionsResult,
 	SessionStopEvent,
+	ToolApprovalResolvedEvent,
 	ToolResultEvent,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import {
 	deobfuscateToolArguments,
 	obfuscateToolArguments,
@@ -56,10 +58,11 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { ToolApprovalResolvedData } from "@oh-my-pi/pi-coding-agent/session/tool-approval-records";
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
-import { ToolApprovalTimeoutError } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { APPROVAL_TIMEOUT_INBOX_STEER, ToolApprovalTimeoutError } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { ApprovalGrants, approvalGrantKey, getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
@@ -1617,7 +1620,10 @@ describe("ExtensionRunner", () => {
 		const approvalEvents = ext(`
 			pi.on("tool_approval_requested", e => { globalThis.__rec.push({ type: e.type, reason: e.reason, sessionId: e.sessionId }); });
 			pi.on("tool_approval_resolved", e => {
-				globalThis.__rec.push({ type: e.type, approved: e.approved, reason: e.reason, sessionId: e.sessionId });
+				globalThis.__rec.push({
+					type: e.type, approved: e.approved, reason: e.reason, sessionId: e.sessionId,
+					...(Object.hasOwn(e, "outcome") ? { outcome: e.outcome } : {}),
+				});
 			});`);
 		const selectWith = (runner: ExtensionRunner, select: ExtensionUIContext["select"]) =>
 			init(runner, { ui: uiWith(runner, { select }) });
@@ -1636,6 +1642,12 @@ describe("ExtensionRunner", () => {
 				{ type: "ui_select" },
 				{ type: "tool_approval_resolved", approved: true },
 			]);
+			expect(rec[2]).not.toHaveProperty("outcome");
+			const resolution = sessionManager
+				.getEntries()
+				.find(entry => entry.type === "custom" && entry.customType === "tool_approval_resolved");
+			expect(resolution).toMatchObject({ data: { approved: true } });
+			if (resolution?.type === "custom") expect(resolution.data).not.toHaveProperty("outcome");
 			// No abort signal reached the call, so the prompt gets no dialog options.
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
@@ -1655,6 +1667,14 @@ describe("ExtensionRunner", () => {
 				"dialog aborted",
 			],
 			[
+				"an ordinary error with timeout-like text",
+				async (): Promise<string> => {
+					throw new Error("Tool approval timed out (tools.approvalTimeout).");
+				},
+				"Tool approval timed out (tools.approvalTimeout).",
+				"Tool approval timed out (tools.approvalTimeout).",
+			],
+			[
 				"unavailable for a partial context without a session manager",
 				undefined,
 				'Tool "dangerous_tool" requires approval but no interactive UI available.',
@@ -1670,6 +1690,12 @@ describe("ExtensionRunner", () => {
 				{ type: "tool_approval_requested", reason: undefined, sessionId },
 				{ type: "tool_approval_resolved", approved: false, reason, sessionId },
 			]);
+			expect(rec[1]).not.toHaveProperty("outcome");
+			const resolution = sessionManager
+				.getEntries()
+				.find(entry => entry.type === "custom" && entry.customType === "tool_approval_resolved");
+			expect(resolution).toMatchObject({ data: { approved: false, reason } });
+			if (resolution?.type === "custom") expect(resolution.data).not.toHaveProperty("outcome");
 		});
 
 		it("approving for this session skips later mode prompts of that tool and tier, until the session changes", async () => {
@@ -1765,6 +1791,7 @@ describe("ExtensionRunner", () => {
 						type: "tool_approval_resolved",
 						approved: false,
 						reason: "Tool approval timed out (tools.approvalTimeout).",
+						outcome: "timed_out",
 					}),
 				]);
 				expect(cancel).toHaveBeenCalledTimes(call);
@@ -1779,10 +1806,140 @@ describe("ExtensionRunner", () => {
 			expect(
 				sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "tool_approval_resolved"),
 			).toMatchObject([
-				{ data: { approved: false, reason: "Tool approval timed out (tools.approvalTimeout)." } },
-				{ data: { approved: false, reason: "Tool approval timed out (tools.approvalTimeout)." } },
+				{ data: { approved: false, reason: "Tool approval timed out (tools.approvalTimeout).", outcome: "timed_out" } },
+				{ data: { approved: false, reason: "Tool approval timed out (tools.approvalTimeout).", outcome: "timed_out" } },
 			]);
 			expect(ctx.shell.dock.slot("approval").occupied()).toBe(false);
+		});
+
+		it("loads an isolated Inbox profile and keeps timed-out tool secrets out of recovery, events, and diagnostics", async () => {
+			initTheme();
+			const logCalls: unknown[][] = [];
+			for (const level of ["debug", "info", "warn", "error"] as const) {
+				vi.spyOn(logger, level).mockImplementation((...args) => {
+					logCalls.push(args);
+				});
+			}
+			const agentDir = tempDir.join("profile");
+			fs.mkdirSync(agentDir);
+			fs.writeFileSync(
+				path.join(agentDir, "config.yml"),
+				"tools:\n  approvalMode: always-ask-cached\n  approvalTimeout: 0.02\n  approvalTimeoutRouteToInbox: true\n",
+			);
+			const settings = await Settings.loadReadOnly({ cwd: tempDir.path(), agentDir });
+			const sessionDir = tempDir.join("approval-sessions");
+			sessionManager = SessionManager.create(tempDir.path(), sessionDir);
+			const { runner } = await setup({ "approval-events.ts": approvalEvents }, { settings });
+			const cancel = vi.fn();
+			runner.setToolCallPreflight({ before: async () => undefined, cancel });
+			const grantSession = vi.spyOn(runner, "grantSessionApproval");
+			const recordGrant = vi.spyOn(ApprovalGrants.prototype, "record");
+			const agent = new Agent();
+			const steer = vi.fn<InteractiveModeContext["session"]["steer"]>(async (text, _images, options) => {
+				agent.steer({ role: "user", content: text, attribution: options?.attribution, timestamp: Date.now() });
+			});
+			const ctx = createInteractiveModeContext({
+				settings,
+				sessionManager,
+				session: {
+					agent,
+					get messages() {
+						return agent.state.messages;
+					},
+					getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
+					steer,
+				},
+				setToolUIContext: vi.fn(),
+				addAutocompleteProvider: vi.fn(),
+			});
+			const warning = vi.spyOn(ctx, "showWarning");
+			const errorNotice = vi.spyOn(ctx, "showError");
+			const status = vi.spyOn(ctx, "showStatus");
+			const controller = new ExtensionUiController(ctx);
+			await controller.initHooksAndCustomTools();
+			init(runner, { ui: controller.getToolUIContext() });
+			const approve = vi.spyOn(controller, "showCollabAwareApproval");
+			const execute = vi.fn(approvalTool.execute);
+			const target = "timeout-test://profile-action";
+			const tool: AgentTool = { ...promptTool(), approvalCacheTargets: () => [target], execute };
+			const secret = "SECRET_PROFILE_APPROVAL_ARGS_2468";
+			const error = await wrap(tool, runner)
+				.execute("call-profile-timeout", { command: secret }, undefined, undefined, toolContext(undefined, { settings }))
+				.catch(error => error);
+			expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
+			expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
+			expect(approve.mock.calls[0]![0].full).toContain(secret);
+			expect(steer).toHaveBeenCalledTimes(1);
+			expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_INBOX_STEER, undefined, { attribution: "agent" });
+			expect(cancel).toHaveBeenCalledTimes(1);
+			expect(cancel).toHaveBeenCalledWith("call-profile-timeout");
+			expect(execute).not.toHaveBeenCalled();
+			expect(grantSession).not.toHaveBeenCalled();
+			expect(runner.hasSessionApproval("prompt_tool:exec")).toBe(false);
+			expect(recordGrant).not.toHaveBeenCalled();
+			const grants = getApprovalGrants(settings.getAgentDir(), sessionManager.getSessionId());
+			expect(grants.present([approvalGrantKey("exec", target)]).size).toBe(0);
+			expect(rec[1]).toMatchObject({
+				type: "tool_approval_resolved",
+				approved: false,
+				reason: "Tool approval timed out (tools.approvalTimeout).",
+				outcome: "timed_out",
+			});
+			const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, sessionDir, undefined, {
+				suppressBreadcrumb: true,
+			});
+			const resolution = reloaded
+				.getEntries()
+				.find(entry => entry.type === "custom" && entry.customType === "tool_approval_resolved");
+			expect(resolution).toMatchObject({
+				data: { approved: false, reason: "Tool approval timed out (tools.approvalTimeout).", outcome: "timed_out" },
+			});
+			expect(
+				JSON.stringify([steer.mock.calls, rec, resolution, logCalls, warning.mock.calls, errorNotice.mock.calls, status.mock.calls]),
+			).not.toContain(secret);
+		});
+
+		it("reads legacy approval records and delivers legacy resolved events without an outcome", async () => {
+			const sessionDir = tempDir.join("legacy-approval-sessions");
+			sessionManager = SessionManager.create(tempDir.path(), sessionDir);
+			const legacy: ToolApprovalResolvedData = {
+				toolCallId: "legacy-call",
+				toolName: "dangerous_tool",
+				approved: false,
+				reason: "denied by user",
+				resolvedAt: "2026-01-01T00:00:00.000Z",
+			};
+			await sessionManager.ensureOnDisk();
+			sessionManager.appendCustomEntry("tool_approval_resolved", legacy);
+			await sessionManager.flush();
+			const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, sessionDir, undefined, {
+				suppressBreadcrumb: true,
+			});
+			const resolution = reloaded
+				.getEntries()
+				.find(entry => entry.type === "custom" && entry.customType === "tool_approval_resolved");
+			expect(resolution).toMatchObject({ data: legacy });
+			if (resolution?.type === "custom") expect(resolution.data).not.toHaveProperty("outcome");
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			init(runner);
+			const event: ToolApprovalResolvedEvent = {
+				type: "tool_approval_resolved",
+				sessionId: sessionManager.getSessionId(),
+				toolCallId: legacy.toolCallId,
+				toolName: legacy.toolName,
+				approved: legacy.approved,
+				reason: legacy.reason,
+			};
+			await runner.emit(event);
+			expect(rec).toEqual([
+				{
+					type: "tool_approval_resolved",
+					sessionId: event.sessionId,
+					approved: false,
+					reason: "denied by user",
+				},
+			]);
+			expect(rec[0]).not.toHaveProperty("outcome");
 		});
 
 		it.each([
@@ -1882,7 +2039,7 @@ describe("ExtensionRunner", () => {
 		});
 
 		it("closes the open approval prompt and rejects when the tool call is aborted", async () => {
-			const runner = bareRunner();
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
 			const shown = Promise.withResolvers<void>();
 			let promptClosed = false;
 			// Like a prompt hidden behind another surface: nothing answers it, only its signal closes it.
@@ -1914,6 +2071,13 @@ describe("ExtensionRunner", () => {
 			await expect(execution).rejects.toThrow();
 			expect(promptClosed).toBe(true);
 			expect(executed).not.toHaveBeenCalled();
+			expect(rec[1]).toMatchObject({ type: "tool_approval_resolved", approved: false });
+			expect(rec[1]).not.toHaveProperty("outcome");
+			const resolution = sessionManager
+				.getEntries()
+				.find(entry => entry.type === "custom" && entry.customType === "tool_approval_resolved");
+			expect(resolution).toMatchObject({ data: { approved: false } });
+			if (resolution?.type === "custom") expect(resolution.data).not.toHaveProperty("outcome");
 		});
 	});
 

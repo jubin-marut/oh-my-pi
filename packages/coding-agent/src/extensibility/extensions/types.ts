@@ -1512,6 +1512,7 @@ export interface ToolApprovalResolvedEvent {
 	toolName: string;
 	approved: boolean;
 	reason?: string;
+	outcome?: "timed_out";
 }
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */

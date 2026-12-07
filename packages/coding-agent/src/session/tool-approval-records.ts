@@ -16,12 +16,13 @@ export interface ToolApprovalRequestedData {
 	requestedAt: string;
 }
 
-/** Persisted when that wait ends: approved, denied, aborted, or refused for lack of a UI. */
+/** Persisted when that wait ends: approved, denied, timed out, aborted, or refused for lack of a UI. */
 export interface ToolApprovalResolvedData {
 	toolCallId: string;
 	toolName: string;
 	approved: boolean;
 	reason?: string;
+	outcome?: "timed_out";
 	resolvedAt: string;
 }
 

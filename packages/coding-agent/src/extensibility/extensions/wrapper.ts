@@ -22,6 +22,7 @@ import {
 	resolveApprovalFromContext,
 	sessionApprovalScope,
 	truncateForPrompt,
+	ToolApprovalTimeoutError,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
@@ -551,7 +552,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				});
 			}
 
-			const emitApprovalResolved = async (approved: boolean, reason?: string) => {
+			const emitApprovalResolved = async (approved: boolean, reason?: string, outcome?: "timed_out") => {
 				if (reason !== undefined && secrets) reason = secrets.sanitizeText(reason);
 				appendApprovalPromptLog({
 					sessionId,
@@ -570,6 +571,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolName: this.tool.name,
 					approved,
 					...(reason ? { reason } : {}),
+					...(outcome ? { outcome } : {}),
 				});
 				if (!hasApprovalHandlers) return;
 				await this.runner.emit({
@@ -579,6 +581,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolCallId,
 					approved,
 					...(reason ? { reason } : {}),
+					...(outcome ? { outcome } : {}),
 				});
 			};
 
@@ -636,7 +639,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
 				}
 			} catch (err) {
-				await emitApprovalResolved(false, err instanceof Error ? err.message : "approval aborted");
+				await emitApprovalResolved(
+					false,
+					err instanceof Error ? err.message : "approval aborted",
+					err instanceof ToolApprovalTimeoutError ? "timed_out" : undefined,
+				);
 				cancelPreflight();
 				throw err;
 			}
