@@ -22,6 +22,7 @@ import {
 	resolveApprovalFromContext,
 	sessionApprovalScope,
 	truncateForPrompt,
+	type ResolvedApproval,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
@@ -35,7 +36,7 @@ import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } f
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { applyToolProxy } from "../tool-proxy";
 import type { ExtensionRunner } from "./runner";
-import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+import type { ApprovalPromptClass, ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -178,6 +179,21 @@ type LoopAwareToolContext = AgentToolContext & { [LOOP_DISPATCH_CONTEXT]?: true 
 function computerSafetyChecks(context: AgentToolContext | undefined): ComputerSafetyCheck[] {
 	const metadata = context?.toolCall?.providerMetadata;
 	return metadata?.type === "computer" ? metadata.pendingSafetyChecks : [];
+}
+
+function approvalPromptClass(resolved: ResolvedApproval): ApprovalPromptClass {
+	switch (resolved.source) {
+		case "mode":
+			return `mode_${resolved.tier}`;
+		case "user":
+			return "user_policy";
+		case "tool":
+			return "tool_policy";
+		case "restriction":
+			return "restricted_folder";
+		case undefined:
+			return "unknown";
+	}
 }
 
 function approvalArgs(params: unknown, context: AgentToolContext | undefined): unknown {
@@ -480,6 +496,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolCallId,
 					...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
 					approvalMode,
+					approvalClass: pendingSafetyChecks.length > 0 ? "provider_safety" : approvalPromptClass(resolved),
 				});
 			}
 

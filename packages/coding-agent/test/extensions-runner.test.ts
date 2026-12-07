@@ -1604,7 +1604,9 @@ describe("ExtensionRunner", () => {
 
 	describe("tool approval lifecycle", () => {
 		const approvalEvents = ext(`
-			pi.on("tool_approval_requested", e => { globalThis.__rec.push({ type: e.type, reason: e.reason, sessionId: e.sessionId }); });
+			pi.on("tool_approval_requested", e => {
+				globalThis.__rec.push({ type: e.type, reason: e.reason, sessionId: e.sessionId, approvalClass: e.approvalClass });
+			});
 			pi.on("tool_approval_resolved", e => {
 				globalThis.__rec.push({ type: e.type, approved: e.approved, reason: e.reason, sessionId: e.sessionId });
 			});`);
@@ -1621,7 +1623,7 @@ describe("ExtensionRunner", () => {
 			await exec(approvalTool, runner, {}, toolContext());
 
 			expect(rec).toMatchObject([
-				{ type: "tool_approval_requested" },
+				{ type: "tool_approval_requested", approvalClass: "mode_exec" },
 				{ type: "ui_select" },
 				{ type: "tool_approval_resolved", approved: true },
 			]);
@@ -1631,6 +1633,60 @@ describe("ExtensionRunner", () => {
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
 				undefined,
 			);
+		});
+
+		it.each([
+			[
+				"mode_read",
+				{ ...approvalTool, approval: "read", approvalCacheTargets: () => ["approval-event-fixture"] },
+				{ "tools.approvalMode": "always-ask-cached" },
+			],
+			["mode_write", { ...approvalTool, approval: "write" }, {}],
+			["user_policy", approvalTool, { "tools.approval": { dangerous_tool: "prompt" } }],
+			["tool_policy", { ...approvalTool, approval: () => ({ tier: "exec", override: true }) as const }, {}],
+		] as const)("classifies prompts as %s from the resolved decision", async (approvalClass, tool, settings) => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			init(runner, { ui: uiWith(runner, { approve: async () => "once" }) });
+			const context = toolContext("always-ask", {
+				settings: Settings.isolated({ "tools.approvalMode": "always-ask", ...settings }),
+			});
+			await exec(tool, runner, {}, context);
+			expect(rec[0]).toMatchObject({ type: "tool_approval_requested", approvalClass });
+		});
+
+		it("reports the restricted-folder policy ahead of a per-tool policy", async () => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			selectWith(runner, async () => "Approve");
+			const context = toolContext("yolo", {
+				settings: Settings.isolated({
+					"tools.approvalMode": "yolo",
+					"tools.approval": { dangerous_tool: "prompt" },
+					"tools.restrictedFolders": [runner.cwd],
+				}),
+			});
+			await exec(approvalTool, runner, {}, context);
+			expect(rec[0]).toMatchObject({ type: "tool_approval_requested", approvalClass: "restricted_folder" });
+		});
+
+		it("reports provider safety even when the approval mode allows the call", async () => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			selectWith(runner, async () => "Approve");
+			const context = toolContext("yolo", {
+				toolCall: {
+					batchId: "safety-batch",
+					index: 0,
+					total: 1,
+					toolCalls: [],
+					providerMetadata: {
+						type: "computer",
+						providerItemId: "computer-call",
+						actions: [],
+						pendingSafetyChecks: [{ id: "safety-check" }],
+					},
+				},
+			});
+			await exec(approvalTool, runner, {}, context);
+			expect(rec[0]).toMatchObject({ type: "tool_approval_requested", approvalClass: "provider_safety" });
 		});
 
 		it.each([
@@ -1656,7 +1712,7 @@ describe("ExtensionRunner", () => {
 			await expect(exec(approvalTool, runner, {}, context)).rejects.toThrow(thrown);
 			const sessionId = select ? sessionManager.getSessionId() : "";
 			expect(rec).toEqual([
-				{ type: "tool_approval_requested", reason: undefined, sessionId },
+				{ type: "tool_approval_requested", reason: undefined, sessionId, approvalClass: "mode_exec" },
 				{ type: "tool_approval_resolved", approved: false, reason, sessionId },
 			]);
 		});

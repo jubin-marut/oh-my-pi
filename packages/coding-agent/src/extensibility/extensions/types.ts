@@ -1496,6 +1496,17 @@ export interface InputEvent {
 // Tool Events
 // ============================================================================
 
+/** Bounded classification of a native prompt, independent of tool input and reason text. */
+export type ApprovalPromptClass =
+	| "mode_read"
+	| "mode_write"
+	| "mode_exec"
+	| "user_policy"
+	| "tool_policy"
+	| "restricted_folder"
+	| "provider_safety"
+	| "unknown";
+
 export interface ToolApprovalRequestedEvent {
 	type: "tool_approval_requested";
 	sessionId: string;
@@ -1503,6 +1514,7 @@ export interface ToolApprovalRequestedEvent {
 	toolName: string;
 	reason?: string;
 	approvalMode: ApprovalMode;
+	approvalClass?: ApprovalPromptClass;
 }
 
 export interface ToolApprovalResolvedEvent {
