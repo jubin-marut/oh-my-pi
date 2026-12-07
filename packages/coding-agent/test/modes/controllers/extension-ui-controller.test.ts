@@ -685,6 +685,15 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.approvalSlot()).toBe(false);
 	});
 
+	it("rejects tools.approvalTimeout values that would round to no deadline or overflow the timer", () => {
+		for (const value of ["60", -1, 0.0004, 2_147_484, 3_000_000, Number.POSITIVE_INFINITY]) {
+			expect(() => Settings.isolated({ "tools.approvalTimeout": value })).toThrow("Invalid tools.approvalTimeout");
+		}
+		for (const value of [0, 0.001, 0.02, 60, 2_147_483]) {
+			expect(cfgToolsApprovalTimeout.get(Settings.isolated({ "tools.approvalTimeout": value }))).toBe(value);
+		}
+	});
+
 	it("throws ToolApprovalTimeoutError with agent attribution and steers Inbox by default when tools.approvalTimeout expires", async () => {
 		const h = makeHarness();
 		const steerCalls: Array<{ text: string; attribution?: string }> = [];

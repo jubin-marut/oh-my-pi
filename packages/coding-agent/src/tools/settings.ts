@@ -487,10 +487,24 @@ export const cfgToolsApprovalMode = register({
 	},
 });
 
+/** Largest delay a JS timer accepts (2^31 - 1 ms); longer ones fire immediately. */
+const APPROVAL_TIMEOUT_MAX_MS = 2_147_483_647;
+
 export const cfgToolsApprovalTimeout = register({
 	id: "tools.approvalTimeout",
 	type: "number",
 	default: 0,
+	// 0 = no deadline. A positive value must round to 1..2^31-1 ms: smaller rounds to 0 (silently no
+	// deadline) and larger overflows setTimeout into an immediate denial.
+	validate: raw => {
+		if (raw === undefined || raw === null || raw === 0) return;
+		const ms = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.round(raw * 1000) : Number.NaN;
+		if (!(ms >= 1 && ms <= APPROVAL_TIMEOUT_MAX_MS)) {
+			throw new Error(
+				`Invalid tools.approvalTimeout: expected 0 (no deadline) or seconds from 0.001 to ${APPROVAL_TIMEOUT_MAX_MS / 1000}, got ${Bun.inspect(raw)}.`,
+			);
+		}
+	},
 	ui: {
 		tab: "interaction",
 		group: "Approvals",
