@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter.
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes

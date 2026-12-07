@@ -1035,6 +1035,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const semantic = evaluateBashApprovalViaPdp({
 			command,
 			analysis,
+			dialect: dialect ?? undefined,
 			allowedEnvVars: effectiveEnvVars,
 			cwd: this.session.cwd,
 			searchPath,

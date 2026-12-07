@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ApprovalSimpleCommand, BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
+import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
 import { githubMutationApproval } from "./bash-approval-github-guard";
 import type { BashCliPolicies } from "../exec/settings";
 import { evaluateBashCliPolicies } from "./bash-cli-policy";
@@ -30,6 +30,7 @@ interface GitApprovalCommand {
 export interface SemanticBashGuardInput {
 	command: string;
 	analysis: BashApprovalAnalysis | null;
+	dialect?: "bash" | "zsh";
 	allowedEnvVars: readonly string[];
 	cwd?: string;
 	searchPath?: string;
@@ -603,10 +604,155 @@ export function stripHeredocBodies(command: string): string | undefined {
 	return open.length === 0 ? kept.join("\n") : undefined;
 }
 
+const SIMPLE_VAR_REF = /^"?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"?$/u;
+const GREP_SWITCHES = /^[EFGPabchiHILlnoqsvwxyzZ]+$/u;
+const GREP_LONG_SWITCHES = /^--(?:extended-regexp|fixed-strings|basic-regexp|perl-regexp|ignore-case|invert-match|word-regexp|line-regexp|count|quiet|silent|only-matching|line-number|no-filename|with-filename|text|color(?:=.*)?|colour(?:=.*)?)$/u;
+
+function isStdinGrep(argv: readonly string[]): boolean {
+	let hasPattern = false;
+	let options = true;
+	for (let i = 1; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (options && arg === "--") {
+			options = false;
+		} else if (options && arg.startsWith("--regexp=")) {
+			hasPattern = true;
+		} else if (options && (arg === "--regexp" || /^-[EFGPabchiHILlnoqsvwxyzZ]*e/u.test(arg))) {
+			if ((arg === "--regexp" || arg.indexOf("e") === arg.length - 1) && ++i === argv.length) return false;
+			hasPattern = true;
+		} else if (options && /^-[EFGPabchiHILlnoqsvwxyzZ]*[ABCm]\d*$/u.test(arg)) {
+			if (!/\d$/u.test(arg) && !/^\d+$/u.test(argv[++i] ?? "")) return false;
+		} else if (options && arg.startsWith("-") && arg !== "-") {
+			if (
+				!(arg.startsWith("--") ? GREP_LONG_SWITCHES.test(arg) : GREP_SWITCHES.test(arg.slice(1))) &&
+				!/^--(?:after-context|before-context|context|max-count)=\d+$/u.test(arg)
+			) {
+				return false;
+			}
+		} else {
+			// Options after a positional pattern could change it into a file operand.
+			return !hasPattern && i === argv.length - 1;
+		}
+	}
+	return hasPattern;
+}
+
+function hasFilterOption(argv: readonly string[], short: RegExp, long: readonly string[]): boolean {
+	for (let i = 1; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg.startsWith("--") && arg !== "--") {
+			const equals = arg.indexOf("=");
+			const name = arg.slice(2, equals === -1 ? undefined : equals);
+			if (long.some(option => option.startsWith(name))) return true;
+		} else if (arg.startsWith("-") && short.test(arg.slice(1))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function isPureOutputFilter(argv: readonly string[]): boolean {
+	switch (argv[0]) {
+		case "head":
+		case "tail":
+			return !hasFilterOption(argv, /^[a-z0-9]*f/iu, ["follow"]);
+		case "grep":
+		case "egrep":
+		case "fgrep":
+			return isStdinGrep(argv);
+		case "sort":
+			return !hasFilterOption(argv, /o/u, ["output", "compress-program"]);
+		case "uniq": {
+			let options = true;
+			for (let i = 1; i < argv.length; i++) {
+				const arg = argv[i]!;
+				if (options && arg === "--") {
+					options = false;
+				} else if (options && /^(?:-[fsw]|--skip-fields|--skip-chars|--check-chars)$/u.test(arg)) {
+					if (!/^\d+$/u.test(argv[++i] ?? "")) return false;
+				} else if (!options || !arg.startsWith("-") || arg === "-") {
+					return i === argv.length - 1;
+				}
+			}
+			return true;
+		}
+		case "cat":
+			return argv.length === 1;
+		case "wc":
+		case "cut":
+		case "tr":
+			return true;
+		default:
+			return false;
+	}
+}
+
+/**
+ * Use the lexer only to split plain pipes and elide literal fd duplications.
+ * Require native simple-command analysis for every resulting stage.
+ */
+function parseOutputFilterPipeline(
+	text: string,
+	directory: string | undefined,
+	{ dialect, searchPath }: Pick<SemanticBashGuardInput, "dialect" | "searchPath">,
+): ApprovalSimpleCommand[] | undefined {
+	if (!text.includes("|")) return undefined;
+	const tokens = lexShellCommand(text);
+	const stages: ApprovalSimpleCommand[] = [];
+	let stageText = "";
+	const finishStage = () => {
+		const parsed = analyzeBashApproval(stageText, dialect);
+		const simple = parsed.single;
+		if (!simple?.argv.length || parsed.hasComment || parsed.hasControlChars) return false;
+		if (stages.length === 0) {
+			// Only simple variable references can be resolved by the same logic as an && clause.
+			for (const token of lexShellCommand(stageText)) {
+				if (token.kind === "word" && rawWordIsDynamic(token.raw) && !SIMPLE_VAR_REF.test(token.raw)) return false;
+			}
+		} else if (
+			!simple.strictlyLiteral ||
+			simple.assignNames.length > 0 ||
+			!isPureOutputFilter(simple.argv) ||
+			!resolveTrustedApprovalExecutable(simple.argv[0]!, searchPath, directory)
+		) {
+			return false;
+		}
+		stages.push(simple);
+		stageText = "";
+		return true;
+	};
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i]!;
+		if (token.kind === "separator") {
+			if (token.raw.trim() === "|") {
+				if (!finishStage()) return undefined;
+				continue;
+			}
+			if (token.raw.trim() !== "") return undefined;
+		} else if (/^\d*[<>]$/u.test(token.raw)) {
+			const operator = tokens[i + 1];
+			const target = tokens[i + 2];
+			if (
+				operator?.kind === "separator" &&
+				/^&[ \t]*$/u.test(operator.raw) &&
+				target?.kind === "word" &&
+				/^\d+$/u.test(target.raw)
+			) {
+				stageText += " ";
+				i += 2;
+				continue;
+			}
+		}
+		stageText += token.raw;
+	}
+	return stages.length > 0 && finishStage() ? stages : undefined;
+}
+
 export function extractCommandUnits(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
 	initialDir: ApprovalDirectory,
+	options: Pick<SemanticBashGuardInput, "dialect" | "searchPath"> = {},
 ): { units: CommandUnit[]; sawNonLiteralChain: boolean } {
 	const units: CommandUnit[] = [];
 	if (analysis?.valid && analysis.single && !analysis.hasComment) {
@@ -621,14 +767,25 @@ export function extractCommandUnits(
 		});
 		return { units, sawNonLiteralChain: false };
 	}
-	const SIMPLE_VAR_REF = /^"?\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"?$/u;
-	if (analysis?.valid && analysis.andChain && !analysis.hasComment) {
+	// Native analysis exposes && clauses, but not an andChain for a standalone pipeline.
+	const standalone =
+		analysis?.valid && !analysis.andChain && !analysis.hasComment && !analysis.hasControlChars &&
+		!analysis.restrictionIncomplete
+			? parseOutputFilterPipeline(command, initialDir.directory, options)
+			: undefined;
+	const clauses =
+		analysis?.andChain ??
+		(standalone ? [{ text: command, simple: null, stageCommands: [], syntacticallyStateful: false }] : undefined);
+	if (analysis?.valid && clauses && !analysis.hasComment) {
 		let dir = initialDir;
 		let sawNonLiteralChain = false;
 		const literalVars = new Map<string, string>();
-		for (const clause of analysis.andChain) {
-			if (clause.simple) {
-				const simple = clause.simple;
+		for (const clause of clauses) {
+			const pipeline = clause.simple
+				? undefined
+				: (standalone ?? parseOutputFilterPipeline(clause.text, dir.directory, options));
+			const simple = clause.simple ?? pipeline?.[0];
+			if (simple) {
 				if (simple.argv.length === 0) {
 					for (const tok of lexShellCommand(clause.text)) {
 						if (tok.kind !== "word") continue;
@@ -648,7 +805,7 @@ export function extractCommandUnits(
 				let unknown = detectUnknownArgvIndices(simple);
 				let argv = simple.argv;
 				if (unknown.length > 0 && literalVars.size > 0) {
-					const rawWords = lexShellCommand(clause.text).filter(t => t.kind === "word");
+					const rawWords = lexShellCommand(simple.text).filter(t => t.kind === "word");
 					const resolvedArgv = [...simple.argv];
 					const remainingUnknown: number[] = [];
 					for (const idx of unknown) {
@@ -673,7 +830,19 @@ export function extractCommandUnits(
 					strictlyLiteral,
 					directory: dir,
 				});
-				if (argv[0] === "cd") {
+				if (pipeline) {
+					for (let i = 1; i < pipeline.length; i++) {
+						const stage = pipeline[i]!;
+						units.push({
+							text: clause.text,
+							argv: stage.argv,
+							assignNames: stage.assignNames,
+							unknown: [],
+							strictlyLiteral: false,
+							directory: dir,
+						});
+					}
+				} else if (argv[0] === "cd") {
 					if (strictlyLiteral && argv.length === 2) {
 						dir = advanceApprovalDirectory(dir, argv[1]!);
 					} else {
@@ -840,7 +1009,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	const effectiveCwd = cwd ?? process.cwd();
 	const enforceOnUnmatched = cwd !== undefined || input.baseKind === "allow";
 	const initialDir: ApprovalDirectory = { directory: effectiveCwd, sawSymlink: false, uncertain: false };
-	const { units, sawNonLiteralChain } = extractCommandUnits(command, analysis, initialDir);
+	const { units, sawNonLiteralChain } = extractCommandUnits(command, analysis, initialDir, input);
 	const cliVerdict = evaluateBashCliPolicies(units, input.cliPolicies);
 	if (cliVerdict.kind === "deny" || cliVerdict.kind === "prompt") {
 		return cliVerdict;
