@@ -1677,6 +1677,30 @@ describe("ExtensionRunner", () => {
 			);
 		});
 
+		it("shows toolCall.intent in the approval prompt without an i argument", async () => {
+			const runner = bareRunner();
+			const approve = vi.fn(async (_prompt: { full: string; compact: string }) => "once" as const);
+			init(runner, { ui: uiWith(runner, { approve }) });
+			await exec(
+				approvalTool,
+				runner,
+				{},
+				toolContext("always-ask", {
+					toolCall: {
+						batchId: "intent-batch",
+						index: 0,
+						total: 1,
+						toolCalls: [],
+						intent: "Apply the fix\nScope: staging\nRisk: reversible",
+					},
+				}),
+			);
+			const prompt = approve.mock.calls[0]![0];
+			const explanation = "Intent: Apply the fix\n  Scope: staging\n  Risk: reversible";
+			expect(prompt.full).toContain(explanation);
+			expect(prompt.compact).toContain(explanation);
+		});
+
 		it.each([
 			["denied", async (): Promise<string> => "Deny", "Tool call denied by user: dangerous_tool", "denied by user"],
 			[

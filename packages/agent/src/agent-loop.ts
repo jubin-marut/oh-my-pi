@@ -3831,6 +3831,7 @@ async function executeToolCalls(
 					index,
 					total: toolCalls.length,
 					toolCalls: toolCallInfos,
+					intent: toolCall.intent,
 					earlierSettled: matches => earlierSettled(index, matches),
 					steeringSignal: steeringSoftController.signal,
 					providerMetadata: toolCall.providerMetadata,
