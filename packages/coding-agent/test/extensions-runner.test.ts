@@ -1755,7 +1755,7 @@ describe("ExtensionRunner", () => {
 				`hf_${"FAKE".repeat(8)}`,
 				`SG.${"F".repeat(22)}.${"A".repeat(43)}`,
 				`eyJ${"FAKE".repeat(3)}.eyJ${"FAKE".repeat(3)}.${"FAKE".repeat(3)}`,
-				`Bearer ${"FAKE".repeat(6)}`,
+				...[" ", "  ", "     ", "\t"].map(gap => `Bearer${gap}${"FAKE".repeat(6)}`),
 			];
 			fs.writeFileSync(
 				path.join(cwd, ".omp", "secrets.yml"),
@@ -1775,6 +1775,7 @@ describe("ExtensionRunner", () => {
 			});
 			try {
 				for (const credential of credentials) {
+					const secretValue = credential.startsWith("Bearer") ? credential.slice("Bearer".length).trimStart() : credential;
 					await exec(
 						approvalTool,
 						runner,
@@ -1791,7 +1792,7 @@ describe("ExtensionRunner", () => {
 					);
 					const prompt = approve.mock.calls.at(-1)![0];
 					for (const text of [prompt.full, prompt.compact]) {
-						expect(text.includes(credential), "built-in credential stays private").toBe(false);
+						expect(text.includes(secretValue), "built-in credential stays private").toBe(false);
 						expect(text.includes("OBVIOUSLY_FAKE_KEY_MATERIAL_1234"), "PEM body stays private").toBe(false);
 						expect(text.includes(literal), "configured literals follow the session setting").toBe(!enabled);
 						expect(text).toContain(enabled ? "[configured-secret]" : literal);

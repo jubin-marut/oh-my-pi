@@ -95,9 +95,9 @@ export const CREDENTIAL_PATTERNS: readonly CredentialPattern[] = [
 	},
 	{
 		name: "BearerToken",
-		source: `(?<=\\bBearer )[A-Za-z0-9._~+/=-]{20,}${E}`,
+		source: `(?<=\\bBearer\\s+)[A-Za-z0-9._~+/=-]{20,}${E}`,
 		flags: "i",
-		literalPrefixes: ["Bearer "],
+		literalPrefixes: ["Bearer"],
 	},
 	{ name: "PrivateKey", source: PEM_PRIVATE_KEY_SOURCE, literalPrefixes: ["-----BEGIN "] },
 ];

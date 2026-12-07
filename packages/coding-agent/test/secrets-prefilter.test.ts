@@ -40,7 +40,7 @@ const TOKENS: Record<string, string[]> = {
 	HuggingFaceToken: [`hf_${"h".repeat(30)}`],
 	SendGridKey: [`SG.${"i".repeat(22)}.${"j".repeat(43)}`],
 	JWT: [`eyJ${"k".repeat(10)}.eyJ${"l".repeat(10)}.${"m".repeat(10)}`],
-	BearerToken: [`Bearer ${"n".repeat(24)}`, `BEARER ${"o".repeat(24)}`, `bearer ${"p".repeat(24)}`],
+	BearerToken: [`Bearer ${"n".repeat(24)}`, `BEARER  ${"o".repeat(24)}`, `bearer\t${"p".repeat(24)}`],
 	PrivateKey: [
 		`${"-".repeat(5)}BEGIN PRIVATE KEY${"-".repeat(5)}\nMIIB\n${"-".repeat(5)}END PRIVATE KEY${"-".repeat(5)}`,
 	],
