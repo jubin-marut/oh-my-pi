@@ -626,7 +626,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					requestApproval(uiContext, this.tool, privateApproval ? observableArgs : resolvedArgs, {
 						reason: approvalCheck.reason,
 						intent: context?.toolCall?.intent,
-						sanitizeText: secrets?.sanitizeText,
+						sanitizeText: secrets?.sanitizeText ?? this.runner.approvalTextSanitizer,
 						appendix: safetyAppendix,
 						sessionSubject: sessionScope?.subject,
 						grants: cacheTargets,

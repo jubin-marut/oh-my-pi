@@ -346,3 +346,16 @@ export function wrapChars(text: string, width: number): string[] {
 	}
 	return rows;
 }
+
+/**
+ * `content` wrapped beside `prefix`: the first row starts with `prefix`, the
+ * others with `continuation` (default: blank cells as wide as `prefix`).
+ * Content gets the width the prefix leaves (at least one cell).
+ */
+export function wrapBeside(prefix: string, content: string, width: number, continuation?: string): string[] {
+	const prefixWidth = visibleWidth(prefix);
+	const next = continuation ?? spaces(prefixWidth);
+	const rows = wrap(content, Math.max(1, width - Math.max(prefixWidth, visibleWidth(next))));
+	if (rows.length === 0) return [prefix];
+	return rows.map((row, index) => `${index === 0 ? prefix : next}${row}`);
+}

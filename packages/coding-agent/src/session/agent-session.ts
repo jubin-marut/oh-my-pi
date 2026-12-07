@@ -3177,6 +3177,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.settings.getAgentDir(),
 				config.obfuscator,
 			);
+		if (this.#extensionRunner) {
+			const secrets = this.#secrets;
+			this.#extensionRunner.approvalTextSanitizer = text => secrets.obfuscator?.obfuscate(text) ?? text;
+		}
 		const providerBoundaryHost: SessionProviderBoundaryHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,

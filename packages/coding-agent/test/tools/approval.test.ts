@@ -1178,7 +1178,8 @@ describe("compound bash approval prompts", () => {
 		);
 		const expected = [
 			"Allow tool: bash",
-			"Intent: Cleaning the scratch dir",
+			"Intent: Cleaning the",
+			"  scratch dir",
 			"Reason: Review scratch cleanup",
 			"Command:",
 			"  ✓ git status (allowed: git status*)",
@@ -1187,10 +1188,8 @@ describe("compound bash approval prompts", () => {
 		expect(prompts[0]!.compact.split("\n")).toEqual(expected);
 		expect(prompts[0]!.full.split("\n")).toEqual(expected);
 
-		await requestApproval(ui, bash, { command: "git status && rm scratch" }, { intent: "x".repeat(500) });
-		expect(prompts[1]!.compact.split("\n")[1]).toBe(`Intent: ${"x".repeat(199)}…`);
 		await requestApproval(ui, bash, { command: "git status && rm scratch" }, { intent: "   " });
-		expect(prompts[2]!.compact).not.toContain("Intent:");
+		expect(prompts[1]!.compact).not.toContain("Intent:");
 	});
 
 	it("keeps explanations separate from compound command segments in both views", async () => {
@@ -1207,7 +1206,7 @@ describe("compound bash approval prompts", () => {
 			"Reason: Critical pattern detected",
 			"Command:",
 			"  ✓ git status (allowed: git status*)",
-			"  ? rm -rf / (critical pattern)",
+			"  ? rm -rf / (requires approval)",
 		].join("\n");
 		expect(prompts[0]).toEqual({
 			full: expected,

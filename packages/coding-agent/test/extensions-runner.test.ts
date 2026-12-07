@@ -1761,7 +1761,9 @@ describe("ExtensionRunner", () => {
 				path.join(cwd, ".omp", "secrets.yml"),
 				JSON.stringify([{ type: "plain", content: literal, mode: "replace", replacement: "[configured-secret]" }]),
 			);
-			const obfuscator = enabled ? await buildSecretObfuscator(cwd, agentDir, agentDir) : undefined;
+			const obfuscator = enabled
+				? await buildSecretObfuscator({ cwd, agentDir, keyDir: agentDir, includeScanner: true })
+				: undefined;
 			const runner = bareRunner();
 			const approve = vi.fn(async (_prompt: { full: string; compact: string }) => "once" as const);
 			init(runner, { ui: uiWith(runner, { approve }) });
