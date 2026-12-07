@@ -746,12 +746,25 @@ export function formatApprovalArguments(args: unknown, options?: { showEmpty?: b
 	return [`Arguments:\n${truncateForPrompt(formatted)}`];
 }
 
-/** The prompt's header rows: tool name, MCP origin, and the reason it asks. */
-function approvalHeader(tool: ApprovalSubject, reason?: string): string[] {
+/** Longest agent intent the prompt shows; intents are one-line summaries, not essays. */
+const APPROVAL_INTENT_MAX_CHARS = 200;
+
+/**
+ * The prompt's header rows: tool name, MCP origin, the agent's stated intent, and the reason it asks.
+ * The intent is the harness's `toolCall.intent` (the `i` field the agent loop strips from the arguments).
+ */
+function approvalHeader(tool: ApprovalSubject, reason?: string, intent?: string): string[] {
 	const lines = [`Allow tool: ${tool.name}`];
 
 	if (tool.name.startsWith("mcp__") && tool.approval === undefined) {
 		lines.push("Origin: MCP server tool");
+	}
+
+	const why = intent?.replace(/\s+/g, " ").trim();
+	if (why) {
+		lines.push(
+			`Intent: ${why.length > APPROVAL_INTENT_MAX_CHARS ? `${why.slice(0, APPROVAL_INTENT_MAX_CHARS - 1)}…` : why}`,
+		);
 	}
 
 	if (reason) {
@@ -762,19 +775,14 @@ function approvalHeader(tool: ApprovalSubject, reason?: string): string[] {
 
 /** The tool's own detail rows for `args` (command, path, content), blanks dropped. */
 function approvalDetails(tool: ApprovalSubject, args: unknown): string[] {
-	const intent =
-		args && typeof args === "object" && "i" in args && typeof (args as { i?: unknown }).i === "string"
-			? (args as { i: string }).i.trim()
-			: "";
-	const prefix = intent ? [`Intent: ${intent}`] : [];
 	const details = tool.formatApprovalDetails?.(args);
 	if (details !== undefined) {
-		return [...prefix, ...(typeof details === "string" ? [details] : details).filter(detail => detail.length > 0)];
+		return (typeof details === "string" ? [details] : details).filter(detail => detail.length > 0);
 	}
 	if (tool.name.startsWith("mcp__")) {
-		return [...prefix, ...formatApprovalArguments(args)];
+		return formatApprovalArguments(args);
 	}
-	return prefix;
+	return [];
 }
 
 /** Format the approval prompt body shown to the user: the header, then the tool's own details. */
@@ -913,6 +921,8 @@ export async function requestApproval(
 	args: unknown,
 	options: {
 		reason?: string;
+		/** The agent's stated intent for this call (`toolCall.intent`), shown above the reason. */
+		intent?: string;
 		appendix?: readonly string[];
 		sessionSubject?: string;
 		grants?: boolean;
@@ -920,8 +930,8 @@ export async function requestApproval(
 		signal?: AbortSignal;
 	} = {},
 ): Promise<ExtensionApprovalAnswer> {
-	const { reason, appendix = [], sessionSubject, sanitizeText, signal } = options;
-	const header = approvalHeader(tool, reason);
+	const { reason, intent, appendix = [], sessionSubject, sanitizeText, signal } = options;
+	const header = approvalHeader(tool, reason, intent);
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;

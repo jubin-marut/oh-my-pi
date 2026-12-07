@@ -972,6 +972,31 @@ describe("compound bash approval prompts", () => {
 		);
 	});
 
+	it("shows the agent's intent above the reason and keeps the compound command layout", async () => {
+		const { ui, prompts } = recordingUi();
+		await requestApproval(
+			ui,
+			bash,
+			{ command: "git status && rm -rf /" },
+			{ reason: "Critical pattern detected", intent: "Cleaning   the\nscratch dir" },
+		);
+		const expected = [
+			"Allow tool: bash",
+			"Intent: Cleaning the scratch dir",
+			"Reason: Critical pattern detected",
+			"Command:",
+			"  ✓ git status (allowed: git status*)",
+			"  ? rm -rf / (critical pattern)",
+		];
+		expect(prompts[0]!.compact.split("\n")).toEqual(expected);
+		expect(prompts[0]!.full.split("\n")).toEqual(expected);
+
+		await requestApproval(ui, bash, { command: "git status && rm -rf /" }, { intent: "x".repeat(500) });
+		expect(prompts[1]!.compact.split("\n")[1]).toBe(`Intent: ${"x".repeat(199)}…`);
+		await requestApproval(ui, bash, { command: "git status && rm -rf /" }, { intent: "   " });
+		expect(prompts[2]!.compact).not.toContain("Intent:");
+	});
+
 	it("keeps the command on one line with allowCompoundCommands disabled", () => {
 		const disabled = createBashTool(patterns(["git status*", "allow"]));
 		expect(formatApprovalPrompt(disabled, { command: "git status && bun test" })).toBe(
