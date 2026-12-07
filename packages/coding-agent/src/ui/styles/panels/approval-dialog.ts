@@ -23,6 +23,7 @@ interface ApprovalTerm {
 	readonly expandable: boolean;
 	readonly expanded: boolean;
 	readonly offset: number;
+	readonly detailLayout: { rows: number };
 }
 
 defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
@@ -40,6 +41,7 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	const layout = (width: number) => entries.flatMap(entry => (entry.wraps ? wrap(entry.text, width) : [entry.text]));
 	let lines = layout(inner);
 	if (lines.length > DETAIL_ROWS) lines = layout(inner - 1);
+	if (term.detailLayout) term.detailLayout.rows = lines.length;
 	const content: string[] = [];
 	if (lines.length === 0) content.push("");
 	else if (lines.length <= DETAIL_ROWS)

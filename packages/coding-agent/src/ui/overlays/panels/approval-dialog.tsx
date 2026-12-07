@@ -163,16 +163,26 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 	};
 	/** First details row the terminal shows (it clamps to the details). */
 	const offset = signal(0);
+	// The terminal painter measures wrapped rows; paging must reach their tail, not
+	// stop at the number of source lines (which can be much smaller).
+	const detailLayout = { rows: 0 };
 	const scrollBy = (by: ScrollRequest["by"]) => {
 		scroll.set({ by, n: untrack(scroll).n + 1 });
 		const page = DETAIL_ROWS - 1;
 		offset.set(
-			Math.max(0, Math.min(untrack(offset) + (by === "page-down" ? page : -page), details().length - DETAIL_ROWS)),
+			Math.max(
+				0,
+				Math.min(
+					untrack(offset) + (by === "page-down" ? page : -page),
+					Math.max(details().length, detailLayout.rows) - DETAIL_ROWS,
+				),
+			),
 		);
 	};
 	const toggle = () => {
 		if (!full) return;
 		expanded.set(!untrack(expanded));
+		detailLayout.rows = 0;
 		offset.set(0);
 	};
 	const details = (): string[] => (expanded() && full ? full : summary.slice(1));
@@ -208,6 +218,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				expandable: full !== undefined,
 				expanded: expanded(),
 				offset: offset(),
+				detailLayout,
 			})}
 			onKey={key => {
 				if (key.kind === "release") return false;
@@ -274,8 +285,11 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					<list key="details-scroll" max={{ lines: DETAIL_ROWS }}>
 						<col key="details" role="omp.approval.details" scroll={scroll}>
 							{() => {
-								const cut = !(expanded() && full);
+								let explanation = false;
 								return details().map((line, i) => {
+									if (line.startsWith("Intent: ")) explanation = true;
+									else if (!line.startsWith("  ")) explanation = false;
+									const cut = !(expanded() && full) && !explanation;
 									const spans = segmentSpans(line);
 									return spans ? (
 										<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} />

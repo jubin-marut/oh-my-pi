@@ -15,6 +15,7 @@ import {
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import * as natives from "@oh-my-pi/pi-natives";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { Settings } from "../../src/config/settings";
 import { EditTool } from "../../src/edit";
 import { MCPTool } from "../../src/mcp/tool-bridge";
@@ -929,6 +930,21 @@ describe("approval explanations", () => {
 		expect(explanation).toHaveLength(1_600);
 		expect(explanation.endsWith("… (more in chat)")).toBe(true);
 		expect(explanation.split("\n").every(row => row.length <= 160)).toBe(true);
+		expect(prompts[0]!.full).toBe(prompts[0]!.compact);
+	});
+
+	it.each(["界", "😀", "👩‍💻", "e\u0301"])("bounds %s by terminal cells without splitting graphemes", async glyph => {
+		const { ui, prompts } = recordingUi();
+		await requestApproval(ui, tool("test"), {}, { intent: glyph.repeat(2_000) });
+		const rows = prompts[0]!.compact.split("\n").slice(1);
+		expect(rows.every(row => visibleWidth(row) <= 160)).toBe(true);
+		expect(rows.reduce((total, row) => total + visibleWidth(row), rows.length - 1)).toBeLessThanOrEqual(1_600);
+		expect(rows.length).toBeLessThanOrEqual(20);
+		expect(rows.at(-1)!.endsWith("… (more in chat)")).toBe(true);
+		for (const row of rows) {
+			const content = row.replace(/^Intent: |^  /, "").replace(/… \(more in chat\)$/, "");
+			expect(content).toBe(glyph.repeat(content.length / glyph.length));
+		}
 		expect(prompts[0]!.full).toBe(prompts[0]!.compact);
 	});
 

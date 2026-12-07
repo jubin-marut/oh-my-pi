@@ -5,6 +5,7 @@ import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, Settings } from "../../../src/config/settings";
 import type {
@@ -20,6 +21,7 @@ import {
 	APPROVAL_TIMEOUT_INBOX_STEER,
 	APPROVAL_TIMEOUT_STOP_STEER,
 	ToolApprovalTimeoutError,
+	requestApproval,
 } from "../../../src/tools/approval";
 import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../../src/tools/settings";
 import { initTheme } from "../../../src/ui/theme/service";
@@ -36,7 +38,7 @@ import { attachTerminal, createInteractiveModeContext } from "../../helpers/inte
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
 
-function makeHarness() {
+function makeHarness(columns = 100) {
 	let uiContext: ExtensionUIContext | undefined;
 	// A real agent-core queue: approvals track and reorder its steering messages.
 	const agent = new Agent();
@@ -61,7 +63,7 @@ function makeHarness() {
 		},
 		addAutocompleteProvider: vi.fn(),
 	});
-	const term = attachTerminal(ctx);
+	const term = attachTerminal(ctx, { columns });
 	const controller = new ExtensionUiController(ctx);
 	const composer = ctx.composer;
 	const steer = (text: string) => agent.steer({ role: "user", content: text, timestamp: Date.now() });
@@ -563,6 +565,40 @@ describe("ExtensionUiController tool approval", () => {
 		now = 2_000;
 		return { h, pending };
 	}
+
+	it.each([
+		[60, "lines"],
+		[80, "lines"],
+		[60, "cells"],
+		[80, "cells"],
+	] as const)("renders a multiline approval at %i columns with the %s cap", async (columns, cap) => {
+		const h = makeHarness(columns);
+		const pending = requestApproval(
+			{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
+			{ name: "bash", approval: "exec", formatApprovalDetails: () => "Command: rm -rf scratch" },
+			{},
+			{
+				intent:
+					cap === "lines"
+						? `TL;DR: ${"Review 界 😀 e\u0301 safely before removing scratch files. ".repeat(4)}\nScope: scratch only\nRisk: reversible\n${"Extra context\n".repeat(25)}`
+						: `TL;DR: ${"Review 界 😀 e\u0301 safely before removing scratch files. ".repeat(4)}\nScope: scratch only\nRisk: reversible\n${"Extra context 界 😀 e\u0301 ".repeat(100)}`,
+			},
+		);
+		const first = h.screen().split("\n");
+		expect(first.every(row => visibleWidth(row) <= columns)).toBe(true);
+		expect(first.join("\n")).toContain("Intent: TL;DR:");
+		expect(first.map(row => row.slice(2, -3).trim()).join(" ")).toContain(
+			`Intent: TL;DR: ${"Review 界 😀 e\u0301 safely before removing scratch files. ".repeat(4).trim()}`,
+		);
+		for (let page = 0; page < 10; page++) h.press("pageDown");
+		const last = h.screen().split("\n");
+		expect(last.every(row => visibleWidth(row) <= columns)).toBe(true);
+		// The suffix may wrap between words; it must remain readable across rows.
+		expect(last.map(row => row.slice(2, -3).trim()).join(" ")).toContain("… (more in chat)");
+		h.press("escape");
+		expect(await pending).toBe("deny");
+		h.term.dispose();
+	});
 
 	it("lists the choices over the live composer: the arrows and Enter take the session approval", async () => {
 		const { h, pending } = approving({ session: "Approve bash for this session" });

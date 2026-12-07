@@ -6,6 +6,8 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
+import { redactSensitiveCredentials, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import { sliceCells, visibleWidth, wrapBeside } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
@@ -748,36 +750,42 @@ export function formatApprovalArguments(args: unknown, options?: { showEmpty?: b
 
 // Last 30d: 327,507 intents max/p95 216/80 chars (1/1 lines); 184 Inbox cards
 // max/p95 4,718/2,959 chars (40/25 lines). Cards exceed the ceiling, so use its
-// full 1,600 display chars / 20 lines; wrap at 160 columns to keep them readable.
-const APPROVAL_INTENT_MAX_CHARS = 1_600;
+// full 1,600 display cells / 20 lines; wrap at 160 cells to keep them readable.
+const APPROVAL_INTENT_MAX_CELLS = 1_600;
 const APPROVAL_INTENT_MAX_LINES = 20;
 const APPROVAL_INTENT_LINE_WIDTH = 160;
 
 /** Keep the agent's explanation out of the tool-detail summary in both prompt views. */
-function approvalIntent(intent: string | undefined): string[] {
-	if (!intent?.trim()) return [];
+function approvalIntent(intent: string | undefined, sanitizeSecrets?: (text: string) => string): string[] {
+	if (intent === undefined) return [];
+	// Approval text is untrusted even without a session secret obfuscator. Scrub before
+	// wrapping so escapes cannot hide credentials or split a token across display rows.
+	const plain = sanitizeText(intent);
+	const scrubbed = sanitizeSecrets ? sanitizeText(sanitizeSecrets(plain)) : plain;
+	const clean = withCredentialRedaction(true, () => redactSensitiveCredentials(scrubbed));
+	if (!clean.trim()) return [];
 	const rows: string[] = [];
-	let chars = 0;
+	let cells = 0;
 	let cut = false;
-	for (const line of intent.split(/\r\n|\r|\n/)) {
-		let remaining = line.replace(/[ \t]+/g, " ").trim();
-		while (remaining) {
-			const prefix = rows.length === 0 ? "Intent: " : "  ";
-			const available = APPROVAL_INTENT_MAX_CHARS - chars - (rows.length > 0 ? 1 : 0) - prefix.length;
-			if (rows.length === APPROVAL_INTENT_MAX_LINES || available <= 0) {
+	for (const line of clean.split("\n")) {
+		const normalized = line.replace(/[ \t]+/g, " ").trim();
+		if (!normalized) continue;
+		const prefix = rows.length === 0 ? "Intent: " : "  ";
+		for (const row of wrapBeside(prefix, normalized, APPROVAL_INTENT_LINE_WIDTH, "  ")) {
+			const separator = rows.length > 0 ? 1 : 0;
+			const available = APPROVAL_INTENT_MAX_CELLS - cells - separator;
+			if (rows.length === APPROVAL_INTENT_MAX_LINES || available <= 2) {
 				cut = true;
 				break;
 			}
-			const width = Math.min(APPROVAL_INTENT_LINE_WIDTH - prefix.length, available);
-			let end = remaining.length;
-			if (end > width) {
-				const space = remaining.lastIndexOf(" ", width);
-				end = space > 0 ? space : width;
+			const width = visibleWidth(row);
+			const shown = width > available ? sliceCells(row, 0, available).text : row;
+			cells += visibleWidth(shown) + separator;
+			rows.push(shown);
+			if (width > available) {
+				cut = true;
+				break;
 			}
-			const row = prefix + remaining.slice(0, end);
-			chars += row.length + (rows.length > 0 ? 1 : 0);
-			rows.push(row);
-			remaining = remaining.slice(end).trimStart();
 		}
 		if (cut) break;
 	}
@@ -786,16 +794,17 @@ function approvalIntent(intent: string | undefined): string[] {
 		while (rows.length > 0) {
 			const last = rows.length - 1;
 			const row = rows[last]!;
+			const rowWidth = visibleWidth(row);
 			const remove = Math.max(
 				0,
-				chars + suffix.length - APPROVAL_INTENT_MAX_CHARS,
-				row.length + suffix.length - APPROVAL_INTENT_LINE_WIDTH,
+				cells + visibleWidth(suffix) - APPROVAL_INTENT_MAX_CELLS,
+				rowWidth + visibleWidth(suffix) - APPROVAL_INTENT_LINE_WIDTH,
 			);
-			if (remove <= row.length - (last === 0 ? 8 : 2)) {
-				rows[last] = row.slice(0, row.length - remove).trimEnd() + suffix;
+			if (remove <= rowWidth - (last === 0 ? 8 : 2)) {
+				rows[last] = sliceCells(row, 0, rowWidth - remove).text.trimEnd() + suffix;
 				break;
 			}
-			chars -= row.length + (last > 0 ? 1 : 0);
+			cells -= rowWidth + (last > 0 ? 1 : 0);
 			rows.pop();
 		}
 	}
@@ -803,13 +812,18 @@ function approvalIntent(intent: string | undefined): string[] {
 }
 
 /** The tool, origin, agent's explanation (`toolCall.intent`), then the approval reason. */
-function approvalHeader(tool: ApprovalSubject, reason?: string, intent?: string): string[] {
+function approvalHeader(
+	tool: ApprovalSubject,
+	reason?: string,
+	intent?: string,
+	sanitizeSecrets?: (text: string) => string,
+): string[] {
 	const lines = [`Allow tool: ${tool.name}`];
 
 	if (tool.name.startsWith("mcp__") && tool.approval === undefined) {
 		lines.push("Origin: MCP server tool");
 	}
-	lines.push(...approvalIntent(intent));
+	lines.push(...approvalIntent(intent, sanitizeSecrets));
 
 	if (reason) {
 		lines.push(`Reason: ${reason}`);
@@ -975,7 +989,7 @@ export async function requestApproval(
 	} = {},
 ): Promise<ExtensionApprovalAnswer> {
 	const { reason, intent, appendix = [], sessionSubject, sanitizeText, signal } = options;
-	const header = approvalHeader(tool, reason, intent);
+	const header = approvalHeader(tool, reason, intent, sanitizeText);
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;
