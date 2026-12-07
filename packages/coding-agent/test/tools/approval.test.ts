@@ -25,7 +25,7 @@ import * as bashPdp from "../../src/tools/bash-approval-pdp-adapter";
 type ApprovalTool = Pick<AgentTool, "name" | "approval" | "formatApprovalDetails">;
 type Policy = "allow" | "prompt" | "deny";
 type Overrides = Record<string, unknown>;
-type ApprovalPrompt = { full: string; compact: string };
+type ApprovalPrompt = { full: string; compact: string; explanation?: { start: number; count: number } };
 
 function tool(
 	name: string,
@@ -977,7 +977,7 @@ describe("approval explanations", () => {
 			"  Risk: reversible",
 			"Reason: External effect",
 		].join("\n");
-		expect(prompts[0]).toEqual({ full: expected, compact: expected });
+		expect(prompts[0]).toEqual({ full: expected, compact: expected, explanation: { start: 2, count: 3 } });
 	});
 
 	it.each(["", " \t\n\r\n "])("omits a blank explanation %j", async intent => {
@@ -1041,7 +1041,7 @@ describe("approval explanations", () => {
 		const options = { intent: "Use sk-secret-token\nRisk: token exposure", sanitizeText };
 		await requestApproval(ui, tool("test"), {}, options);
 		const expected = "Allow tool: test\nIntent: Use [REDACTED]\n  Risk: token exposure";
-		expect(prompts[0]).toEqual({ full: expected, compact: expected });
+		expect(prompts[0]).toEqual({ full: expected, compact: expected, explanation: { start: 1, count: 2 } });
 		let selected = "";
 		await requestApproval(
 			{
@@ -1196,7 +1196,7 @@ describe("compound bash approval prompts", () => {
 			"  ✓ git status (allowed: git status*)",
 			"  ? rm -rf / (critical pattern)",
 		].join("\n");
-		expect(prompts[0]).toEqual({ full: expected, compact: expected });
+		expect(prompts[0]).toEqual({ full: expected, compact: expected, explanation: { start: 1, count: 3 } });
 	});
 
 	it("keeps the command on one line with allowCompoundCommands disabled", () => {

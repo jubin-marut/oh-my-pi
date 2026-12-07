@@ -33,35 +33,37 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	const inner = cx.width - 4;
 	const term = termOf<ApprovalTerm>(node);
 	const details = findNode(node, child => child.key() === "details");
-	let explanation = false;
 	const entries = (details?.children() ?? []).map((line: UiNode) => {
 		const props = propsOf<TspTextProps>(line);
-		if (props.text?.startsWith("Intent: ")) explanation = true;
-		else if (!props.text?.startsWith("  ")) explanation = false;
+		const explanationPrefix = termOf<{ explanationPrefix: string }>(line).explanationPrefix;
 		const text = props.spans ? styledText(theme, props.spans) : theme.fg("accent", props.text ?? "");
-		return { text, raw: props.text ?? "", wraps: props.truncate === undefined, explanation };
+		return { text, raw: props.text ?? "", wraps: props.truncate === undefined, explanationPrefix };
 	});
 	// Explanation paragraphs wrap once at the available terminal width. Their
 	// continuation indent is always two spaces; other detail layouts stay unchanged.
 	const layout = (width: number): string[] => {
 		const lines: string[] = [];
+		const detailRows = entries.reduce(
+			(total, entry) =>
+				total + (entry.explanationPrefix === undefined ? (entry.wraps ? wrap(entry.text, width).length : 1) : 0),
+			0,
+		);
+		const explanationBudget = term.expanded ? undefined : Math.max(0, DETAIL_ROWS - detailRows);
 		for (let i = 0; i < entries.length; i++) {
 			const entry = entries[i]!;
-			if (!entry.explanation) {
+			if (entry.explanationPrefix === undefined) {
 				lines.push(...(entry.wraps ? wrap(entry.text, width) : [entry.text]));
 				continue;
 			}
-			const paragraphs: string[] = [];
+			const wrapped: string[] = [];
 			do {
-				paragraphs.push(entries[i]!.raw);
+				const paragraph = entries[i]!;
+				const prefix = paragraph.explanationPrefix!;
+				wrapped.push(...wrapBeside(prefix, paragraph.raw.slice(prefix.length), width, "  "));
 				i++;
-			} while (i < entries.length && entries[i]!.explanation);
+			} while (i < entries.length && entries[i]!.explanationPrefix !== undefined);
 			i--;
-			const wrapped = paragraphs.flatMap(paragraph => {
-				const prefix = paragraph.startsWith("Intent: ") ? "Intent: " : "  ";
-				return wrapBeside(prefix, paragraph.slice(prefix.length), width, "  ");
-			});
-			lines.push(...capApprovalExplanation(wrapped, width).map(row => theme.fg("accent", row)));
+			lines.push(...capApprovalExplanation(wrapped, width, explanationBudget).map(row => theme.fg("accent", row)));
 		}
 		return lines;
 	};

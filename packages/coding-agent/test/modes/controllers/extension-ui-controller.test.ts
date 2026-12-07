@@ -575,9 +575,18 @@ describe("ExtensionUiController tool approval", () => {
 		const h = makeHarness(columns);
 		const pending = requestApproval(
 			{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
-			{ name: "bash", approval: "exec", formatApprovalDetails: () => "Command: rm -rf scratch" },
+			{
+				name: "bash",
+				approval: "exec",
+				formatApprovalDetails: () => [
+					"Command:",
+					"  ✓ git status (allowed: git status*)",
+					"  ? rm -rf scratch (requires approval)",
+				],
+			},
 			{},
 			{
+				reason: "Execution needs approval",
 				intent:
 					cap === "lines"
 						? `TL;DR: ${"Review 界 😀 e\u0301 safely before removing scratch files. ".repeat(4)}\nScope: scratch only\nRisk: reversible\n${"Extra context\n".repeat(25)}`
@@ -587,16 +596,17 @@ describe("ExtensionUiController tool approval", () => {
 		const first = h.screen().split("\n");
 		expect(first.every(row => visibleWidth(row) <= columns)).toBe(true);
 		expect(first.join("\n")).toContain("Intent: TL;DR:");
-		const explanationRows = first.slice(2, 10).map(row => row.slice(2, -3).trimEnd());
+		const explanationRows = first.slice(2, 6).map(row => row.slice(2, -3).trimEnd());
 		expect(explanationRows.slice(1).every(row => row.startsWith("  "))).toBe(true);
 		expect(explanationRows.some(row => row.trim() === "removing")).toBe(false);
-		expect(first.map(row => row.slice(2, -3).trim()).join(" ")).toContain(
-			`Intent: TL;DR: ${"Review 界 😀 e\u0301 safely before removing scratch files. ".repeat(4).trim()}`,
-		);
+		expect(first.join("\n")).toContain("… (more in chat)");
+		expect(first.join("\n")).toContain("Command:");
+		expect(first.join("\n")).toContain("? rm -rf scratch (requires approval)");
+		h.press("ctrl+o");
 		for (let page = 0; page < 10; page++) h.press("pageDown");
 		const last = h.screen().split("\n");
 		expect(last.every(row => visibleWidth(row) <= columns)).toBe(true);
-		expect(last.slice(2, 9).every(row => row.slice(2, -3).startsWith("  "))).toBe(true);
+		expect(last.slice(2, 6).every(row => row.slice(2, -3).startsWith("  "))).toBe(true);
 		// The suffix may wrap between words; it must remain readable across rows.
 		expect(last.map(row => row.slice(2, -3).trim()).join(" ")).toContain("… (more in chat)");
 		h.press("escape");

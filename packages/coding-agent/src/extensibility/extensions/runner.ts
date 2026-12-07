@@ -630,6 +630,8 @@ export interface ExtensionHostUIContext extends ExtensionUIContext {
 }
 
 export class ExtensionRunner {
+	/** Installed by the owning session; reads its live configured secret obfuscator. */
+	approvalTextSanitizer?: (text: string) => string;
 	#uiContext: ExtensionHostUIContext;
 	#ownedUi = new Map<string, ExtensionUIContext>();
 	#mode: ExtensionMode = "print";

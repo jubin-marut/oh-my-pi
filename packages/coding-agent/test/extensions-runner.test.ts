@@ -56,6 +56,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { buildSecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolApprovalResolvedData } from "@oh-my-pi/pi-coding-agent/session/tool-approval-records";
@@ -1726,6 +1728,59 @@ describe("ExtensionRunner", () => {
 				expect(text).not.toContain(fakeToken);
 				expect(text).not.toContain("FAKE_OSC_PAYLOAD");
 				expect(text).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+			}
+		});
+
+		it("uses the owning session's real configured secrets before exposing approval strings", async () => {
+			const cwd = tempDir.join("approval-secrets");
+			const agentDir = path.join(cwd, "agent");
+			fs.mkdirSync(path.join(cwd, ".omp"), { recursive: true });
+			fs.mkdirSync(agentDir, { recursive: true });
+			const literal = "OBVIOUSLY_FAKE_APPROVAL_LITERAL_7654321";
+			const slack = `xoxb-${"FAKE1234".repeat(5)}`;
+			const privateKey =
+				"-----BEGIN PRIVATE KEY-----\nTHIS_IS_OBVIOUSLY_FAKE_KEY_MATERIAL_1234\n-----END PRIVATE KEY-----";
+			fs.writeFileSync(
+				path.join(cwd, ".omp", "secrets.yml"),
+				JSON.stringify([{ type: "plain", content: literal, mode: "replace", replacement: "[configured-secret]" }]),
+			);
+			const obfuscator = await buildSecretObfuscator(cwd, agentDir, agentDir);
+			const runner = bareRunner();
+			const approve = vi.fn(async (_prompt: { full: string; compact: string }) => "once" as const);
+			init(runner, { ui: uiWith(runner, { approve }) });
+			const session = new AgentSession({
+				agent: new Agent(),
+				sessionManager,
+				modelRegistry,
+				extensionRunner: runner,
+				obfuscator,
+				settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			});
+			try {
+				await exec(
+					approvalTool,
+					runner,
+					{},
+					toolContext("always-ask", {
+						toolCall: {
+							batchId: "configured-secrets",
+							index: 0,
+							total: 1,
+							toolCalls: [],
+							intent: `Scope: ${literal}\nRisk: ${slack}\n${privateKey}`,
+						},
+					}),
+				);
+				const prompt = approve.mock.calls[0]![0];
+				for (const text of [prompt.full, prompt.compact]) {
+					for (const secret of [literal, slack, privateKey, "THIS_IS_OBVIOUSLY_FAKE_KEY_MATERIAL_1234"]) {
+						expect(text).not.toContain(secret);
+					}
+					expect(text).toContain("[configured-secret]");
+					expect(text).not.toContain("BEGIN PRIVATE KEY");
+				}
+			} finally {
+				await session.dispose();
 			}
 		});
 

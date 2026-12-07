@@ -755,14 +755,18 @@ const APPROVAL_INTENT_MAX_CELLS = 1_600;
 const APPROVAL_INTENT_MAX_LINES = 20;
 
 /** Bound explanation rows without imposing a wrap width on their eventual renderer. */
-export function capApprovalExplanation(input: Iterable<string>, lineWidth?: number): string[] {
+export function capApprovalExplanation(
+	input: Iterable<string>,
+	lineWidth?: number,
+	lineLimit = APPROVAL_INTENT_MAX_LINES,
+): string[] {
 	const rows: string[] = [];
 	let cells = 0;
 	let cut = false;
 	for (const row of input) {
 		const separator = rows.length > 0 ? 1 : 0;
 		const available = APPROVAL_INTENT_MAX_CELLS - cells - separator;
-		if (rows.length === APPROVAL_INTENT_MAX_LINES || available <= 2) {
+		if (rows.length === lineLimit || available <= 2) {
 			cut = true;
 			break;
 		}
@@ -820,18 +824,20 @@ function approvalHeader(
 	reason?: string,
 	intent?: string,
 	sanitizeSecrets?: (text: string) => string,
-): string[] {
+): { lines: string[]; explanation?: ExtensionApprovalPrompt["explanation"] } {
 	const lines = [`Allow tool: ${tool.name}`];
 
 	if (tool.name.startsWith("mcp__") && tool.approval === undefined) {
 		lines.push("Origin: MCP server tool");
 	}
-	lines.push(...capApprovalExplanation(approvalIntent(intent, sanitizeSecrets)));
+	const start = lines.length;
+	const explanation = capApprovalExplanation(approvalIntent(intent, sanitizeSecrets));
+	lines.push(...explanation);
 
 	if (reason) {
 		lines.push(`Reason: ${reason}`);
 	}
-	return lines;
+	return { lines, ...(explanation.length > 0 ? { explanation: { start, count: explanation.length } } : {}) };
 }
 
 /** The tool's own detail rows for `args` (command, path, content), blanks dropped. */
@@ -848,7 +854,7 @@ function approvalDetails(tool: ApprovalSubject, args: unknown): string[] {
 
 /** Format the approval prompt body shown to the user: the header, then the tool's own details. */
 export function formatApprovalPrompt(tool: ApprovalSubject, args: unknown, reason?: string): string {
-	return [...approvalHeader(tool, reason), ...approvalDetails(tool, args)].join("\n");
+	return [...approvalHeader(tool, reason).lines, ...approvalDetails(tool, args)].join("\n");
 }
 
 const COMPOUND_COMMAND_COMPACT_MAX_SEGMENTS = 6;
@@ -992,7 +998,7 @@ export async function requestApproval(
 	} = {},
 ): Promise<ExtensionApprovalAnswer> {
 	const { reason, intent, appendix = [], sessionSubject, sanitizeText, signal } = options;
-	const header = approvalHeader(tool, reason, intent, sanitizeText);
+	const { lines: header, explanation } = approvalHeader(tool, reason, intent, sanitizeText);
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;
@@ -1016,6 +1022,7 @@ export async function requestApproval(
 			{
 				full: sanitizeText?.(full) ?? full,
 				compact: sanitizeText?.(compact) ?? compact,
+				...(explanation ? { explanation } : {}),
 				...(session ? { session } : {}),
 				...(grants.length > 0 ? { grants } : {}),
 			},
