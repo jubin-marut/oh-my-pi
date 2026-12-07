@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock,
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
-import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
@@ -46,6 +46,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
+import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import {
 	deobfuscateToolArguments,
 	obfuscateToolArguments,
@@ -59,11 +60,14 @@ import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-ag
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { ToolApprovalTimeoutError } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { ApprovalGrants, approvalGrantKey, getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import type { ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { getProjectAgentDir, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 /** Extension source: `body` runs inside the default export with `pi` in scope. */
 const ext = (body: string) => `export default function(pi) {\n${body}\n}\n`;
@@ -1715,50 +1719,70 @@ describe("ExtensionRunner", () => {
 			expect(cancelled).toBe(1);
 		});
 
-		it("settles timeout denial, cancels preflight, writes no grants, and skips dispatch", async () => {
-			const { runner } = await setup({ "approval-events.ts": approvalEvents });
-			let cancelled = 0;
-			runner.setToolCallPreflight({ before: async () => undefined, cancel: () => cancelled++ });
-			const grantSessionSpy = vi.spyOn(runner, "grantSessionApproval");
-			const approve = vi.fn(async () => {
-				throw new ToolApprovalTimeoutError();
+		it("real controller timeout preserves typed denial, cancels preflight, records no grants, and never dispatches", async () => {
+			initTheme();
+			const settings = Settings.isolated({
+				"tools.approvalMode": "always-ask-cached",
+				"tools.approvalTimeout": 0.02,
 			});
-			init(runner, { ui: uiWith(runner, { approve }) });
-			let executeCalls = 0;
-			const spyTool: AgentTool = {
-				...approvalTool,
-				execute: async () => {
-					executeCalls++;
-					return { content: [{ type: "text", text: "ran" }], details: undefined };
+			vi.spyOn(settings, "getAgentDir").mockReturnValue(tempDir.path());
+			const { runner } = await setup({ "approval-events.ts": approvalEvents }, { settings });
+			const cancel = vi.fn();
+			runner.setToolCallPreflight({ before: async () => undefined, cancel });
+			const grantSessionSpy = vi.spyOn(runner, "grantSessionApproval");
+			const grants = getApprovalGrants(settings.getAgentDir(), sessionManager.getSessionId());
+			const recordGrant = vi.spyOn(ApprovalGrants.prototype, "record");
+			const agent = new Agent();
+			const ctx = createInteractiveModeContext({
+				settings,
+				sessionManager,
+				session: {
+					agent,
+					getQueuedMessages: () => ({ steering: [], followUp: [], liveSteered: 0 }),
+					steer: async () => {},
 				},
-			};
+				setToolUIContext: vi.fn(),
+				addAutocompleteProvider: vi.fn(),
+			});
+			const controller = new ExtensionUiController(ctx);
+			await controller.initHooksAndCustomTools();
+			init(runner, { ui: controller.getToolUIContext() });
+			const approve = vi.spyOn(controller, "showCollabAwareApproval");
+			const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "ran" }] }));
+			const target = "timeout-test://sensitive-action";
+			const spyTool: AgentTool = { ...approvalTool, approvalCacheTargets: () => [target], execute };
+			const context = toolContext("always-ask-cached", { settings });
 
-			await expect(
-				wrap(spyTool, runner).execute("call-timeout-1", {}, undefined, undefined, toolContext("always-ask-cached")),
-			).rejects.toThrow("Tool approval timed out");
-
-			expect(rec).toEqual([
-				expect.objectContaining({ type: "tool_approval_requested" }),
-				expect.objectContaining({
-					type: "tool_approval_resolved",
-					approved: false,
-					reason: "Tool approval timed out (tools.approvalTimeout).",
-				}),
+			for (const call of [1, 2]) {
+				const error = await wrap(spyTool, runner)
+					.execute(`call-timeout-${call}`, {}, undefined, undefined, context)
+					.catch(error => error);
+				expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
+				expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
+				expect(rec.slice((call - 1) * 2)).toEqual([
+					expect.objectContaining({ type: "tool_approval_requested" }),
+					expect.objectContaining({
+						type: "tool_approval_resolved",
+						approved: false,
+						reason: "Tool approval timed out (tools.approvalTimeout).",
+					}),
+				]);
+				expect(cancel).toHaveBeenCalledTimes(call);
+				expect(cancel).toHaveBeenLastCalledWith(`call-timeout-${call}`);
+				expect(approve).toHaveBeenCalledTimes(call);
+				expect(execute).not.toHaveBeenCalled();
+				expect(grantSessionSpy).not.toHaveBeenCalled();
+				expect(runner.hasSessionApproval("dangerous_tool:exec")).toBe(false);
+				expect(recordGrant).not.toHaveBeenCalled();
+				expect(grants.present([approvalGrantKey("exec", target)]).size).toBe(0);
+			}
+			expect(
+				sessionManager.getEntries().filter(entry => entry.type === "custom" && entry.customType === "tool_approval_resolved"),
+			).toMatchObject([
+				{ data: { approved: false, reason: "Tool approval timed out (tools.approvalTimeout)." } },
+				{ data: { approved: false, reason: "Tool approval timed out (tools.approvalTimeout)." } },
 			]);
-			expect(cancelled).toBe(1);
-			expect(executeCalls).toBe(0);
-			expect(grantSessionSpy).not.toHaveBeenCalled();
-			expect(runner.hasSessionApproval("dangerous_tool:exec")).toBe(false);
-			expect(approve).toHaveBeenCalledTimes(1);
-
-			// Under always-ask-cached (which reuses recorded grants), a follow-up call still prompts.
-			await expect(
-				wrap(spyTool, runner).execute("call-timeout-2", {}, undefined, undefined, toolContext("always-ask-cached")),
-			).rejects.toThrow("Tool approval timed out");
-			expect(grantSessionSpy).not.toHaveBeenCalled();
-			expect(approve).toHaveBeenCalledTimes(2);
-			expect(cancelled).toBe(2);
-			expect(executeCalls).toBe(0);
+			expect(ctx.shell.dock.slot("approval").occupied()).toBe(false);
 		});
 
 		it.each([

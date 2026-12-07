@@ -212,6 +212,7 @@ export class ExtensionUiController {
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
 	#timeoutRecoveryUsed = false;
+	#timeoutRecoveryUserMessage: AgentMessage | undefined;
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -705,14 +706,19 @@ export class ExtensionUiController {
 				}),
 			);
 			if (timedOut && !dialogOptions?.signal?.aborted && !steered.signal.aborted) {
-				if (!this.#timeoutRecoveryUsed) {
+				// Check delivered turns too: genuine input can arrive while no approval dialog is open.
+				const latestUserMessage = session.messages.findLast(
+					message => message.role === "user" && !message.synthetic && message.attribution !== "agent",
+				);
+				if (!this.#timeoutRecoveryUsed || latestUserMessage !== this.#timeoutRecoveryUserMessage) {
 					this.#timeoutRecoveryUsed = true;
+					this.#timeoutRecoveryUserMessage = latestUserMessage;
 					const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
 					const steerText = routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER;
 					// Decouple settlement from recovery enqueue: denial must settle immediately even if steer stalls.
 					void Promise.resolve()
 						.then(() => session.steer(steerText, undefined, { attribution: "agent" }))
-						.catch(() => {});
+						.catch(() => this.ctx.showWarning("Tool approval timeout recovery could not be queued."));
 				}
 				throw new ToolApprovalTimeoutError();
 			}
