@@ -1,6 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { Settings } from "../../src/config/settings";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "../../src/extensibility/extensions/wrapper";
+import type { ToolSession } from "../../src/tools";
+import { BashTool } from "../../src/tools/bash";
 import {
 	buildBashAuthzenRequest,
 	createDurablePdpEvaluator,
@@ -86,6 +92,86 @@ describe("bash-approval-pdp-adapter (AuthZEN 1.0 seam)", () => {
 		const res = evaluateBashApprovalViaPdp(makeInput({ command: "echo hi" }), evaluator);
 		expect(res.kind).toBe("prompt");
 	});
+
+it.skipIf(process.platform === "win32")("authorizes each segment once across the wrapper and actual bash execution", async () => {
+	const directory = fs.mkdtempSync("/tmp/omp-pdp-call-");
+	const bin = path.join(directory, "fixture");
+	const config = path.join(directory, "runtime.json");
+	const calls = path.join(directory, "calls");
+	const cedarDir = path.join(directory, "policies");
+	const policy = path.join(cedarDir, "fixture.cedar");
+	const settings = Settings.isolated({
+		"tools.approvalMode": "yolo",
+		shellPath: "/bin/bash",
+		"async.enabled": false,
+		"bash.autoBackground.enabled": false,
+		"bashInterceptor.enabled": false,
+	});
+	const env = {
+		HOME: directory,
+		OMP_USE_LOCAL_PDP: "0",
+		OMP_USE_DURABLE_PDP: "1",
+		OMP_DURABLE_PDP_BIN: bin,
+		OMP_DURABLE_PDP_CEDAR_DIR: cedarDir,
+		DURABLE_PDP_CEDAR_CONFIG: config,
+	};
+	const previous = Object.keys(env).map(key => [key, process.env[key]] as const);
+	try {
+		Object.assign(process.env, env);
+		fs.mkdirSync(cedarDir);
+		fs.writeFileSync(policy, "allow");
+		fs.writeFileSync(path.join(cedarDir, "schema.cedarschema.json"), "{}");
+		fs.writeFileSync(path.join(directory, "cedar_wasm.js"), "");
+		fs.writeFileSync(path.join(directory, "cedar_wasm_bg.wasm"), "");
+		fs.writeFileSync(config, JSON.stringify({ runtime_dir: directory, node: process.execPath }), { mode: 0o600 });
+		fs.writeFileSync(bin, `#!${process.execPath}
+import { appendFileSync, readFileSync } from "node:fs";
+if (process.argv[2] !== "evaluate") process.exit(2);
+const command = JSON.parse(await Bun.stdin.text()).action.properties.command;
+appendFileSync(${JSON.stringify(calls)}, command + "\\n");
+const allow = readFileSync(${JSON.stringify(policy)}, "utf8") === "allow";
+console.log(JSON.stringify({
+	decision: allow,
+	context: {
+		disposition: allow ? "allow" : "deny", reason_codes: ["fixture"], obligations: [],
+		catalog_digest: "sha256:fixture", input_digest: "sha256:fixture",
+	},
+}));`, { mode: 0o700 });
+		const toolSession = {
+			settings,
+			cwd: directory,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		} as unknown as ToolSession;
+		const runner = {
+			hasHandlers: () => false,
+			consumeToolCallEmitted: () => false,
+			sessionId: "pdp-call",
+			cwd: directory,
+			runScoped: <T>(fn: () => T): T => fn(),
+		} as unknown as ExtensionRunner;
+		const wrapper = new ExtensionToolWrapper(new BashTool(toolSession), runner);
+		const context = { settings, cwd: directory, toolNames: ["bash"] } as AgentToolContext;
+		const input = { command: "printf alpha; printf beta" };
+		const result = await wrapper.execute("call-1", input, undefined, undefined, context);
+		expect(result.content).toContainEqual({ type: "text", text: "alphabeta" });
+		expect(fs.readFileSync(calls, "utf8").trimEnd().split("\n")).toEqual(["printf alpha", "printf beta"]);
+
+		// An in-place policy change must invalidate an otherwise identical authorization.
+		fs.writeFileSync(policy, "deny");
+		await expect(wrapper.execute("call-2", input, undefined, undefined, context)).rejects.toThrow("blocked");
+		expect(fs.readFileSync(calls, "utf8").trimEnd().split("\n")).toEqual([
+			"printf alpha", "printf beta", "printf alpha",
+		]);
+	} finally {
+		for (const [key, value] of previous) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		fs.rmSync(directory, { recursive: true, force: true });
+	}
+});
 
 // Run outside the test process because the evaluator blocks its own event loop.
 const socketFixture = `#!${process.execPath}

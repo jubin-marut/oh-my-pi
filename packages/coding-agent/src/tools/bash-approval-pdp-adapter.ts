@@ -238,6 +238,55 @@ export interface DurablePdpClientOptions {
 const SERVER_TIMEOUT_MS = 75;
 const START_RETRY_MS = 5_000;
 const serverStartAttempts = new Map<string, number>();
+const DECISION_MEMO_MS = 2_000;
+const DECISION_MEMO_LIMIT = 128;
+const recentDecisions = new Map<string, { response: AuthzenResponse; expires: number }>();
+
+function fileRevision(filename: string): string {
+	const stat = fs.statSync(filename, { bigint: true });
+	return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+function cedarInputsRevision(binPath: string, cedarDir: string, cedarConfig: string): string | undefined {
+	try {
+		const configRevision = fileRevision(cedarConfig);
+		const config = JSON.parse(fs.readFileSync(cedarConfig, "utf8")) as { runtime_dir?: unknown; node?: unknown };
+		if (typeof config?.runtime_dir !== "string" || typeof config.node !== "string") return undefined;
+		const revision = [
+			fileRevision(binPath),
+			fileRevision(cedarDir),
+			configRevision,
+			fileRevision(path.join(cedarDir, "schema.cedarschema.json")),
+			fileRevision(config.node),
+			fileRevision(path.join(config.runtime_dir, "cedar_wasm.js")),
+			fileRevision(path.join(config.runtime_dir, "cedar_wasm_bg.wasm")),
+		];
+		// Directory stamps see added/removed files; individual stamps see in-place edits.
+		for (const file of fs.readdirSync(cedarDir).sort()) {
+			if (file.endsWith(".cedar") || file === "entities.json") {
+				revision.push(file, fileRevision(path.join(cedarDir, file)));
+			}
+		}
+		return JSON.stringify(revision);
+	} catch {
+		// A missing or unreadable input is never permission to reuse a decision.
+		return undefined;
+	}
+}
+
+function pdpFailure(payload: string, code: string, reason: string): AuthzenResponse {
+	return {
+		decision: false,
+		context: {
+			disposition: "unknown",
+			reason_codes: [code],
+			obligations: [],
+			catalog_digest: "sha256:unavailable",
+			input_digest: `sha256:${crypto.createHash("sha256").update(payload).digest("hex")}`,
+			reason,
+		},
+	};
+}
 
 function parsePdpResponse(stdout: Buffer): AuthzenResponse | undefined {
 	try {
@@ -286,8 +335,9 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 	const cedarConfig = path.resolve(configuredPath || path.join(os.homedir(), ".config/durable/cedar-runtime.json"));
 	const cedarArgs = ["--cedar-dir", cedarDir, "--cedar-config", cedarConfig];
 	// Different binaries or policy packs must not share authorization results.
-	const key = canonicalDigest([path.resolve(binPath), cedarDir, cedarConfig]).slice(7, 23);
-	const socketPath = options.socketPath ?? path.join(os.homedir(), ".local/state/durable/pdp", `${key}.sock`);
+	const key = canonicalDigest([path.resolve(binPath), cedarDir, cedarConfig]);
+	const socketPath = options.socketPath ?? path.join(os.homedir(), ".local/state/durable/pdp", `${key.slice(7, 23)}.sock`);
+	const memoScope = options.socketPath === undefined ? key : canonicalDigest([key, socketPath]);
 	const socketDir = path.dirname(socketPath);
 	const timeout = options.timeoutMs ?? 5_000;
 	const ncArgs =
@@ -336,8 +386,8 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 			return undefined;
 		}
 	};
-	const evaluateRequest = (request: AuthzenRequest): AuthzenResponse => {
-		const stdin = Buffer.from(`${JSON.stringify(request)}\n`);
+	const evaluateUncached = (payload: string): AuthzenResponse => {
+		const stdin = Buffer.from(`${payload}\n`);
 		const fromServer = evaluateOnServer(stdin);
 		if (fromServer) return fromServer;
 		let result: Bun.SyncSubprocess<"pipe", "ignore">;
@@ -349,44 +399,39 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 				timeout,
 			});
 		} catch (err) {
-			return {
-				decision: false,
-				context: {
-					disposition: "unknown",
-					reason_codes: ["pdp_spawn_error"],
-					obligations: [],
-					catalog_digest: "sha256:unavailable",
-					input_digest: canonicalDigest(request),
-					reason: `durable-pdp spawn failed: ${err instanceof Error ? err.message : String(err)}`,
-				},
-			};
+			return pdpFailure(
+				payload,
+				"pdp_spawn_error",
+				`durable-pdp spawn failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
 		}
 		if (result.exitCode !== 0) {
-			return {
-				decision: false,
-				context: {
-					disposition: "unknown",
-					reason_codes: ["pdp_exec_error"],
-					obligations: [],
-					catalog_digest: "sha256:unavailable",
-					input_digest: canonicalDigest(request),
-					reason: `durable-pdp exited with code ${result.exitCode}`,
-				},
-			};
+			return pdpFailure(payload, "pdp_exec_error", `durable-pdp exited with code ${result.exitCode}`);
 		}
 		const response = parsePdpResponse(result.stdout);
-		if (response) return response;
-		return {
-			decision: false,
-			context: {
-				disposition: "unknown",
-				reason_codes: ["pdp_malformed_response"],
-				obligations: [],
-				catalog_digest: "sha256:unavailable",
-				input_digest: canonicalDigest(request),
-				reason: "durable-pdp returned malformed AuthZEN JSON",
-			},
-		};
+		return (
+			response ?? pdpFailure(payload, "pdp_malformed_response", "durable-pdp returned malformed AuthZEN JSON")
+		);
+	};
+	const evaluateRequest = (request: AuthzenRequest): AuthzenResponse => {
+		const payload = JSON.stringify(request);
+		const revision = cedarInputsRevision(binPath, cedarDir, cedarConfig);
+		if (revision === undefined) return evaluateUncached(payload);
+
+		// Session prechecks and execution can construct separate evaluators for
+		// an identical segment. Coalesce that burst, not approvals or grants.
+		const digest = crypto.createHash("sha256").update(memoScope).update(revision).update(payload).digest("hex");
+		const cached = recentDecisions.get(digest);
+		if (cached && cached.expires > performance.now()) return cached.response;
+		if (cached) recentDecisions.delete(digest);
+		const response = evaluateUncached(payload);
+		if (response.context.disposition !== "unknown") {
+			if (recentDecisions.size >= DECISION_MEMO_LIMIT) {
+				recentDecisions.delete(recentDecisions.keys().next().value!);
+			}
+			recentDecisions.set(digest, { response, expires: performance.now() + DECISION_MEMO_MS });
+		}
+		return response;
 	};
 	return (request, runtime) => {
 		const { units } = extractCommandUnits(runtime.command, runtime.analysis, {
