@@ -54,6 +54,8 @@ export type ApprovalChoice =
 export interface ApprovalDialogOptions {
 	/** The whole call, shown by Details. */
 	readonly fullPrompt?: string;
+	/** Boundary supplied by the formatter, never inferred from untrusted command text. */
+	readonly explanation?: { readonly start: number; readonly count: number };
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
@@ -285,16 +287,28 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 					<list key="details-scroll" max={{ lines: DETAIL_ROWS }}>
 						<col key="details" role="omp.approval.details" scroll={scroll}>
 							{() => {
-								let explanation = false;
+								const boundary = options.explanation;
 								return details().map((line, i) => {
-									if (line.startsWith("Intent: ")) explanation = true;
-									else if (!line.startsWith("  ")) explanation = false;
+									const explanation =
+										boundary !== undefined &&
+										i + 1 >= boundary.start &&
+										i + 1 < boundary.start + boundary.count;
+									const explanationPrefix = explanation
+										? i + 1 === boundary!.start
+											? "Intent: "
+											: "  "
+										: undefined;
 									const cut = !(expanded() && full) && !explanation;
 									const spans = explanation ? undefined : segmentSpans(line);
 									return spans ? (
 										<text key={String(i)} spans={spans} truncate={cut ? "end" : undefined} />
 									) : (
-										<text key={String(i)} text={line} truncate={cut ? "end" : undefined} />
+										<text
+											key={String(i)}
+											text={line}
+											term={{ explanationPrefix }}
+											truncate={cut ? "end" : undefined}
+										/>
 									);
 								});
 							}}

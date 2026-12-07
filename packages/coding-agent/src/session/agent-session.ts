@@ -3143,6 +3143,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#recordModelCallSystemPrompt(prompt);
 		});
 		this.#obfuscator = config.obfuscator;
+		if (this.#extensionRunner) {
+			this.#extensionRunner.approvalTextSanitizer = text => this.#obfuscator?.obfuscate(text) ?? text;
+		}
 		const providerBoundaryHost: SessionProviderBoundaryHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,

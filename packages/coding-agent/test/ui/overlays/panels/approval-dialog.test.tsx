@@ -1,5 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
+import { describe, expect, it } from "bun:test";
 import { signal } from "@oh-my-pi/pi-tui";
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { ApprovalDialog, type ApprovalDialogOptions } from "../../../../src/ui/overlays/panels/approval-dialog";
 import { type Driver, panelSuite } from "./harness";
 
@@ -67,4 +70,37 @@ panelSuite({
 			},
 		};
 	},
+});
+
+describe("approval explanation boundaries", () => {
+	it.each([60, 80])("keeps a command's Intent: line unchanged at %i columns", columns => {
+		const commandLine = `Intent: ${"literal-command-word ".repeat(12)}`;
+		const prompt = `Allow tool: bash\nIntent: actual explanation\nCommand: echo hello\n${commandLine}\n  command tail stays separate`;
+		const term = createTestTerminal(
+			() => ({
+				dock: (
+					<ApprovalDialog
+						prompt={prompt}
+						options={{ explanation: { start: 1, count: 1 } }}
+						onApprove={noop}
+						onDeny={noop}
+					/>
+				),
+			}),
+			{ columns, rows: 30 },
+		);
+		try {
+			term.render();
+			const rows = term.screen();
+			const screen = rows.join("\n");
+			expect(screen).toContain("Command: echo hello");
+			expect(screen).toContain("Intent: literal-command-word");
+			expect(screen).toContain("command tail stays separate");
+			expect(screen).not.toContain("… (more in chat)");
+			expect(rows.filter(row => row.includes("literal-command-word"))).toHaveLength(1);
+			expect(rows.every(row => visibleWidth(row) <= columns)).toBe(true);
+		} finally {
+			term.dispose();
+		}
+	});
 });
