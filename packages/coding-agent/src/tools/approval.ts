@@ -802,9 +802,10 @@ export function capApprovalExplanation(
 }
 
 /** Sanitize each logical part once, before sharing it across local and collaboration variants. */
-function sanitizeApprovalText(text: string, sanitizeSecrets?: (text: string) => string): string {
+function sanitizeApprovalText(text: string, sanitizeSecrets?: (text: string) => string, normalizeWhitespace = false): string {
 	const plain = sanitizeText(text);
-	return redactBuiltInCredentials(sanitizeSecrets ? sanitizeText(sanitizeSecrets(plain)) : plain);
+	const scrubbed = sanitizeSecrets ? sanitizeText(sanitizeSecrets(plain)) : plain;
+	return redactBuiltInCredentials(normalizeWhitespace ? scrubbed.replace(/[ \t]+/g, " ") : scrubbed);
 }
 
 /** Agent paragraphs stay unwrapped until the terminal knows their available width. */
@@ -812,10 +813,10 @@ function* approvalIntent(intent: string | undefined, sanitizeSecrets?: (text: st
 	if (intent === undefined) return;
 	// Scrub before either capping or wrapping: escapes cannot hide credentials or
 	// split a token across rows, even without a session secret obfuscator.
-	const clean = sanitizeApprovalText(intent, sanitizeSecrets);
+	const clean = sanitizeApprovalText(intent, sanitizeSecrets, true);
 	let first = true;
 	for (const line of clean.split("\n")) {
-		const normalized = line.replace(/[ \t]+/g, " ").trim();
+		const normalized = line.trim();
 		if (!normalized) continue;
 		yield `${first ? "Intent: " : "  "}${normalized}`;
 		first = false;
@@ -868,9 +869,10 @@ export function formatApprovalPrompt(tool: ApprovalSubject, args: unknown, reaso
 const COMPOUND_COMMAND_COMPACT_MAX_SEGMENTS = 6;
 
 function summarizeCompoundCommandDetails(details: readonly string[]): string {
-	const segments = details.slice(1);
+	// A multiline shell segment is still one row in the compact prompt; its source is in Details.
+	const segments = details.slice(1).map(segment => segment.replace(/\n\s*/g, " "));
 	if (segments.length <= COMPOUND_COMMAND_COMPACT_MAX_SEGMENTS) {
-		return details.join("\n");
+		return ["Command:", ...segments].join("\n");
 	}
 	const firstPromptIndex = segments.findIndex(line => line.trimStart().startsWith("? "));
 	const elidedLeading = firstPromptIndex >= 5 ? firstPromptIndex - 3 : 0;
@@ -1036,6 +1038,7 @@ export async function requestApproval(
 				full,
 				compact,
 				...(explanation ? { explanation } : {}),
+				...(summary?.startsWith("Command:") ? { compactCommandLine: header.length } : {}),
 				...(session ? { session } : {}),
 				...(grants.length > 0 ? { grants } : {}),
 			},

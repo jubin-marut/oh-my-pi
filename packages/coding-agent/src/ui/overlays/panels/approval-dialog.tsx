@@ -56,6 +56,7 @@ export interface ApprovalDialogOptions {
 	readonly fullPrompt?: string;
 	/** Sanitized explanation content and placement, never inferred from tool text. */
 	readonly explanation?: { readonly start: number; readonly lines: readonly string[] };
+	readonly compactCommandLine?: number;
 	readonly grants?: readonly ApprovalGrant[];
 	/** Approve every call of this kind for the session. */
 	readonly session?: { readonly label: string };
@@ -219,6 +220,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				draftHost: options.draft !== undefined,
 				expandable: full !== undefined,
 				expanded: expanded(),
+				compactCommandLine: options.compactCommandLine,
 				offset: offset(),
 				detailLayout,
 			})}

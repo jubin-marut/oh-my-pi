@@ -25,7 +25,12 @@ import type { ToolSession } from "../../src/tools";
 type ApprovalTool = Pick<AgentTool, "name" | "approval" | "formatApprovalDetails">;
 type Policy = "allow" | "prompt" | "deny";
 type Overrides = Record<string, unknown>;
-type ApprovalPrompt = { full: string; compact: string; explanation?: { start: number; lines: readonly string[] } };
+type ApprovalPrompt = {
+	full: string;
+	compact: string;
+	explanation?: { start: number; lines: readonly string[] };
+	compactCommandLine?: number;
+};
 
 function tool(
 	name: string,
@@ -1096,6 +1101,7 @@ describe("compound bash approval prompts", () => {
 		expect(prompts[0]).toEqual({
 			full: expected,
 			compact: expected,
+			compactCommandLine: 5,
 			explanation: {
 				start: 1,
 				lines: ["Intent: Clean scratch files", "  Scope: scratch directory", "  Risk: irreversible"],

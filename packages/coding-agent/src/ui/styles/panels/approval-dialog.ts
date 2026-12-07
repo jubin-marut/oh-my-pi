@@ -23,6 +23,7 @@ interface ApprovalTerm {
 	readonly draftHost: boolean;
 	readonly expandable: boolean;
 	readonly expanded: boolean;
+	readonly compactCommandLine?: number;
 	readonly offset: number;
 	readonly detailLayout: { rows: number };
 }
@@ -33,12 +34,55 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	const inner = cx.width - 4;
 	const term = termOf<ApprovalTerm>(node);
 	const details = findNode(node, child => child.key() === "details");
-	const entries = (details?.children() ?? []).map((line: UiNode) => {
+	let entries = (details?.children() ?? []).map((line: UiNode) => {
 		const props = propsOf<TspTextProps>(line);
 		const explanationPrefix = termOf<{ explanationPrefix: string }>(line).explanationPrefix;
 		const text = props.spans ? styledText(theme, props.spans) : theme.fg("accent", props.text ?? "");
-		return { text, raw: props.text ?? "", wraps: props.truncate === undefined, explanationPrefix };
+		const segment = props.spans?.find(span => span.t.trim())?.t;
+		const raw = segment === "✓" ? props.spans?.at(-1)?.t ?? "" : props.text ?? "";
+		return { text, raw, wraps: props.truncate === undefined, explanationPrefix, segment };
 	});
+	if (!term.expanded && term.compactCommandLine !== undefined) {
+		// Reserve the action rows using the formatter's position, not text in the
+		// title, reason, or appendix that can look like another command heading.
+		const command = term.compactCommandLine - 1; // The title is not a detail row.
+		if (command >= 0) {
+			let firstPrompt = command + 1;
+			while (entries[firstPrompt]?.segment === "✓") firstPrompt++;
+			const prompted = entries[firstPrompt]?.segment === "?";
+			const prelude = entries.slice(0, command);
+			const contextRows = prelude.filter(entry => entry.explanationPrefix === undefined).length;
+			const allowed = prompted ? firstPrompt - command - 1 : 0;
+			const required = prompted ? 2 : 1;
+			if (contextRows + allowed + required > DETAIL_ROWS) {
+				const slots = Math.max(1, DETAIL_ROWS - required - contextRows);
+				const elide = allowed > slots ? allowed - slots + 1 : 0;
+				const shownAllowed = elide > 0 ? allowed - elide + 1 : allowed;
+				let dropContext = contextRows + shownAllowed + required - DETAIL_ROWS;
+				const kept = prelude.filter(entry => {
+					if (entry.explanationPrefix !== undefined || dropContext <= 0) return true;
+					dropContext--;
+					return false;
+				});
+				const hidden = entries.slice(command + 1, command + 1 + elide).reduce(
+					(total, entry) => total + Number(/^… \((\d+) allowed segments?\)$/.exec(entry.raw)?.[1] ?? 1),
+					0,
+				);
+				const tail = entries.slice(command + 1 + elide);
+				entries = [...kept, entries[command]!];
+				if (hidden > 0) {
+					entries.push({
+						text: theme.fg("dim", `  ✓ … (${hidden} allowed segments)`),
+						raw: "",
+						wraps: false,
+						explanationPrefix: undefined,
+						segment: "✓",
+					});
+				}
+				entries.push(...tail);
+			}
+		}
+	}
 	// Explanation paragraphs wrap once at the available terminal width. Their
 	// continuation indent is always two spaces; other detail layouts stay unchanged.
 	const layout = (width: number): string[] => {
