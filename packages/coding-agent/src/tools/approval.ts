@@ -746,13 +746,70 @@ export function formatApprovalArguments(args: unknown, options?: { showEmpty?: b
 	return [`Arguments:\n${truncateForPrompt(formatted)}`];
 }
 
-/** The prompt's header rows: tool name, MCP origin, and the reason it asks. */
-function approvalHeader(tool: ApprovalSubject, reason?: string): string[] {
+// Last 30d: 327,507 intents max/p95 216/80 chars (1/1 lines); 184 Inbox cards
+// max/p95 4,718/2,959 chars (40/25 lines). Cards exceed the ceiling, so use its
+// full 1,600 display chars / 20 lines; wrap at 160 columns to keep them readable.
+const APPROVAL_INTENT_MAX_CHARS = 1_600;
+const APPROVAL_INTENT_MAX_LINES = 20;
+const APPROVAL_INTENT_LINE_WIDTH = 160;
+
+/** Keep the agent's explanation out of the tool-detail summary in both prompt views. */
+function approvalIntent(intent: string | undefined): string[] {
+	if (!intent?.trim()) return [];
+	const rows: string[] = [];
+	let chars = 0;
+	let cut = false;
+	for (const line of intent.split(/\r\n|\r|\n/)) {
+		let remaining = line.replace(/[ \t]+/g, " ").trim();
+		while (remaining) {
+			const prefix = rows.length === 0 ? "Intent: " : "  ";
+			const available = APPROVAL_INTENT_MAX_CHARS - chars - (rows.length > 0 ? 1 : 0) - prefix.length;
+			if (rows.length === APPROVAL_INTENT_MAX_LINES || available <= 0) {
+				cut = true;
+				break;
+			}
+			const width = Math.min(APPROVAL_INTENT_LINE_WIDTH - prefix.length, available);
+			let end = remaining.length;
+			if (end > width) {
+				const space = remaining.lastIndexOf(" ", width);
+				end = space > 0 ? space : width;
+			}
+			const row = prefix + remaining.slice(0, end);
+			chars += row.length + (rows.length > 0 ? 1 : 0);
+			rows.push(row);
+			remaining = remaining.slice(end).trimStart();
+		}
+		if (cut) break;
+	}
+	if (cut) {
+		const suffix = "… (more in chat)";
+		while (rows.length > 0) {
+			const last = rows.length - 1;
+			const row = rows[last]!;
+			const remove = Math.max(
+				0,
+				chars + suffix.length - APPROVAL_INTENT_MAX_CHARS,
+				row.length + suffix.length - APPROVAL_INTENT_LINE_WIDTH,
+			);
+			if (remove <= row.length - (last === 0 ? 8 : 2)) {
+				rows[last] = row.slice(0, row.length - remove).trimEnd() + suffix;
+				break;
+			}
+			chars -= row.length + (last > 0 ? 1 : 0);
+			rows.pop();
+		}
+	}
+	return rows;
+}
+
+/** The tool, origin, agent's explanation (`toolCall.intent`), then the approval reason. */
+function approvalHeader(tool: ApprovalSubject, reason?: string, intent?: string): string[] {
 	const lines = [`Allow tool: ${tool.name}`];
 
 	if (tool.name.startsWith("mcp__") && tool.approval === undefined) {
 		lines.push("Origin: MCP server tool");
 	}
+	lines.push(...approvalIntent(intent));
 
 	if (reason) {
 		lines.push(`Reason: ${reason}`);
@@ -908,14 +965,17 @@ export async function requestApproval(
 	args: unknown,
 	options: {
 		reason?: string;
+		/** Agent explanation, stripped from the `i` argument by the agent loop. */
+		intent?: string;
+		sanitizeText?: (text: string) => string;
 		appendix?: readonly string[];
 		sessionSubject?: string;
 		grants?: boolean;
 		signal?: AbortSignal;
 	} = {},
 ): Promise<ExtensionApprovalAnswer> {
-	const { reason, appendix = [], sessionSubject, signal } = options;
-	const header = approvalHeader(tool, reason);
+	const { reason, intent, appendix = [], sessionSubject, sanitizeText, signal } = options;
+	const header = approvalHeader(tool, reason, intent);
 	const details = approvalDetails(tool, args);
 	const session = sessionSubject === undefined ? undefined : `Approve ${sessionSubject} for this session`;
 	const folder = options.grants ? approvalFolderCandidate(tool, args) : undefined;
@@ -923,7 +983,8 @@ export async function requestApproval(
 	// A directory answer names what it covers: the folder's own entries, listed in the prompt.
 	const listing = folder ? await approvalFolderListing(folder.key, APPROVAL_FOLDER_FULL_LISTING) : undefined;
 	const folderBlock = approvalFolderPromptBlock(folder?.label, listing, APPROVAL_FOLDER_FULL_LISTING);
-	const full = [...header, ...details, ...(folderBlock ? [folderBlock] : []), ...appendix].join("\n");
+	const fullText = [...header, ...details, ...(folderBlock ? [folderBlock] : []), ...appendix].join("\n");
+	const full = sanitizeText ? sanitizeText(fullText) : fullText;
 	const dialogOptions = signal ? { signal } : undefined;
 	if (ui.approve) {
 		const summary = approvalSummary(details);
@@ -937,7 +998,7 @@ export async function requestApproval(
 		const answer = await ui.approve(
 			{
 				full,
-				compact,
+				compact: sanitizeText ? sanitizeText(compact) : compact,
 				...(session ? { session } : {}),
 				...(grants.length > 0 ? { grants } : {}),
 			},

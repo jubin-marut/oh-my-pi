@@ -559,6 +559,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				const answer = await untilAborted(signal, () =>
 					requestApproval(uiContext, this.tool, resolvedArgs, {
 						reason: approvalCheck.reason,
+						intent: context?.toolCall?.intent,
 						appendix: safetyAppendix,
 						sessionSubject: sessionScope?.subject,
 						grants: cacheTargets,
