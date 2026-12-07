@@ -7,7 +7,7 @@
  * - format the generic approval prompt body.
  */
 import { redactSensitiveCredentials, withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { sliceCells, visibleWidth, wrapBeside } from "@oh-my-pi/pi-tui/text/width";
+import { sliceCells, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
@@ -750,44 +750,30 @@ export function formatApprovalArguments(args: unknown, options?: { showEmpty?: b
 
 // Last 30d: 327,507 intents max/p95 216/80 chars (1/1 lines); 184 Inbox cards
 // max/p95 4,718/2,959 chars (40/25 lines). Cards exceed the ceiling, so use its
-// full 1,600 display cells / 20 lines; wrap at 160 cells to keep them readable.
+// full 1,600 display cells / 20 lines. Only the terminal wraps, at its actual width.
 const APPROVAL_INTENT_MAX_CELLS = 1_600;
 const APPROVAL_INTENT_MAX_LINES = 20;
-const APPROVAL_INTENT_LINE_WIDTH = 160;
 
-/** Keep the agent's explanation out of the tool-detail summary in both prompt views. */
-function approvalIntent(intent: string | undefined, sanitizeSecrets?: (text: string) => string): string[] {
-	if (intent === undefined) return [];
-	// Approval text is untrusted even without a session secret obfuscator. Scrub before
-	// wrapping so escapes cannot hide credentials or split a token across display rows.
-	const plain = sanitizeText(intent);
-	const scrubbed = sanitizeSecrets ? sanitizeText(sanitizeSecrets(plain)) : plain;
-	const clean = withCredentialRedaction(true, () => redactSensitiveCredentials(scrubbed));
-	if (!clean.trim()) return [];
+/** Bound explanation rows without imposing a wrap width on their eventual renderer. */
+export function capApprovalExplanation(input: Iterable<string>, lineWidth?: number): string[] {
 	const rows: string[] = [];
 	let cells = 0;
 	let cut = false;
-	for (const line of clean.split("\n")) {
-		const normalized = line.replace(/[ \t]+/g, " ").trim();
-		if (!normalized) continue;
-		const prefix = rows.length === 0 ? "Intent: " : "  ";
-		for (const row of wrapBeside(prefix, normalized, APPROVAL_INTENT_LINE_WIDTH, "  ")) {
-			const separator = rows.length > 0 ? 1 : 0;
-			const available = APPROVAL_INTENT_MAX_CELLS - cells - separator;
-			if (rows.length === APPROVAL_INTENT_MAX_LINES || available <= 2) {
-				cut = true;
-				break;
-			}
-			const width = visibleWidth(row);
-			const shown = width > available ? sliceCells(row, 0, available).text : row;
-			cells += visibleWidth(shown) + separator;
-			rows.push(shown);
-			if (width > available) {
-				cut = true;
-				break;
-			}
+	for (const row of input) {
+		const separator = rows.length > 0 ? 1 : 0;
+		const available = APPROVAL_INTENT_MAX_CELLS - cells - separator;
+		if (rows.length === APPROVAL_INTENT_MAX_LINES || available <= 2) {
+			cut = true;
+			break;
 		}
-		if (cut) break;
+		const width = visibleWidth(row);
+		const shown = width > available ? sliceCells(row, 0, available).text : row;
+		cells += visibleWidth(shown) + separator;
+		rows.push(shown);
+		if (width > available) {
+			cut = true;
+			break;
+		}
 	}
 	if (cut) {
 		const suffix = "… (more in chat)";
@@ -798,7 +784,7 @@ function approvalIntent(intent: string | undefined, sanitizeSecrets?: (text: str
 			const remove = Math.max(
 				0,
 				cells + visibleWidth(suffix) - APPROVAL_INTENT_MAX_CELLS,
-				rowWidth + visibleWidth(suffix) - APPROVAL_INTENT_LINE_WIDTH,
+				lineWidth === undefined ? 0 : rowWidth + visibleWidth(suffix) - lineWidth,
 			);
 			if (remove <= rowWidth - (last === 0 ? 8 : 2)) {
 				rows[last] = sliceCells(row, 0, rowWidth - remove).text.trimEnd() + suffix;
@@ -809,6 +795,23 @@ function approvalIntent(intent: string | undefined, sanitizeSecrets?: (text: str
 		}
 	}
 	return rows;
+}
+
+/** Agent paragraphs stay unwrapped until the terminal knows their available width. */
+function* approvalIntent(intent: string | undefined, sanitizeSecrets?: (text: string) => string): Generator<string> {
+	if (intent === undefined) return;
+	// Scrub before either capping or wrapping: escapes cannot hide credentials or
+	// split a token across rows, even without a session secret obfuscator.
+	const plain = sanitizeText(intent);
+	const scrubbed = sanitizeSecrets ? sanitizeText(sanitizeSecrets(plain)) : plain;
+	const clean = withCredentialRedaction(true, () => redactSensitiveCredentials(scrubbed));
+	let first = true;
+	for (const line of clean.split("\n")) {
+		const normalized = line.replace(/[ \t]+/g, " ").trim();
+		if (!normalized) continue;
+		yield `${first ? "Intent: " : "  "}${normalized}`;
+		first = false;
+	}
 }
 
 /** The tool, origin, agent's explanation (`toolCall.intent`), then the approval reason. */
@@ -823,7 +826,7 @@ function approvalHeader(
 	if (tool.name.startsWith("mcp__") && tool.approval === undefined) {
 		lines.push("Origin: MCP server tool");
 	}
-	lines.push(...approvalIntent(intent, sanitizeSecrets));
+	lines.push(...capApprovalExplanation(approvalIntent(intent, sanitizeSecrets)));
 
 	if (reason) {
 		lines.push(`Reason: ${reason}`);

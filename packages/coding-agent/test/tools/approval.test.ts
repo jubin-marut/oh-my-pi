@@ -897,14 +897,12 @@ describe("approval explanations", () => {
 		expect(prompts[0]).toEqual({ full: "Allow tool: test", compact: "Allow tool: test" });
 	});
 
-	it("wraps on word boundaries without losing content or adding an ellipsis", async () => {
+	it("preserves paragraphs without inserting hard wraps in prompt strings", async () => {
 		const { ui, prompts } = recordingUi();
 		const intent = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ");
 		await requestApproval(ui, tool("test"), {}, { intent });
 		const rows = prompts[0]!.compact.split("\n").slice(1);
-		expect(rows.every(row => row.length <= 160)).toBe(true);
-		expect(rows.map(row => row.replace(/^Intent: |^  /, "")).join(" ")).toBe(intent);
-		expect(rows[0]).toBe(`Intent: ${Array.from({ length: 23 }, (_, i) => `word${i}`).join(" ")}`);
+		expect(rows).toEqual([`Intent: ${intent}`]);
 		expect(prompts[0]!.full).toBe(prompts[0]!.compact);
 	});
 
@@ -923,13 +921,13 @@ describe("approval explanations", () => {
 		expect(prompts[1]!.full).toBe(prompts[1]!.compact);
 	});
 
-	it("caps display characters including labels, indentation and line breaks", async () => {
+	it("caps display cells including labels, indentation and line breaks without pre-wrapping", async () => {
 		const { ui, prompts } = recordingUi();
 		await requestApproval(ui, tool("test"), {}, { intent: "x".repeat(4_000) });
 		const explanation = prompts[0]!.compact.split("\n").slice(1).join("\n");
 		expect(explanation).toHaveLength(1_600);
 		expect(explanation.endsWith("… (more in chat)")).toBe(true);
-		expect(explanation.split("\n").every(row => row.length <= 160)).toBe(true);
+		expect(explanation.split("\n")).toHaveLength(1);
 		expect(prompts[0]!.full).toBe(prompts[0]!.compact);
 	});
 
@@ -937,7 +935,7 @@ describe("approval explanations", () => {
 		const { ui, prompts } = recordingUi();
 		await requestApproval(ui, tool("test"), {}, { intent: glyph.repeat(2_000) });
 		const rows = prompts[0]!.compact.split("\n").slice(1);
-		expect(rows.every(row => visibleWidth(row) <= 160)).toBe(true);
+		expect(rows).toHaveLength(1);
 		expect(rows.reduce((total, row) => total + visibleWidth(row), rows.length - 1)).toBeLessThanOrEqual(1_600);
 		expect(rows.length).toBeLessThanOrEqual(20);
 		expect(rows.at(-1)!.endsWith("… (more in chat)")).toBe(true);
