@@ -1200,16 +1200,13 @@ function bindApprovalInvocations(
 	programs: Map<string, string>,
 	env: Record<string, string>,
 	cwd: string,
+	toolCommands: ReadonlySet<string>,
 ): boolean {
 	if (!analysis.valid || analysis.restrictionIncomplete) return false;
-	for (const { argv, unknownWordIndices, globWordIndices, assignNames, rawWords, literalPath } of analysis.invocations) {
+	for (const { argv, unknownWordIndices, globWordIndices, assignNames, literalPath } of analysis.invocations) {
 		let start = 0;
 		let lookup = true;
-		// A lone `[` cannot form a glob character class. The general-purpose
-		// AST word metadata conservatively marks it as a possible glob.
-		const unknown = new Set(
-			[...unknownWordIndices, ...globWordIndices].filter(i => rawWords[assignNames.length + i] !== "["),
-		);
+		const unknown = new Set([...unknownWordIndices, ...globWordIndices]);
 		// `command`/`builtin` dispatch in the same VM; external launchers below
 		// cannot consume this certificate on behalf of a second program.
 		while (argv[start] === "command" || argv[start] === "builtin") {
@@ -1227,9 +1224,9 @@ function bindApprovalInvocations(
 		}
 		if (!lookup || start === argv.length) continue;
 		const name = argv[start]!;
-		if (!name || unknown.has(start)) return false;
+		if (!name || name.startsWith("\x1f") || unknown.has(start)) return false;
 		const effectiveArgv = start === 0 ? argv : argv.slice(start);
-		const effectiveGlobs = globWordIndices.filter(i => i >= start && unknown.has(i)).map(i => i - start);
+		const effectiveGlobs = start === 0 ? globWordIndices : globWordIndices.filter(i => i >= start).map(i => i - start);
 		const launcher = unwrapLauncherIndex(effectiveArgv);
 		if (
 			launcher === "reject" ||
@@ -1240,7 +1237,7 @@ function bindApprovalInvocations(
 
 		// The executor uses embedded Bash even when the configured snapshot
 		// shell/dialect for policy classification is zsh.
-		if (isShellApprovalIntrinsic(name, "bash")) continue;
+		if (toolCommands.has(name) || isShellApprovalIntrinsic(name, "bash")) continue;
 		const hasPath = assignNames.includes("PATH");
 		if ((hasPath && literalPath === undefined) || assignNames.includes("path") || assignNames.includes("PATHEXT")) {
 			return false;
@@ -1299,6 +1296,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			ready && [ready.log, ready.port, ready.host, ready.timeout],
 			this.session.cwd ?? process.cwd(),
 			this.session.getSessionId?.(),
+			owningSessionId(this.session),
 			this.session.getSessionFile?.(),
 			toolCommandNames(this.session),
 			ctx?.toolNames ?? [],
@@ -1535,7 +1533,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (
 				requiresSeparateShell || standardPath || conflictingResolution || shellConfig.prefix || commandChanges ||
 				executionAnalysis.resolutionStateChange ||
-				!bindApprovalInvocations(executionAnalysis, programs, env, cwd ?? process.cwd())
+				!bindApprovalInvocations(executionAnalysis, programs, env, cwd ?? process.cwd(), toolCommands)
 			) {
 				return {
 					tier: "exec",
@@ -2567,6 +2565,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// shell, nor hand it the new session's identity.
 		const sessionId = this.session.getSessionId?.() ?? undefined;
 		const sessionEnv = this.#sessionEnv(toolCallId);
+		const toolCommandNameList = toolCommandNames(this.session);
+		const contextToolNames = [...(ctx?.toolNames ?? [])];
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
 		// so it follows every earlier call, an earlier `ask` or pty included.
@@ -2644,14 +2644,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Tells the model which output reaches it before the command ends.
 		const notifyNotice = notifySource === undefined ? undefined : `[/${notifySource}/ matches arrive as follow-ups]`;
 
-		const toolCommandNameList = toolCommandNames(this.session);
 		const toolCommands = new Set(toolCommandNameList);
 		const interception = bashInterception(
 			this.session.settings,
 			rawCommand,
 			command,
 			name,
-			ctx?.toolNames ?? [],
+			contextToolNames,
 			toolCommands,
 		);
 		if (interception) throw new ToolError(interception);
@@ -2691,7 +2690,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it, and the client terminal never runs there.
-		const approvedResolution = approval?.resolution;
+		const approvedResolution = approval.resolution;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
 		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, sessionCwd) : sessionCwd);
@@ -2815,7 +2814,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				foreground: false,
 				approvalTier,
 				approvedResolution,
-				approvedShellConfig: approval?.shellConfig,
+				approvedShellConfig: approval.shellConfig,
 				sessionId,
 				sessionEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
@@ -2874,7 +2873,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				foreground: !startBackgrounded,
 				approvalTier,
 				approvedResolution,
-				approvedShellConfig: approval?.shellConfig,
+				approvedShellConfig: approval.shellConfig,
 				sessionId,
 				sessionEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
@@ -3309,7 +3308,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					cwd: commandCwd,
 					env: sessionEnv,
 					approvedResolution,
-					approvedShellConfig: approval?.shellConfig,
+					approvedShellConfig: approval.shellConfig,
 					sessionKey: sessionId,
 					minimize: !nativeShapingOff(this.session),
 					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,

@@ -167,6 +167,13 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
+	it("prompts when a literal pattern names an executable absent from the trusted view", () => {
+		const bash = createBashTool({
+			"bash.patterns": [{ match: "omp-nonexistent-test-program get", approval: "allow" }],
+		}, { env: { PATH: "/usr/bin:/bin" } });
+		expect(resolveApproval(bash, { command: "omp-nonexistent-test-program get" }, "yolo").policy).toBe("prompt");
+	});
+
 	it("requires what an allow actually launches regardless of the PDP callback path", () => {
 		const bash = createBashTool({}, { env: { PATH: "/usr/bin:/bin" } });
 		const remote = spyOn(bashPdp, "evaluateBashApprovalViaPdp").mockReturnValue({ kind: "allow" });

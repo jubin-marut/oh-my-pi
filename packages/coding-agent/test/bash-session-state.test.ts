@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
-import { releaseShellSessions } from "../src/exec/bash-executor";
+import { executeBash, releaseShellSessions } from "../src/exec/bash-executor";
 import type { ToolSession } from "../src/tools";
 import { resolveApproval } from "../src/tools/approval";
 import { BashTool } from "../src/tools/bash";
@@ -155,6 +155,20 @@ posixIt("can report the environment without granting utility child execution", a
 	expect(resolveApproval(tool, command, "yolo").policy).toBe("allow");
 	const result = await tool.execute("environment-only", command);
 	expect(result.content.find(block => block.type === "text")?.text.trim()).toBe("ORDINARY_TEST_VAR=present");
+});
+
+posixIt("refuses a utility child if called with a bound native launch", async () => {
+	const result = await executeBash("env /bin/echo fixture-output", {
+		cwd,
+		sessionKey: cwd,
+		approvedResolution: {
+			env: { PATH: "/usr/bin:/bin" },
+			programs: { env: "/usr/bin/env", "/bin/echo": "/bin/echo" },
+		},
+	});
+	expect(result.exitCode).not.toBe(0);
+	expect(result.output).toContain("utility child launch requires separate approval");
+	expect(result.output).not.toMatch(/^fixture-output$/mu);
 });
 
 posixIt("keeps state and options after a call that exits non-zero", async () => {

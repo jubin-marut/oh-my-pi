@@ -188,6 +188,9 @@ impl WordDecoder {
 			dec.expansion_free = false;
 			dec.strictly_literal = false;
 		}
+		// A lone bracket cannot form a glob class; in particular the shell
+		// builtin `[` has an ordinary literal command word.
+		let bracket = dec.expansion_free && !dec.has_nul && matches!(dec.out.as_slice(), b"[" | b"]");
 		let text = if dec.expansion_free || dec.has_nul {
 			String::from_utf8_lossy(&dec.out).into_owned()
 		} else {
@@ -197,9 +200,9 @@ impl WordDecoder {
 		DecodedWord {
 			text,
 			expansion_free: dec.expansion_free,
-			strictly_literal: dec.strictly_literal,
+			strictly_literal: dec.strictly_literal || bracket,
 			has_unquoted_cr: dec.has_unquoted_cr,
-			has_unquoted_glob: dec.has_unquoted_glob,
+			has_unquoted_glob: dec.has_unquoted_glob && !bracket,
 		}
 	}
 
@@ -1613,6 +1616,7 @@ mod tests {
 			("printf -v ordinary '%s' HOME", false),
 			("[[ PATH++ -eq 1 ]]", true),
 			("[[ 1 -eq 1 ]]", false),
+			("[ \"$value\" -gt 0 ]", false),
 			("read ordinary", false),
 			("getopts h ordinary", false),
 			("trap -p DEBUG; hash -l; shopt -q expand_aliases", false),

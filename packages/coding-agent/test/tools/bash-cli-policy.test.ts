@@ -87,6 +87,13 @@ describe("bash.cliPolicies argv-level approval matcher", () => {
 		expect(decision(bash, "omp config unset default").policy).toBe("prompt");
 	});
 
+	it("cannot turn a declarative CLI match into permission for an unresolved program", () => {
+		const bash = makeBash({
+			"omp-nonexistent-test-program": { subcommands: { config: { allow: ["get"], default: "prompt" } } },
+		});
+		expect(decision(bash, "omp-nonexistent-test-program config get").policy).toBe("prompt");
+	});
+
 	it("allows a certifiable marut GET pipeline, but prompts when a filter executes code or the request can write", () => {
 		const bash = makeBash();
 		expect(decision(bash, 'marut -p marutai-kstage api GET "/api/v1/orgs?limit=50" --json | head -n 1').policy).toBe("allow");
