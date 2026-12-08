@@ -505,6 +505,60 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		const ghx = pinned.replace("gh ", "ghx run work -- ");
 		const unrelated = 'true && echo "gh pr close 15"';
 		const readCommands = ["gh pr view 15", "gh pr close --help", unrelated];
+		const inputFor = (command: string, baseKind: "unmatched" | "prompt" | "deny" = "unmatched") => ({
+			command,
+			analysis: analyzeBashApproval(command, "bash"),
+			allowedEnvVars: [],
+			extensionRoot: "/tmp/extensions",
+			baseKind,
+			matchesPattern: () => false,
+		});
+		const cedarAllow = () => ({
+			decision: true,
+			context: {
+				disposition: "allow" as const,
+				reason_codes: ["fixture-allow"],
+				obligations: [],
+				catalog_digest: "sha256:fixture",
+				input_digest: "sha256:fixture",
+			},
+		});
+
+		const ambiguousRepoCommands = ["--repo", "-R"].flatMap(flag => [
+			`pr merge 15 ${flag} "" --merge`,
+			`pr ${flag} "" merge 15 --merge`,
+			`pr merge 15 ${flag} --merge`,
+			`pr ${flag} --merge`,
+			`pr merge 15 ${flag} --help`,
+		]);
+		it.each([
+			...ambiguousRepoCommands.flatMap(command => [`gh ${command}`, `ghx run work -- ${command}`]),
+			"gh -R x pr merge 15",
+			"gh --repo=x pr --repo= merge 15",
+			"gh -Rx pr merge 15",
+			"gh pr merge 15 --body --help",
+			"gh pr merge 15 -- --help",
+		])("prompts despite injected Cedar allow: %s", command => {
+			withRole("inbox", () => {
+				expect(evaluateBashApprovalViaPdp(inputFor(command), cedarAllow).kind).toBe("prompt");
+			});
+		});
+
+		it.each([
+			"gh pr merge 15 --help",
+			"gh pr ready 15 -h",
+			"gh pr merge 15 --body explanation --help",
+			"ghx run work -- pr --repo x merge 15 --help",
+			...["view", "list", "diff", "checks", "status"].flatMap(command => [
+				`gh pr ${command}`,
+				`gh --repo=x pr -R x ${command}`,
+				`ghx run work -- pr --repo x ${command}`,
+			]),
+		])("preserves injected Cedar allow for reads and standalone help: %s", command => {
+			withRole("inbox", () => {
+				expect(evaluateBashApprovalViaPdp(inputFor(command), cedarAllow).kind).toBe("allow");
+			});
+		});
 
 		it.each([
 			pinned, ghx, admin, ready, "gh pr close 15", "gh pr reopen 15", "gh pr create --title topic",
@@ -536,14 +590,6 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		const binPath = process.env.OMP_TEST_DURABLE_PDP_BIN;
 		describe.skipIf(!cedarDir || !binPath)("real Work Cedar policy", () => {
 			const evaluator = createDurablePdpEvaluator({ binPath: binPath!, cedarDir: cedarDir! });
-			const inputFor = (command: string, baseKind: "unmatched" | "prompt" | "deny" = "unmatched") => ({
-				command,
-				analysis: analyzeBashApproval(command, "bash"),
-				allowedEnvVars: [],
-				extensionRoot: "/tmp/extensions",
-				baseKind,
-				matchesPattern: () => false,
-			});
 
 			it("preserves the Work policy's explicit Inbox merge prompt", () => {
 				withRole("inbox", () => {

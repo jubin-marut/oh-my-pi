@@ -98,6 +98,7 @@ function inspectGh(
 	start: number,
 	prWritesOnly: boolean,
 ): string | undefined {
+	if (prWritesOnly) return inspectInboxGhPr(argv, dynamic, start);
 	let index = start;
 	// gh's persistent repository flag may precede the subcommand. Do not scan
 	// arbitrary words for "api" or "merge": flag values and read siblings are data.
@@ -113,8 +114,8 @@ function inspectGh(
 		} else if (arg.startsWith("--repo=") || (arg.startsWith("-R") && arg.length > 2)) index++;
 		else break;
 	}
-	if (dynamic.has(index)) return prWritesOnly ? AMBIGUOUS_REASON : undefined;
-	if (!prWritesOnly && argv[index] === "api") return inspectApi(argv, dynamic, index + 1);
+	if (dynamic.has(index)) return undefined;
+	if (argv[index] === "api") return inspectApi(argv, dynamic, index + 1);
 	if (argv[index] !== "pr") return undefined;
 	index++;
 	while (index < argv.length && !dynamic.has(index)) {
@@ -131,26 +132,6 @@ function inspectGh(
 	}
 	if (dynamic.has(index)) return AMBIGUOUS_REASON;
 	if (argv[index]?.startsWith("-") && argv[index] !== "--help" && argv[index] !== "-h") return AMBIGUOUS_REASON;
-	if (prWritesOnly) {
-		switch (argv[index]) {
-			case undefined:
-			case "--help":
-			case "-h":
-			case "checks":
-			case "diff":
-			case "list":
-			case "status":
-			case "view":
-				return undefined;
-		}
-		// A lone help switch is safe. In a longer command it may be a value for --body.
-		if (
-			argv.length === index + 2 &&
-			!dynamic.has(index + 1) &&
-			(argv[index + 1] === "--help" || argv[index + 1] === "-h")
-		) return undefined;
-		return MUTATION_REASON;
-	}
 	if (argv[index] !== "merge") return undefined;
 	for (let j = index + 1; j < argv.length; j++) {
 		if (dynamic.has(j)) continue;
@@ -158,6 +139,90 @@ function inspectGh(
 		if (argv[j] === "--help" || argv[j] === "-h") return undefined;
 	}
 	return MUTATION_REASON;
+}
+
+// Always consume the value of known string flags, even when it looks like help.
+const PR_VALUE_FLAGS: Record<string, true> = {
+	"--base": true,
+	"--body": true,
+	"--body-file": true,
+	"--comment": true,
+	"--head": true,
+	"--match-head-commit": true,
+	"--subject": true,
+	"--title": true,
+	"-b": true,
+	"-F": true,
+	"-H": true,
+	"-t": true,
+};
+const PR_BOOLEAN_FLAGS: Record<string, true> = {
+	"--admin": true,
+	"--approve": true,
+	"--auto": true,
+	"--delete-branch": true,
+	"--disable-auto": true,
+	"--draft": true,
+	"--merge": true,
+	"--rebase": true,
+	"--request-changes": true,
+	"--squash": true,
+	"--undo": true,
+	"--yes": true,
+};
+
+function inspectInboxGhPr(argv: readonly string[], dynamic: ReadonlySet<number>, start: number): string | undefined {
+	let inPr = false;
+	let hasSubcommand = false;
+	let options = true;
+	let help = false;
+	let ambiguous = false;
+	for (let i = start; i < argv.length; i++) {
+		const word = argv[i]!;
+		if (dynamic.has(i)) {
+			// An expansion can supply a command word, an option, or an option value.
+			if (!hasSubcommand) return AMBIGUOUS_REASON;
+			ambiguous = true;
+			continue;
+		}
+		if (options && word === "--") {
+			options = false;
+			continue;
+		}
+		if (options && word.startsWith("-") && word !== "-") {
+			const equals = word.indexOf("=");
+			const flag = equals === -1 ? word : word.slice(0, equals);
+			if (flag === "--repo" || word === "-R" || (hasSubcommand && PR_VALUE_FLAGS[flag])) {
+				if (flag === word && ++i === argv.length) return inPr ? AMBIGUOUS_REASON : undefined;
+				continue;
+			}
+			if (word.startsWith("-R") || flag === "--version" || (hasSubcommand && PR_BOOLEAN_FLAGS[flag])) {
+				continue;
+			}
+			if (flag === "--help" || flag === "-h") {
+				if (word === flag || word === `${flag}=true`) help = true;
+				else if (word === `${flag}=false`) help = false;
+				else ambiguous = true;
+				continue;
+			}
+			// Unknown flags may take a value, so later words cannot prove help or a read.
+			if (!inPr) return argv.includes("pr", i + 1) ? AMBIGUOUS_REASON : undefined;
+			ambiguous = true;
+			continue;
+		}
+		if (!inPr) {
+			if (word !== "pr") return undefined;
+			inPr = true;
+		} else if (!hasSubcommand) {
+			if (word === "") return AMBIGUOUS_REASON;
+			hasSubcommand = true;
+			if (!ambiguous && (word === "checks" || word === "diff" || word === "list" || word === "status" || word === "view")) {
+				return undefined;
+			}
+		}
+	}
+	if (!inPr || (help && !ambiguous)) return undefined;
+	return ambiguous || !hasSubcommand ? AMBIGUOUS_REASON : MUTATION_REASON;
 }
 
 /** Returns true only when `doc` is a syntactically read-only GraphQL query document (no top-level mutation/subscription). */
