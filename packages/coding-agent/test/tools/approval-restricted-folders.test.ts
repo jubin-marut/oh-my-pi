@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentTool, AgentToolContext, ToolTier } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -28,10 +28,12 @@ import {
 import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
+type SyncTool = AgentTool & { approval?: ToolApproval<ToolApprovalDecision> };
+
 const executed = async () => ({ content: [{ type: "text" as const, text: "executed" }] });
 
 /** Tool whose targets come from `args.path`, like read/write/edit. */
-function pathTool(name: string, tier: ToolTier): AgentTool {
+function pathTool(name: string, tier: ToolTier): SyncTool {
 	return {
 		name,
 		label: name,
@@ -45,7 +47,7 @@ function pathTool(name: string, tier: ToolTier): AgentTool {
 }
 
 /** Exec tool that names no path, like bash: matched by the directory it runs in. */
-const bash: AgentTool = {
+const bash: SyncTool = {
 	name: "bash",
 	label: "Bash",
 	description: "command tool",
@@ -69,7 +71,7 @@ beforeEach(() => {
 afterEach(() => temp.removeSync());
 
 const restrictions = (): ApprovalRestrictions => ({ restrictedFolders: [restricted], cwd });
-const yolo = (tool: AgentTool, args: object, r: ApprovalRestrictions = restrictions()) =>
+const yolo = (tool: SyncTool, args: object, r: ApprovalRestrictions = restrictions()) =>
 	resolveApproval(tool, args, "yolo", {}, undefined, r);
 const secret = { path: "restricted/secret.txt" };
 
@@ -116,7 +118,7 @@ describe("restricted folder resolution", () => {
 	});
 
 	it("prompts for a recursive search rooted above a restricted folder, not a one-level listing", () => {
-		const search = (key: string): AgentTool => ({
+		const search = (key: string): SyncTool => ({
 			...bash,
 			name: "grep",
 			approval: "read",
@@ -129,7 +131,7 @@ describe("restricted folder resolution", () => {
 	it("names a folder through ~, a symlink, or (on Windows) different case", () => {
 		const read = pathTool("read", "read");
 		const home = path.join(os.homedir(), ".omp-restricted-probe", "file.txt");
-		const probe: AgentTool = { ...read, approvalCacheTargets: () => [approvalTargetKey(cwd, home)!] };
+		const probe: SyncTool = { ...read, approvalCacheTargets: () => [approvalTargetKey(cwd, home)!] };
 		expect(yolo(probe, {}, { restrictedFolders: ["~/.omp-restricted-probe"], cwd }).policy).toBe("prompt");
 
 		if (process.platform === "win32") {

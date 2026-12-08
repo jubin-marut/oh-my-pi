@@ -25,7 +25,7 @@ import {
 	ToolApprovalTimeoutError,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
-import { withToolApprovalScope } from "../../tools/approval-scope";
+import { toolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
@@ -260,16 +260,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
 		const secrets = context?.toolSecrets;
-		if (!secrets) return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
+		if (!secrets) return this.#execute(toolCallId, params, signal, onUpdate, context);
 		try {
-			const result = await withToolApprovalScope(() =>
-				this.#execute(
-					toolCallId,
-					params,
-					signal,
-					onUpdate && (update => onUpdate(secrets.transformResult(update, this.tool.name) as typeof update)),
-					context,
-				),
+			const result = await this.#execute(
+				toolCallId,
+				params,
+				signal,
+				onUpdate && (update => onUpdate(secrets.transformResult(update, this.tool.name) as typeof update)),
+				context,
 			);
 			return secrets.transformResult(result, this.tool.name) as typeof result;
 		} catch (error) {
@@ -337,7 +335,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		const prepare = (input: typeof params): typeof params =>
 			secrets ? (secrets.prepareArguments(input as Record<string, unknown>, toolName) as typeof params) : input;
 		const originalPrivateParams = prepare(params);
-		const preResolved = resolveApproval(
+		const preDecision = resolveApproval(
 			this.tool,
 			approvalArgs(originalPrivateParams, context),
 			approvalMode,
@@ -346,6 +344,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			restrictions,
 			context,
 		);
+		const preResolved = preDecision instanceof Promise ? await preDecision : preDecision;
 		if (preResolved.policy === "deny") {
 			throw denyError(preResolved, this.tool.name);
 		}
@@ -440,7 +439,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			Bun.deepEquals(effectiveParams, context.acpApprovedArgs);
 		const resolvedArgs = approvalArgs(privateParams, context);
 		this.tool.bindApprovalTargets?.(resolvedArgs);
-		const resolved = resolveApproval(
+		const decision = resolveApproval(
 			this.tool,
 			resolvedArgs,
 			approvalMode,
@@ -449,6 +448,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			restrictions,
 			context,
 		);
+		const resolved = decision instanceof Promise ? await decision : decision;
 		context?.toolCommandTierResolved?.(resolved.tier);
 		if (resolved.policy === "deny") {
 			cancelPreflight();
@@ -517,7 +517,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			}
 		}
 
-		if (approvalCheck.required) {
+		const promptForApproval = async (reason: string | undefined, offerGrants: boolean): Promise<void> => {
 			const scheduledCall = context?.toolCall?.toolCalls[context.toolCall.index];
 			if (
 				scheduledCall?.id === toolCallId &&
@@ -539,7 +539,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 				toolName: this.tool.name,
 				approvalMode,
-				...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
+				...(reason ? { reason } : {}),
 			});
 			if (hasApprovalHandlers) {
 				await this.runner.emit({
@@ -547,30 +547,30 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					sessionId,
 					toolName: this.tool.name,
 					toolCallId,
-					...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
+					...(reason ? { reason } : {}),
 					approvalMode,
 				});
 			}
 
-			const emitApprovalResolved = async (approved: boolean, reason?: string, outcome?: "timed_out") => {
-				if (reason !== undefined && secrets) reason = secrets.sanitizeText(reason);
+			const emitApprovalResolved = async (approved: boolean, resolvedReason?: string, outcome?: "timed_out") => {
+				if (resolvedReason !== undefined && secrets) resolvedReason = secrets.sanitizeText(resolvedReason);
 				appendApprovalPromptLog({
 					sessionId,
-					cwd: context?.cwd ?? process.cwd(),
+					cwd: this.runner.cwd ?? process.cwd(),
 					toolCallId,
 					toolName: this.tool.name,
 					...(rawCommand !== undefined ? { command: rawCommand } : {}),
 					approvalMode,
-					...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
+					...(reason ? { reason } : {}),
 					approved,
-					...(reason ? { resolvedReason: reason } : {}),
+					...(resolvedReason ? { resolvedReason } : {}),
 					elapsedMs: Math.max(0, Date.now() - promptStartedAt),
 				});
 				await recordToolApprovalResolved(this.runner.approvalRecords, {
 					toolCallId,
 					toolName: this.tool.name,
 					approved,
-					...(reason ? { reason } : {}),
+					...(resolvedReason ? { reason: resolvedReason } : {}),
 					...(outcome ? { outcome } : {}),
 				});
 				if (!hasApprovalHandlers) return;
@@ -580,7 +580,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolName: this.tool.name,
 					toolCallId,
 					approved,
-					...(reason ? { reason } : {}),
+					...(resolvedReason ? { reason: resolvedReason } : {}),
 					...(outcome ? { outcome } : {}),
 				});
 			};
@@ -624,12 +624,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// wait on an approval the user can no longer see or answer.
 				const answer = await untilAborted(signal, () =>
 					requestApproval(uiContext, this.tool, privateApproval ? observableArgs : resolvedArgs, {
-						reason: approvalCheck.reason,
+						reason,
 						intent: context?.toolCall?.intent,
 						sanitizeText: secrets?.sanitizeText ?? this.runner.approvalTextSanitizer,
 						appendix: safetyAppendix,
-						sessionSubject: sessionScope?.subject,
-						grants: cacheTargets,
+						sessionSubject: offerGrants ? sessionScope?.subject : undefined,
+						grants: offerGrants && cacheTargets,
 						signal,
 					}),
 				);
@@ -659,7 +659,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				}
 				context.providerSafetyApproved = true;
 			}
-		}
+		};
+		if (approvalCheck.required) await promptForApproval(approvalCheck.reason, true);
 
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
@@ -670,10 +671,23 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// expose its settings to registered tools and any fallback handlers they
 			// trigger. `sdk.ts` wraps the whole tool registry with this class whenever
 			// a runner exists.
+			const execute = () => this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
 			result = await this.runner.runScoped(() =>
-				withFileMutationSession(this.runner.sessionId, () =>
-					this.tool.execute(toolCallId, privateParams, signal, onUpdate, context),
-				),
+				withFileMutationSession(this.runner.sessionId, () => {
+					if (!(decision instanceof Promise)) return execute();
+					return toolApprovalScope.run(
+						{
+							toolCallId,
+							async request(reason) {
+								// Human approval (local or ACP) already covers these exact arguments.
+								if (!approvalCheck.required && !acpBypass) {
+									await promptForApproval(reason && (secrets?.sanitizeText(reason) ?? reason), false);
+								}
+							},
+						},
+						execute,
+					);
+				}),
 			);
 		} catch (err) {
 			executionError = toError(err);

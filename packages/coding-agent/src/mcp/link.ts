@@ -113,8 +113,16 @@ class OwnToolRefused extends Error {
 interface OwnToolDispatch {
 	attached: Attached;
 	expect: McpLeaseIdentity;
-	/** At dispatch, check the decoded arguments from the exact request line being sent. */
-	check(params?: { arguments?: unknown }): McpOwnToolRefusal | undefined;
+	/** Authorize the decoded arguments from the exact request line being sent. */
+	authorize(args: unknown): Promise<McpOwnToolRefusal | undefined>;
+	/** Recheck synchronously after authorization, immediately before sending. */
+	check(): McpOwnToolRefusal | undefined;
+}
+
+interface GuardedSend {
+	authorize(): Promise<boolean>;
+	beforeSend(): boolean;
+	sendFailed(error: unknown): void;
 }
 
 /** One attachment and the lines waiting for its tunnel to drain. */
@@ -122,7 +130,7 @@ interface Attached {
 	host: McpAttachment;
 	era: McpEra;
 	/** Unwritten lines in order; `id` names the request a line carries, so it can still be withdrawn. */
-	backlog: { line: string; id?: number; beforeSend?: () => boolean }[];
+	backlog: { line: string; id?: number; guard?: GuardedSend }[];
 	draining: boolean;
 }
 
@@ -245,6 +253,7 @@ export class HostLink implements MCPTransport {
 		args: Record<string, unknown>,
 		expect: McpLeaseIdentity,
 		check: OwnToolDispatch["check"],
+		authorize: OwnToolDispatch["authorize"],
 		signal?: AbortSignal,
 	): Promise<McpOwnToolResult> {
 		const refused = check();
@@ -269,6 +278,7 @@ export class HostLink implements MCPTransport {
 				attached,
 				expect,
 				check,
+				authorize,
 			});
 			reply = { result };
 		} catch (error) {
@@ -608,30 +618,41 @@ export class HostLink implements MCPTransport {
 	 * mark. A line that has to wait keeps `id`, the request it carries, so the
 	 * request can be withdrawn before the host ever sees it.
 	 */
-	#writeLine(attached: Attached, line: string, id?: number, beforeSend?: () => boolean): void {
-		if (attached.draining) {
-			attached.backlog.push({ line, id, beforeSend });
+	#writeLine(attached: Attached, line: string, id?: number, guard?: GuardedSend): void {
+		if (guard || attached.draining) {
+			attached.backlog.push({ line, id, guard });
+			if (!attached.draining) void this.#drain(attached, false);
 			return;
 		}
-		if (beforeSend && !beforeSend()) return;
 		if (!attached.host.tunnel.send(line)) void this.#drain(attached);
 	}
 
-	async #drain(attached: Attached): Promise<void> {
+	async #drain(attached: Attached, waitForDrain = true): Promise<void> {
 		attached.draining = true;
 		try {
 			for (;;) {
-				await attached.host.tunnel.drained();
+				if (waitForDrain) await attached.host.tunnel.drained();
 				if (this.#attached !== attached) return;
 				let full = false;
 				while (!full) {
 					const next = attached.backlog.shift();
 					if (next === undefined) break;
 					if (next.id !== undefined && !this.#pending.has(next.id)) continue;
-					if (next.beforeSend && !next.beforeSend()) continue;
-					full = !attached.host.tunnel.send(next.line);
+					if (next.guard) {
+						if (!(await next.guard.authorize())) continue;
+						if (this.#attached !== attached) return;
+						if (next.id !== undefined && !this.#pending.has(next.id)) continue;
+						if (!next.guard.beforeSend()) continue;
+					}
+					try {
+						full = !attached.host.tunnel.send(next.line);
+					} catch (error) {
+						next.guard?.sendFailed(error);
+						throw error;
+					}
 				}
 				if (!full) return;
+				waitForDrain = true;
 			}
 		} catch (error) {
 			logger.debug("MCP host tunnel write failed", { path: `mcp:${this.#name}`, error });
@@ -883,13 +904,14 @@ export class HostLink implements MCPTransport {
 		};
 
 		const sendCancellation = (reason: string): void => {
-			if (!sent || this.#attached !== attached) return;
+			if (this.#attached !== attached) return;
 			// Still waiting for the tunnel: withdraw it, so the host never runs what its caller gave up on.
 			const queued = attached.backlog.findIndex(entry => entry.id === id);
 			if (queued !== -1) {
 				attached.backlog.splice(queued, 1);
 				return;
 			}
+			if (!sent) return;
 			this.#writeLine(
 				attached,
 				encodeJsonLine({ jsonrpc: "2.0", method: CANCELLED_METHOD, params: { requestId: id, reason } }),
@@ -900,12 +922,41 @@ export class HostLink implements MCPTransport {
 			if (signal && settle(abortReason(signal))) sendCancellation("Request cancelled by the client");
 		};
 
-		const beforeSend = owned
-			? () => {
-					const refused = owned.check(serializedParams) ?? (this.#attached !== attached ? "lease-changed" : undefined);
-					if (!refused) return true;
-					settle(new OwnToolRefused(refused));
-					return false;
+		const sendFailed = (error: unknown): void => {
+			settle(
+				new MCPTransportError({
+					transport: this.#kind,
+					stage: "send",
+					failure: "closed",
+					message: `MCP host tunnel rejected the request: ${error instanceof Error ? error.message : String(error)}`,
+					retryable: true,
+					cause: error,
+				}),
+			);
+		};
+
+		const guard: GuardedSend | undefined = owned
+			? {
+					async authorize() {
+						// Release the drain if this request is cancelled or reaches its deadline during approval.
+						const refused = await Promise.race([
+							owned.authorize(serializedParams?.arguments),
+							promise.then(() => "cancelled" as const, () => "cancelled" as const),
+						]);
+						if (!refused) return true;
+						settle(new OwnToolRefused(refused));
+						return false;
+					},
+					beforeSend: () => {
+						const refused = owned.check() ?? (this.#attached !== attached ? "lease-changed" : undefined);
+						if (refused) {
+							settle(new OwnToolRefused(refused));
+							return false;
+						}
+						sent = true;
+						return true;
+					},
+					sendFailed,
 				}
 			: undefined;
 
@@ -954,19 +1005,10 @@ export class HostLink implements MCPTransport {
 				settle(new McpUpstreamChangedError());
 				return promise;
 			}
-			this.#writeLine(attached, line, id, beforeSend);
-			sent = true;
+			this.#writeLine(attached, line, id, guard);
+			if (!guard) sent = true;
 		} catch (error) {
-			settle(
-				new MCPTransportError({
-					transport: this.#kind,
-					stage: "send",
-					failure: "closed",
-					message: `MCP host tunnel rejected the request: ${error instanceof Error ? error.message : String(error)}`,
-					retryable: true,
-					cause: error,
-				}),
-			);
+			sendFailed(error);
 		}
 
 		try {

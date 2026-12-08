@@ -44,6 +44,7 @@ import {
 } from "../async";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
+import { toolApprovalScope } from "./approval-scope";
 import { BashRunAccess } from "./bash-access";
 import { isBroadRmForcePrompt, stripLiteralRmForce } from "./bash-approval-guards";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
@@ -665,16 +666,19 @@ function* removalOperandCommands(
 
 function checkRemovalOperands(
 	simple: ApprovalSimpleCommand | undefined,
-	allow: BashApprovalPatternRule,
+	wholeRule: BashApprovalPatternRule | undefined,
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
-): MatchedBashRule {
+): MatchedBashRule | undefined {
 	if (!simple) return UNPROVEN_REMOVAL_OPERAND;
 	const words = removalWords(simple);
 	if (!words || words.unknown?.has(0)) return UNPROVEN_REMOVAL_OPERAND;
 	const { rawWords, unknown } = words;
+	let allow = wholeRule?.approval === "allow" ? wholeRule : undefined;
 	let prompt: MatchedBashRule | undefined =
-		!simple.expansionFree || unknown?.size ? UNPROVEN_REMOVAL_OPERAND : undefined;
+		wholeRule?.approval === "prompt" ? { ...wholeRule, operandPrompt: true } : undefined;
+	let matched = wholeRule !== undefined;
+	if (!simple.expansionFree || unknown?.size) prompt ??= UNPROVEN_REMOVAL_OPERAND;
 	for (const { text, withoutAssignsText, segments, ambiguous } of removalOperandCommands(
 		simple,
 		rawWords,
@@ -689,10 +693,14 @@ function checkRemovalOperands(
 				: commandSegmentMatchesBashApprovalPattern(text, rule.match, segments),
 		);
 		if (match?.approval === "deny") return match;
+		if (match?.approval === "allow") allow ??= match;
 		if (match?.approval === "prompt") prompt ??= { ...match, operandPrompt: true };
-		if (!match) prompt ??= UNPROVEN_REMOVAL_OPERAND;
+		if (match) matched = true;
+		else prompt ??= UNPROVEN_REMOVAL_OPERAND;
 	}
-	return prompt ?? allow;
+	// With no removal rule at all, leave the decision to the approval mode.
+	// Once a rule matches, an uncovered operand must not ride on the match.
+	return matched ? (prompt ?? allow) : undefined;
 }
 
 function matchLiteralRmForceRule(
@@ -709,7 +717,7 @@ function matchLiteralRmForceRule(
 	if (!plain) return undefined;
 
 	const plainSegments = [plain.withoutAssignsText, plain.argv.join(" ")];
-	const plainRule = matchPlainBashRule(plain.text, plain, plainSegments, rules, allowedEnvVars);
+	const plainRule = matchPlainBashRule(plain.text, plain, plainSegments, rules, allowedEnvVars, true);
 	if (plainRule?.approval === "deny") return { rule: plainRule };
 
 	// The semantic projection can supersede blanket prompts, never a deny on
@@ -737,9 +745,12 @@ function matchLiteralRmForceRule(
 	if (specificPrompt) return { rule: { ...specificPrompt, operandPrompt: true } };
 	if (plainRule) return { rule: plainRule };
 
-	// A legacy force-only allow still applies when plain rm has no policy match.
+	// Force-only grants retain their existing per-operand checks. Only the
+	// blanket force prompt can fall through to the unmatched approval mode.
 	const originalRule = matchPlainBashRule(command, simple, restrictionSegments, rules, allowedEnvVars);
-	return { rule: originalRule?.approval === "allow" ? originalRule : undefined };
+	return {
+		rule: originalRule?.approval === "prompt" && isBroadRmForcePrompt(originalRule.match) ? undefined : originalRule,
+	};
 }
 
 function matchAllowOrRestrictionRule(
@@ -749,7 +760,7 @@ function matchAllowOrRestrictionRule(
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
 ): MatchedBashRule | undefined {
-	if (simple?.strictlyLiteral && simple.argv[0] === "rm" && simple.argv[1]?.startsWith("-")) {
+	if (simple?.strictlyLiteral && simple.argv[0] === "rm" && simple.argv[1] === "-f") {
 		const projected = matchLiteralRmForceRule(command, simple, restrictionSegments, rules, allowedEnvVars);
 		if (projected) return projected.rule;
 	}
@@ -762,13 +773,14 @@ function matchPlainBashRule(
 	restrictionSegments: readonly string[],
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
+	checkAllRemovalOperands = false,
 ): MatchedBashRule | undefined {
 	const match = rules.find(rule =>
 		rule.approval === "allow"
 			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
 			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments),
 	);
-	if (match?.approval !== "allow") return match;
+	if (match?.approval === "deny" || (match?.approval !== "allow" && !checkAllRemovalOperands)) return match;
 	const executable = simple
 		? simple.argv[0]
 		: tokenizeShellSegments(command)[0]?.find(word => !isShellEnvironmentAssignment(word));
@@ -1279,7 +1291,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
-	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
+	readonly approval = async (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): Promise<ToolApprovalDecision> => {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
@@ -1371,7 +1383,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
 		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
 		const effectiveEnvVars = authority === policy ? policy.allowedEnvVars : authority.allowedEnvVars;
-		const semantic = evaluateBashApprovalViaPdp({
+		const semantic = await evaluateBashApprovalViaPdp({
 			command,
 			analysis,
 			dialect: dialect ?? undefined,
@@ -2515,6 +2527,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				`\`${invokedCommand}\` is a session tool command and cannot run in a PTY; run it without \`pty\`.`,
 			);
 		}
+		const approval = await this.approval({ command: rawCommand, name: rawName }, ctx, { prompts: false });
+		const gate = toolApprovalScope.getStore();
+		if (gate?.toolCallId === toolCallId && typeof approval !== "string") {
+			// Policy or socket state can change while this call waits behind earlier tools.
+			if (approval.policy === "deny") throw new ToolError(approval.reason ?? "Blocked by Bash policy");
+			if (approval.policy === "prompt") await gate.request(approval.reason);
+		}
+		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		// Models trained on Codex call the apply_patch tool as a shell command; omp ships no such
 		// program, so a patch given that way goes to the tool (through its own approval).
 		const shellPatch = applyPatchShellInput(command);
@@ -2553,8 +2573,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it, and the client terminal never runs there.
-		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
-		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
 		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, this.session.cwd) : this.session.cwd);
