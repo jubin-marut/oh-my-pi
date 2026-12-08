@@ -28,7 +28,7 @@ export interface AuthzenAction {
 		command: string;
 		cwd?: string;
 		argv?: readonly string[];
-		baseKind: SemanticBashGuardInput["baseKind"];
+		baseKind: SemanticBashGuardInput["baseKind"] | "unproven_pipeline";
 		basePromptMatch?: string;
 		baseAllowMatch?: string;
 	};
@@ -306,7 +306,20 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 			{ directory: runtime.cwd, sawSymlink: false, uncertain: false },
 			runtime,
 		);
-		if (units.length <= 1) return evaluateRequest(request);
+		// A base allow on the original command is not evidence about an unproven
+		// pipeline input. Mark every request so an earlier generic prompt cannot
+		// mask Cedar's explicit pipeline prompt and reach the fuzzy fallback.
+		const baseKind =
+			request.action.properties.baseKind !== "deny" && units.some(unit => unit.unprovenPipelineInput)
+				? "unproven_pipeline"
+				: request.action.properties.baseKind;
+		if (units.length <= 1) {
+			if (baseKind === request.action.properties.baseKind) return evaluateRequest(request);
+			return evaluateRequest({
+				...request,
+				action: { ...request.action, properties: { ...request.action.properties, baseKind } },
+			});
+		}
 		let strictest: AuthzenResponse | undefined;
 		const rank = (response: AuthzenResponse): number =>
 			response.context.disposition === "deny" ? 2 :
@@ -318,6 +331,7 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 					...request.action,
 					properties: {
 						...request.action.properties,
+						baseKind,
 						command: unit.text,
 						cwd: unit.directory.directory,
 						argv: unit.unknown.length === 0 ? unit.argv : undefined,
