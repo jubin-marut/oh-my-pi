@@ -83,7 +83,22 @@ class DaemonMcpAccess implements McpHostAccess {
 		};
 		try {
 			signal?.throwIfAborted();
-			return { tunnel: await this.#daemon.attach(opened.unit.id, undefined, signal), release };
+			const tunnel = await this.#daemon.attach(opened.unit.id, undefined, signal);
+			return {
+				tunnel,
+				release,
+				ownLease: async () => {
+					const leaseId = lease;
+					if (!leaseId || spec.transport !== "stdio") return;
+					try {
+						const current = await this.#daemon.request({ op: "mcp-own-lease", lease: leaseId });
+						return lease === leaseId ? current.lease : undefined;
+					} catch {
+						// Older daemons have no owner inspection; a count cannot replace it.
+						return;
+					}
+				},
+			};
 		} catch (error) {
 			release();
 			throw error;

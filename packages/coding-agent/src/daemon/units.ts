@@ -685,6 +685,17 @@ export class UnitTable {
 		return {};
 	}
 
+	/** Inspect exactly one live lease; neither a foreign connection nor a stale lease sees the unit. */
+	ownMcpLease(connection: UnitConnection, leaseId: string): DaemonResults["mcp-own-lease"] {
+		const lease = this.#leases.get(leaseId);
+		if (!lease || lease.connection !== connection) return {};
+		const { entry } = lease;
+		const { kind, state, pids } = entry.snapshot;
+		const childPid = pids[0];
+		if (kind !== "mcp" || state !== "ready" || childPid === undefined) return {};
+		return { lease: { leaseId, childPid, exclusive: entry.leases.size === 1 } };
+	}
+
 	async stop(operation: Op<"stop">): Promise<DaemonResults["stop"]> {
 		const entry = this.#resolve(operation.unit);
 		if (operation.generation === undefined || operation.generation === entry.snapshot.generation) {

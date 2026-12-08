@@ -1579,6 +1579,13 @@ export class MCPManager implements MCPManagerApi {
 		return this.#connections.get(name);
 	}
 
+	async ownLease(name: string) {
+		if (!this.#ready.has(name)) return;
+		const connection = this.#connections.get(name);
+		const lease = await connection?.transport.ownLease();
+		return this.#connections.get(name) === connection && this.#ready.has(name) ? lease : undefined;
+	}
+
 	/**
 	 * Connection status of a server: `connected` only while its link is
 	 * attached to the host and its tools were loaded on that attachment,

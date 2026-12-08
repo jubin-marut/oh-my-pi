@@ -22,6 +22,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { UnitPolicy } from "../../daemon/daemon-types";
+import type { McpLeaseSnapshot } from "../../daemon/protocol";
 import { stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { MCPTransportError } from "../errors";
 import type { JsonRpcError, MCPRequestIdFormat } from "../types";
@@ -376,6 +377,8 @@ export interface McpAttachRequest {
 /** A session's hold on a unit. */
 export interface McpAttachment {
 	tunnel: McpTunnel;
+	/** Read only the live stdio lease of this attachment. */
+	ownLease?(): Promise<McpLeaseSnapshot | undefined>;
 	/** Drop the unit lease; the unit stops once nothing else holds it. Idempotent. */
 	release(): void;
 }

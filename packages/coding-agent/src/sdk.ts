@@ -4098,6 +4098,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				...(options.parentAgentId ? { parentId: options.parentAgentId } : {}),
 			}),
 			createAnnotationsAPI,
+			ownedMcpManager && !isSubagentSession
+				? {
+						ownLease: async serverName => {
+							const hostSessionId = sessionManager.getSessionId();
+							const lease = await ownedMcpManager?.ownLease(serverName);
+							if (!lease || !hasSession || session.isDisposed || sessionManager.getSessionId() !== hostSessionId) {
+								return;
+							}
+							return { ...lease, serverName, hostSessionId };
+						},
+					}
+				: undefined,
 		);
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());

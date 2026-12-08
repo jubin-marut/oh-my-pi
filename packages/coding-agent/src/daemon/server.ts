@@ -367,6 +367,8 @@ class Daemon {
 			}
 			case "release":
 				return units.release(state, request.lease);
+			case "mcp-own-lease":
+				return units.ownMcpLease(state, request.lease);
 			case "stop":
 				return units.stop(request);
 			case "detach":

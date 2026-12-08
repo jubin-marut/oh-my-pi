@@ -193,6 +193,12 @@ export class HostLink implements MCPTransport {
 		return this.#status;
 	}
 
+	async ownLease() {
+		const attached = this.#attached;
+		const lease = await attached?.host.ownLease?.();
+		return this.#attached === attached ? lease : undefined;
+	}
+
 	/**
 	 * Resolve the server's era and attach to its unit.
 	 *

@@ -41,10 +41,11 @@ const CONFIGS: Record<string, MCPStdioServerConfig> = {
  * stdin closes.
  */
 const PEER_SCRIPT = `
+import { daemonClient } from ${JSON.stringify(path.join(SRC, "daemon", "client.ts"))};
 import { holdSharedMcp } from ${JSON.stringify(path.join(SRC, "mcp", "host", "access.ts"))};
 import { MCPManager } from ${JSON.stringify(path.join(SRC, "mcp", "manager.ts"))};
 
-const [cwd, idleMs, configs] = JSON.parse(process.argv[2]);
+const [cwd, idleMs, configs, foreignLeaseId] = JSON.parse(process.argv[2]);
 const shared = holdSharedMcp(true);
 const manager = new MCPManager(cwd, undefined, idleMs);
 await manager.connectServers(configs, {});
@@ -52,7 +53,9 @@ const tool = manager.getTools().find(tool => tool.mcpToolName === "whoami");
 if (!tool) throw new Error("whoami is not registered");
 const result = await tool.execute("peer-call", {}, () => {}, {});
 const { pid } = JSON.parse(result.content[0].text);
-console.log(JSON.stringify({ pid, links: manager.getServerRuntime(${JSON.stringify(MODERN)})?.links }));
+const own = await manager.ownLease(${JSON.stringify(MODERN)});
+const foreign = await (await daemonClient()).request({ op: "mcp-own-lease", lease: foreignLeaseId });
+console.log(JSON.stringify({ pid, own, foreign }));
 for await (const _ of Bun.stdin.stream()) {
 	// Attached until the test closes stdin.
 }
@@ -152,15 +155,19 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	);
 
 	it(
-		"a session in another OS process is served by the same modern server process",
+		"real broker reveals each attached session's own lease but no other session's lease",
 		async () => {
 			await connect();
 			const modernPid = await whoami();
+			const initial = await manager.ownLease(MODERN);
+			if (!initial) throw new Error("the owning manager cannot inspect its stdio lease");
+			expect(initial).toMatchObject({ childPid: modernPid, exclusive: true });
+			expect(await manager.ownLease("not-mounted")).toBeUndefined();
 			const script = path.join(harness.dir, "peer-session.ts");
 			await Bun.write(script, PEER_SCRIPT);
 
 			const child = Bun.spawn(
-				[process.execPath, script, JSON.stringify([harness.dir, IDLE_MS, { [MODERN]: CONFIGS[MODERN] }])],
+				[process.execPath, script, JSON.stringify([harness.dir, IDLE_MS, { [MODERN]: CONFIGS[MODERN] }, initial.leaseId])],
 				// Explicit: the harness repointed the daemon dir after this process started.
 				{ cwd: path.join(SRC, ".."), env: { ...process.env }, stdin: "pipe", stdout: "pipe", stderr: "inherit" },
 			);
@@ -174,16 +181,39 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 				printed += decoder.decode(value, { stream: true });
 			}
 			reader.releaseLock();
-			const peer = JSON.parse(printed) as { pid: number; links: number };
+			const peer = JSON.parse(printed) as {
+				pid: number;
+				own: { leaseId: string; childPid: number; exclusive: boolean };
+				foreign: { lease?: unknown };
+			};
 			harness.track(peer.pid);
 
 			expect(peer.pid).toBe(modernPid);
+			expect(peer.foreign.lease).toBeUndefined();
+			expect(peer.own).toMatchObject({ childPid: modernPid, exclusive: false });
+			expect(peer.own.leaseId).not.toBe(initial.leaseId);
+			expect(await manager.ownLease(MODERN)).toEqual({ ...initial, exclusive: false });
 			// Both sessions are attached right now, and the server did not restart for the second.
 			await waitFor(() => manager.getServerRuntime(MODERN)?.links === 2, "two links on the modern unit", WAIT_MS);
 			expect(await whoami()).toBe(modernPid);
 
 			child.stdin.end();
 			expect(await child.exited).toBe(0);
+			await waitFor(async () => (await manager.ownLease(MODERN))?.exclusive, "first session exclusively leased", WAIT_MS);
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"reports the new child pid instead of stale lease data after an MCP restart",
+		async () => {
+			await connect();
+			const oldPid = await legacyPid();
+			expect(await manager.ownLease(LEGACY)).toMatchObject({ childPid: oldPid, exclusive: true });
+			await manager.reconnectServer(LEGACY, { manual: true });
+			const newPid = await legacyPid();
+			expect(newPid).not.toBe(oldPid);
+			expect(await manager.ownLease(LEGACY)).toMatchObject({ childPid: newPid, exclusive: true });
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);

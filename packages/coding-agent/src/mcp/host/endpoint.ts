@@ -606,6 +606,10 @@ export class McpEndpoint implements ModuleUnit {
 		return snapshot;
 	}
 
+	get stdioPid(): number | undefined {
+		return this.#spec.transport === "stdio" && this.#state === "running" ? this.#current?.peer.pid : undefined;
+	}
+
 	// ── links ────────────────────────────────────────────────────────────────
 
 	#detach(link: Link): void {

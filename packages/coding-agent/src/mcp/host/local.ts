@@ -159,8 +159,15 @@ export class LocalMcpHost implements McpHostAccess {
 		unit.endpoint.attach(unitEnd);
 		const held = unit;
 		let released = false;
+		let leaseId: string | undefined;
 		return {
 			tunnel: sessionEnd,
+			ownLease: async () => {
+				const childPid = held.endpoint.stdioPid;
+				if (released || this.#units.get(key) !== held || childPid === undefined) return;
+				leaseId ??= crypto.randomUUID();
+				return { leaseId, childPid, exclusive: held.leases === 1 };
+			},
 			release: () => {
 				if (released) return;
 				released = true;
