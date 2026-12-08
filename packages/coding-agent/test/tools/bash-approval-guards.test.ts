@@ -146,6 +146,40 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			expect(resolveApproval(bash, { command: cmd }, "yolo").policy).toBe("allow");
 		});
 	});
+	it("clears the broad push prompt only for proven feature pushes with output filters", () => {
+		withGitRepo((cwd, git) => {
+			git(["branch", "feat"]);
+			const bash = createBashTool({ "bash.patterns": [{ match: "git push *", approval: "prompt" }] }, { cwd });
+			const push = "git push -q -u origin feat";
+			for (const [command, policy] of [
+				[push, "allow"],
+				[`${push} 2>&1 | tail -n 1`, "allow"],
+				[`cd ${cwd} && ${push} 2>&1 | tail -n 1`, "allow"],
+				[`BRANCH=feat && git push origin "$BRANCH" 2>&1 | head -n 1 | wc -l`, "allow"],
+				[`${push} | grep -E '^https'`, "allow"],
+				[`cd ${cwd} && ${push} | grep -E '^https'`, "allow"],
+				[`${push} >&2 | cat | cut -c 1 | tr a-z A-Z | sort -u | uniq -c`, "allow"],
+				[`${push} 2>&1 | tee out.txt`, "prompt"],
+				[`${push} 2>&1 | sh`, "prompt"],
+				[`${push} 2>&1 | xargs echo`, "prompt"],
+				[`${push} > out.txt | tail -n 1`, "prompt"],
+				[`${push} 2>&1 | tail -n 1 > out.txt`, "prompt"],
+				[`${push} 2>&1 | (tail -n 1)`, "prompt"],
+				[`${push} 2>&1 | tail -n "$(echo 1)"`, "prompt"],
+				[`${push} 2>&1 | tail -nf 1`, "prompt"],
+				[`${push} 2>&1 | tail -10f`, "prompt"],
+				[`${push} 2>&1 | tail --follow=name`, "prompt"],
+				[`${push} 2>&1 | grep -Er '^https'`, "prompt"],
+				[`${push} 2>&1 | grep '^https' file.txt`, "prompt"],
+				[`${push} 2>&1 | sort --output=out.txt`, "prompt"],
+				[`${push} 2>&1 | sort -o out.txt`, "prompt"],
+				[`${push} 2>&1 | uniq - out.txt`, "prompt"],
+				["git push -q -u origin main 2>&1 | tail -n 1", "prompt"],
+			] as const) {
+				expect(resolveApproval(bash, { command }, "yolo").policy, command).toBe(policy);
+			}
+		});
+	});
 	it("allows read-only git config chained with non-git commands under git config * rule, while prompting writes", () => {
 		const bash = createBashTool({ "bash.patterns": [{ match: "git config *", approval: "prompt" }] }, { cwd: "/tmp" });
 		expect(resolveApproval(bash, { command: "printf 'tools\\n' && git config --get user.name" }, "yolo").policy).toBe(

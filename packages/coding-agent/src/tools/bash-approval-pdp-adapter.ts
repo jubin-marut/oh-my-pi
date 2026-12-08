@@ -300,11 +300,12 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 		};
 	};
 	return (request, runtime) => {
-		const { units } = extractCommandUnits(runtime.command, runtime.analysis, {
-			directory: runtime.cwd,
-			sawSymlink: false,
-			uncertain: false,
-		});
+		const { units } = extractCommandUnits(
+			runtime.command,
+			runtime.analysis,
+			{ directory: runtime.cwd, sawSymlink: false, uncertain: false },
+			runtime,
+		);
 		if (units.length <= 1) return evaluateRequest(request);
 		let strictest: AuthzenResponse | undefined;
 		const rank = (response: AuthzenResponse): number =>
