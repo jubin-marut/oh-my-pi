@@ -36,7 +36,7 @@ export type ShellToken = { kind: "word"; raw: string; value: string } | { kind: 
  * quote/escape-removed word, `raw` its verbatim spelling; separators are runs of spaces, tabs, and
  * the operator characters `\n ; & | ( )`.
  */
-export function lexShellCommand(command: string): ShellToken[] {
+export function lexShellCommand(command: string, splitRedirects = false): ShellToken[] {
 	const tokens: ShellToken[] = [];
 	let value = "";
 	let wordStart = -1;
@@ -93,6 +93,7 @@ export function lexShellCommand(command: string): ShellToken[] {
 			ch === "&" ||
 			ch === "|" ||
 			ch === "(" ||
+			(splitRedirects && (ch === "<" || ch === ">")) ||
 			ch === ")"
 		) {
 			endWord(i);

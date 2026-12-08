@@ -102,6 +102,10 @@ const POSIX_SHELLS = new Set([
 	"nu",
 ]);
 
+
+export function isShellCommandInterpreter(name: string): boolean {
+	return POSIX_SHELLS.has(name);
+}
 const SHELL_INTERPRETER_COMMANDS = new Set([...POSIX_SHELLS, "busybox", "env", "nocorrect", "noglob", "sudo"]);
 
 /** Raw shell control characters rejected for non-POSIX single-command `allow` fallback. */
@@ -387,7 +391,7 @@ function scanOptionFlags(
 	return false;
 }
 
-function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
+export function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
 	let offset = 0;
 	for (let depth = 0; depth < 8 && offset < argv.length; depth++) {
 		if (globIndices?.has(offset)) return "reject";
@@ -501,7 +505,7 @@ export function hasReinterpretableExecutionArg(argv: readonly string[], globWord
 
 	const name = commandBasename(argv[offset]!).toLowerCase();
 	if (name === "eval" || name === "xargs") return true;
-	if (POSIX_SHELLS.has(name)) return scanOptionFlags(argv, offset + 1, POSIX_SHELL_SPEC, globSet);
+	if (isShellCommandInterpreter(name)) return scanOptionFlags(argv, offset + 1, POSIX_SHELL_SPEC, globSet);
 	if (name === "pwsh" || name === "powershell") {
 		return hasPwshReinterpretableArg(argv, offset, name === "powershell");
 	}

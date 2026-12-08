@@ -395,6 +395,38 @@ describe("bash critical patterns", () => {
 		}
 	});
 
+	it.each([
+		'mcp__durable_send inbox "x; rm -rf ~/ removal" --idempotency-key k',
+		"echo 'rm -rf /'",
+		"echo shutdown",
+		"cat <<EOF\nrm -rf ~/\nEOF",
+		"cat<<'EOF'\nrm -rf ~/\nEOF",
+		"echo ok # ignored; rm -rf /",
+		"xargs echo 'rm -rf /'",
+		"bash -c \"echo 'rm -rf /'\"",
+	])("does not deny command-shaped data in %j", command => {
+		for (const overrides of [{}, patterns(["*", "allow"])]) {
+			expect(resolveApproval(createBashTool(overrides), { command }, "yolo").policy).not.toBe("deny");
+		}
+	});
+
+	it.each([
+		"rm -rf ~/",
+		"ls; rm -rf /",
+		"ls | rm -rf /",
+		"bash -c 'rm -rf ~/'",
+		'sh -c "rm -rf /"',
+		"eval 'rm -rf ~'",
+		"xargs -n 1 sh -c 'rm -rf /'",
+		"rm -rf />log",
+		'echo "$(rm -rf /)"',
+		"xargs rm -rf /",
+		"rm -rf /; echo '",
+	])("keeps the critical floor for %j", command => {
+		expect(bashApproval(command)).toMatchObject({ ...CRITICAL, reason: ROOT_REASON });
+		expect(resolveApproval(createBashTool(), { command }, "yolo")).toMatchObject(CRITICAL);
+	});
+
 	it("denies compound critical commands and leaves noncritical neighbors mode-controlled", () => {
 		const bash = createBashTool(compound(["*", "allow"]));
 		for (const mode of ["yolo", "write", "always-ask"] as const) {
