@@ -45,6 +45,7 @@ import {
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
+import { isGenericReviewRefPrompt } from "./bash-approval-guards";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -1282,6 +1283,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,
 			baseAllowMatch: decision.kind === "allow" ? decision.rule?.match : undefined,
+			hasRemainingPatternRestriction:
+				prompted && !analysis?.single && isGenericReviewRefPrompt(prompted.rule.match)
+					? skipPrompt => {
+							const hasRestriction = (layer: BashPatternPolicy) => {
+								const remaining = resolveBashPatternDecision(
+									command,
+									analysis,
+									extraRestrictionSegments,
+									compoundClauses,
+									layer.rules.filter(rule => rule.approval !== "prompt" || !skipPrompt(rule.match)),
+									layer.allowedEnvVars,
+								);
+								return remaining.kind === "prompt" || remaining.kind === "deny";
+							};
+							return hasRestriction(policy) || (authority !== policy && hasRestriction(authority));
+						}
+					: undefined,
 			cliPolicies: cfgBashCliPolicies.get(this.session.settings),
 			matchesPattern: commandMatchesBashApprovalPattern,
 		});
