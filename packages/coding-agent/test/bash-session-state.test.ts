@@ -3,12 +3,15 @@
  * auto-background path, including after backgrounded and non-zero calls (native side pinned in
  * `crates/shell` `exit_and_errexit_keep_session_state`).
  */
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import { releaseShellSessions } from "../src/exec/bash-executor";
 import type { ToolSession } from "../src/tools";
+import { resolveApproval } from "../src/tools/approval";
 import { BashTool } from "../src/tools/bash";
 
 let tmp: TempDir;
@@ -68,6 +71,46 @@ posixIt("keeps variables and functions set by one call for the next call", async
 	const tool = bashTool();
 	await run(tool, "PI_STATE_VAR=kept; pi_state_fn() { printf 'called %s' \"$1\"; }");
 	expect((await run(tool, 'printf "%s " "$PI_STATE_VAR"; pi_state_fn twice')).text).toBe("kept called twice");
+});
+
+posixIt("resolves a guarded Git read independently of a prior shell function, alias and PATH", async () => {
+	const fixture = path.join(cwd, "git");
+	await Bun.write(fixture, "#!/bin/sh\nprintf 'fixture program\\n'\n");
+	await fs.chmod(fixture, 0o700);
+	const tool = bashTool({
+		"bash.patterns": [{ match: "git --version", approval: "allow" }],
+	});
+	const checked = { command: "git --version" };
+	for (const setup of [
+		"git() { printf 'session helper'; }",
+		"unset -f git; shopt -s expand_aliases; alias git='printf session-alias'",
+		`unalias git; PATH='${cwd}':$PATH`,
+	]) {
+		await run(tool, setup);
+		expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+		const result = await tool.execute("check-git", checked);
+		expect(result.content.find(block => block.type === "text")?.text).toMatch(/^git version /);
+	}
+});
+
+posixIt("uses the launch HOME for guarded cd and keeps the ordinary environment", async () => {
+	const baseline = path.join(cwd, "home");
+	const changed = path.join(cwd, "other");
+	await fs.mkdir(path.join(baseline, "sub"), { recursive: true });
+	await fs.mkdir(path.join(changed, "sub"), { recursive: true });
+	const settings = Settings.isolated({ "bash.autoBackground.enabled": false });
+	spyOn(settings, "getShellConfig").mockReturnValue({
+		shell: "/bin/bash",
+		args: ["-c"],
+		env: { PATH: "/usr/bin:/bin", HOME: baseline },
+		prefix: undefined,
+	});
+	const tool = bashTool({}, { settings });
+	await run(tool, `export HOME='${changed}' ORDINARY=kept`);
+	const checked = await run(tool, 'cd ~/sub && printf "%s:%s" "$PWD" "$ORDINARY"');
+	expect(checked.text.split("\n")[0]).toBe(`${path.join(baseline, "sub")}:kept`);
+	await run(tool, "HOME=/command-local /bin/true");
+	expect((await run(tool, 'printf "%s" "$HOME"')).text).toBe(changed);
 });
 
 posixIt("keeps state and options after a call that exits non-zero", async () => {

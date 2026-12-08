@@ -41,6 +41,7 @@ export function githubMutationApproval(
 	argv: readonly string[],
 	unknown: readonly number[],
 	prWritesOnly = false,
+	onGithubProgram?: () => void,
 ): string | undefined {
 	const dynamic = unknown.length ? new Set(unknown) : NO_DYNAMIC_ARGS;
 	let start = 0;
@@ -51,7 +52,10 @@ export function githubMutationApproval(
 	// wrappers remain subject to the caller's existing wrapper policy.
 	while (start < argv.length && !dynamic.has(start)) {
 		const executable = path.basename(argv[start]!);
-		if (executable === "gh") return inspectGh(argv, dynamic, start + 1, prWritesOnly);
+		if (executable === "gh") {
+			onGithubProgram?.();
+			return inspectGh(argv, dynamic, start + 1, prWritesOnly);
+		}
 		if (executable === "ghx") {
 			if (
 				argv[start + 1] !== "run" ||
@@ -62,6 +66,7 @@ export function githubMutationApproval(
 			)
 				return undefined;
 			// ghx prepends gh; the word after -- is a gh subcommand.
+			onGithubProgram?.();
 			return inspectGh(argv, dynamic, start + 4, prWritesOnly);
 		}
 		let next = start + 1;

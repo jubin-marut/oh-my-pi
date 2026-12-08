@@ -479,12 +479,16 @@ describe("bash critical patterns", () => {
 
 	it.each([
 		["plain commands", ["rm file.txt", "echo hello", "npm run reboot-tests", "chmod -R 644 ./build"]],
-		["non-system targets", ["source ./local-script.sh", "tee /var/log/app.log", "rm -v /tmp/scratch"]],
+		["non-system targets", ["tee /var/log/app.log", "rm -v /tmp/scratch"]],
 		["relative recursive removal", ["rm -rf -- ./build", "rm --recursive --force ./dist"]],
 		["dd to null sinks", ["dd if=a of=/dev/null bs=4m count=100", "dd if=/dev/sda of=/dev/null bs=1M count=10"]],
 		["dd to stdout", ["dd if=a of=/dev/stdout", "dd if=a of=/dev/fd/1 status=none", "dd if=a of=/dev/null 2>&1"]],
 	] satisfies [string, string[]][])("does not flag %s", (_label, commands) => {
 		for (const command of commands) expect(bashApproval(command)).toBe("exec");
+	});
+
+	it("prompts for a local source instead of treating it as a critical denial", () => {
+		expect(bashApproval("source ./local-script.sh")).toMatchObject({ tier: "exec", policy: "prompt" });
 	});
 
 	it.each([

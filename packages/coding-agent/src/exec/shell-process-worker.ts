@@ -10,8 +10,7 @@
  * services and `pty` commands run this way.
  *
  * There is no session here. The script the process sources first
- * (`--source`) mounts the URL paths its command may name (`urlmap`) and
- * defines the functions and aliases of the session it was started from.
+ * (`--source`) mounts the URL paths its command may name (`urlmap`).
  */
 import * as fs from "node:fs";
 import { Shell } from "@oh-my-pi/pi-natives";

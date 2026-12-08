@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Bash approval rules now use the same command resolution as execution; earlier functions, aliases, and `PATH` or `HOME` changes no longer affect automatically approved commands.
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.
 - Proven-safe Git feature pushes no longer prompt just because tests or repository scripts run first in the same worktree.
 - Bash allow rules for `rm`, `rmdir`, and `unlink` now require approval for any path that is not individually allowed or cannot be determined before execution.

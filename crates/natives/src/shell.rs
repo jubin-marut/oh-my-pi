@@ -32,6 +32,7 @@ use omp_shell::{
 	},
 	bash::trace::viz::{self, model},
 	execute_shell as core_execute_shell, minimizer,
+	session::ApprovedResolution,
 };
 
 use self::{commands::ShellCommands, speech::ShellSpeech, vfs::ShellFilesystem};
@@ -371,6 +372,15 @@ impl From<ShellOptions> for CoreShellOptions {
 			extras:        Some(task::filesystem_runtime()),
 		}
 	}
+}
+
+/// Native command resolution pinned by the approval decision for one run.
+#[napi(object, object_to_js = false)]
+pub struct ShellResolution {
+	/// Launch values of PATH, HOME and (on Windows) PATHEXT.
+	pub env: HashMap<String, String>,
+	/// External programs inspected by approval, keyed by their command spelling.
+	pub programs: HashMap<String, String>,
 }
 
 /// Options for running a shell command.
@@ -773,6 +783,33 @@ impl Shell {
 		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
 		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
+		self.run_inner(env, options, None, on_chunk)
+	}
+
+	/// Run against the approved resolution view, regardless of persistent shell state.
+	#[napi]
+	pub fn run_approved<'env>(
+		&self,
+		env: &'env Env,
+		options: ShellRunOptions<'env>,
+		resolution: ShellResolution,
+		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
+		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
+	) -> Result<PromiseRaw<'env, ShellRunResult>> {
+		let pairs = |values: HashMap<String, String>| {
+			values.into_iter().map(|(name, value)| (name.into(), value.into())).collect::<Vec<_>>()
+		};
+		let approved = ApprovedResolution { env: pairs(resolution.env), programs: pairs(resolution.programs).into() };
+		self.run_inner(env, options, Some(approved), on_chunk)
+	}
+
+	fn run_inner<'env>(
+		&self,
+		env: &'env Env,
+		options: ShellRunOptions<'env>,
+		approved_resolution: Option<ApprovedResolution>,
+		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
+	) -> Result<PromiseRaw<'env, ShellRunResult>> {
 		let cancel_token = match &options.deadline {
 			Some(deadline) => {
 				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), options.signal)
@@ -790,6 +827,7 @@ impl Shell {
 			trace:      options.trace.map(|trace| Arc::clone(&trace.inner)),
 			speech:     options.speech.map(ShellSpeech::into_host),
 			commands:   options.commands.map(ShellCommands::into_commands),
+			approved_resolution,
 		};
 		task::future(env, "shell.run", async move {
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
@@ -1353,6 +1391,7 @@ mod tests {
 						trace:      None,
 						speech:     None,
 						commands:   None,
+						approved_resolution: None,
 					},
 					Some(tx),
 					CancelToken::default(),
@@ -1404,6 +1443,7 @@ mod tests {
 						pipe_taps:  None,
 						trace:      None,
 						speech:     None,
+						approved_resolution: None,
 						commands:   None,
 					},
 					None,
@@ -1448,6 +1488,7 @@ mod tests {
 						trace:      None,
 						speech:     None,
 						commands:   None,
+						approved_resolution: None,
 					},
 					Some(tx),
 					cancel,

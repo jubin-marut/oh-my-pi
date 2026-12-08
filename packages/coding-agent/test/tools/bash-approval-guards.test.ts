@@ -154,6 +154,13 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
+	it("does not auto-approve standard-PATH lookup using a configured-PATH permit", () => {
+		const command = "command -p printf hello";
+		const guarded = createBashTool({ "bash.patterns": [{ match: "command *", approval: "allow" }] });
+		expect(resolveApproval(guarded, { command }, "yolo").policy).toBe("prompt");
+		expect(resolveApproval(createBashTool(), { command }, "yolo").policy).toBe("allow");
+	});
+
 	it("preserves deny precedence over semantic mutation guards", () => {
 		const bash = createBashTool({
 			"bash.patterns": [...allowAll, { match: "gh * PATCH *", approval: "deny" }],
