@@ -100,6 +100,7 @@ import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
+	rawWordIsDynamic,
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
@@ -439,6 +440,26 @@ const UNPROVEN_REMOVAL_OPERAND: MatchedBashRule = {
 	operandPrompt: true,
 };
 
+function removalWords(simple: ApprovalSimpleCommand): { rawWords: string[]; unknown?: Set<number> } | undefined {
+	const { argv, rawWords, unknownWordIndices } = simple;
+	if (rawWords && unknownWordIndices) {
+		return { rawWords, unknown: unknownWordIndices.length ? new Set(unknownWordIndices) : undefined };
+	}
+
+	// Older addons only expose decoded argv. Use the legacy projection, which
+	// never allows a command unless the lexical words line up with native argv.
+	const words = lexShellCommand(simple.text).filter(token => token.kind === "word");
+	const start = simple.assignNames.length;
+	if (words.length !== start + argv.length) return undefined;
+	const unknown = simple.strictlyLiteral ? undefined : new Set(simple.globWordIndices);
+	for (const [i, arg] of argv.entries()) {
+		const word = words[start + i]!;
+		if (unknown && rawWordIsDynamic(word.raw)) unknown.add(i);
+		if (!unknown?.has(i) && word.value !== arg) return undefined;
+	}
+	return { rawWords: words.map(word => word.raw), unknown };
+}
+
 function checkRemovalOperands(
 	simple: ApprovalSimpleCommand | undefined,
 	allow: BashApprovalPatternRule,
@@ -447,11 +468,11 @@ function checkRemovalOperands(
 ): MatchedBashRule {
 	if (!simple) return UNPROVEN_REMOVAL_OPERAND;
 
-	// Project from the parser's word boundaries: a substitution with spaces is
-	// still one unknown word and must not hide the following literal operands.
+	const words = removalWords(simple);
+	if (!words) return UNPROVEN_REMOVAL_OPERAND;
+	const { rawWords, unknown } = words;
+	const { argv } = simple;
 	const start = simple.assignNames.length;
-	const { argv, rawWords, unknownWordIndices } = simple;
-	const unknown = unknownWordIndices.length ? new Set(unknownWordIndices) : undefined;
 	if (unknown?.has(0)) return UNPROVEN_REMOVAL_OPERAND;
 
 	let endOfOptions = 1;

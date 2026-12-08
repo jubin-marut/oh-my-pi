@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import * as natives from "@oh-my-pi/pi-natives";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { Settings } from "../../src/config/settings";
 import { EditTool } from "../../src/edit";
@@ -519,9 +520,39 @@ describe("bash.patterns", () => {
 		expect(bashApproval("rm -rf $X /", overrides)).toEqual(denied("rm -rf /"));
 		expect(bashApproval('rm -rf "$X" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
 		expect(bashApproval('rm -rf "$(printf other)" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
-		expect(bashApproval("rm -rf $(echo a b) /", overrides)).toEqual(denied("rm -rf /"));
 		expect(bashApproval("rm -rf $X /tmp/oath-a", overrides)).toMatchObject({ policy: "prompt" });
-		expect(bashApproval("rm -rf $(pwd) /tmp/oath-a", overrides)).toMatchObject({ policy: "prompt" });
+	});
+
+	it.skipIf(!natives.analyzeBashApproval("echo literal", "bash").single?.rawWords)(
+		"uses native word boundaries to check literal operands after an unquoted substitution",
+		() => {
+			const overrides = patterns(["rm -rf /", "deny"], ["rm -rf *", "allow"]);
+			expect(bashApproval("rm -rf $(echo a b) /", overrides)).toEqual(denied("rm -rf /"));
+		},
+	);
+
+	it("keeps per-operand approval decisions with legacy native analysis", () => {
+		const analyze = natives.analyzeBashApproval;
+		const legacy = (simple: natives.ApprovalSimpleCommand | undefined) => {
+			if (!simple) return undefined;
+			const { rawWords: _rawWords, unknownWordIndices: _unknownWordIndices, ...rest } = simple;
+			return rest as natives.ApprovalSimpleCommand;
+		};
+		using _analysis = spyOn(natives, "analyzeBashApproval").mockImplementation((command, dialect) => {
+			const analysis = analyze(command, dialect);
+			return {
+				...analysis,
+				single: legacy(analysis.single),
+				andChain: analysis.andChain?.map(clause => ({ ...clause, simple: legacy(clause.simple) })),
+			};
+		});
+		const overrides = compound(["ls", "allow"], ["rm -rf /opt/blocked", "deny"], ["rm -rf /tmp/*", "allow"]);
+		expect(bashApproval("rm -rf /tmp/oath-a /tmp/oath-b", overrides)).toEqual(ALLOW);
+		expect(bashApproval("rm -rf /tmp/oath-a /opt/blocked", overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(bashApproval("rm -rf /tmp/oath-a /other", overrides)).toMatchObject({ policy: "prompt" });
+		expect(bashApproval("ls && rm -rf /tmp/oath-a /tmp/oath-b", overrides)).toEqual(ALLOW);
+		expect(bashApproval("ls && rm -rf /tmp/oath-a /opt/blocked", overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(bashApproval("rm -rf /tmp/oath-a $(pwd)", overrides)).toMatchObject({ policy: "prompt" });
 	});
 
 	it("matches multi-wildcard bash patterns in linear time on long commands", () => {
