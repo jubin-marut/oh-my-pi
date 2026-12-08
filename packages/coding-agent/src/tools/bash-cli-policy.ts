@@ -37,7 +37,75 @@ function matchesFlag(token: string, flag: string): boolean {
 	return false;
 }
 
-function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPolicyVerdict {
+/** Strict read grammar shared with the legacy Git-config prompt exception. */
+export function matchesKeyRead(
+	argv: readonly string[],
+	start: number,
+	read: NonNullable<BashCliSubcommandPolicy["allowKeyRead"]>,
+	allowFlags: readonly string[],
+): boolean {
+	let first: string | undefined;
+	let second: string | undefined;
+	let count = 0;
+	let sawReadFlag = false;
+	for (let i = start; i < argv.length; i++) {
+		const token = argv[i]!;
+		if (token === "--") return false;
+		if (token.startsWith("-")) {
+			if (
+				read.scopeFlags.some(flag => (flag.endsWith("=*") ? token.startsWith(flag.slice(0, -1)) : token === flag))
+			) {
+				continue;
+			}
+			if (sawReadFlag || !allowFlags.includes(token)) return false;
+			sawReadFlag = true;
+		} else {
+			if (count === 0) first = token;
+			else if (count === 1) second = token;
+			count++;
+		}
+	}
+
+	if (sawReadFlag) return true;
+	const verbArity = first === undefined ? undefined : read.verbs?.[first];
+	if (verbArity === 0) return count === 1;
+	const key = verbArity === 1 ? (count === 2 ? second : undefined) : (count === 1 ? first : undefined);
+	return key !== undefined && !key.includes("=") && new RegExp(read.keyPattern, "u").test(key);
+}
+
+function matchesKeyWrite(
+	argv: readonly string[],
+	start: number,
+	write: NonNullable<BashCliSubcommandPolicy["allowKeyWrite"]>,
+): boolean {
+	if (write.verb === "set" && argv[start] === "set") start++;
+	if (argv[start] === "--local" && write.scopeFlags.includes("--local")) start++;
+	if (argv.length !== start + 2) return false;
+	const key = argv[start]!;
+	if ((key !== "user.name" && key !== "user.email") || !write.keys.includes(key)) return false;
+	const value = argv[start + 1]!;
+	return value === "-" || !value.startsWith("-");
+}
+
+export const BROAD_GIT_CONFIG_PROMPTS: readonly string[] = [
+	"git config",
+	"git config *",
+	"git -C * config",
+	"git -C * config *",
+];
+
+/** The generic patterns this policy may supersede; narrower Git rules remain binding. */
+export function isBroadGitConfigPrompt(pattern: string): boolean {
+	return BROAD_GIT_CONFIG_PROMPTS.includes(pattern);
+}
+
+type AuthorizeKeyWrite<Unit> = (unit: Unit, cli: string, subcommand: string) => boolean;
+
+function evaluateUnit<Unit extends ArgvCommandUnit>(
+	unit: Unit,
+	policies: BashCliPolicies,
+	authorizeKeyWrite?: AuthorizeKeyWrite<Unit>,
+): CliPolicyVerdict {
 	const unknown = new Set(unit.unknown);
 	const unwrapped = unwrapArgv(unit.argv, unknown);
 	if (!unwrapped) return { kind: "none" };
@@ -140,8 +208,21 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 		}
 	}
 
+	if (
+		subPolicy.allowKeyRead &&
+		unknown.size === 0 &&
+		matchesKeyRead(argv, restStart, subPolicy.allowKeyRead, allowFlags)
+	) {
+		return { kind: "allow" };
+	}
+	if (subPolicy.allowKeyWrite && unknown.size === 0 && matchesKeyWrite(argv, restStart, subPolicy.allowKeyWrite)) {
+		return authorizeKeyWrite?.(unit, unwrapped.cli, subcommand)
+			? { kind: "allow" }
+			: { kind: "prompt", reason: `${unwrapped.cli} ${subcommand} (unproven key write scope)` };
+	}
+
 	// Check allowVerbs against the first positional (non-flag) argument after the subcommand.
-	if (allowVerbs.length > 0) {
+	if (!subPolicy.allowKeyRead && allowVerbs.length > 0) {
 		let verbIdx = -1;
 		for (let j = restStart; j < argv.length; j++) {
 			const tok = argv[j]!;
@@ -165,7 +246,7 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 	}
 
 	// Check allowFlags (e.g. git config --get / --list) when at least one allowFlag is present.
-	if (allowFlags.length > 0) {
+	if (!subPolicy.allowKeyRead && allowFlags.length > 0) {
 		let sawAllowFlag = false;
 		let sawUnknownFlag = false;
 		for (let j = restStart; j < argv.length; j++) {
@@ -197,9 +278,10 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
  *
  * Precedence across units: `deny` > `prompt` > `allow` (only when every unit matched `allow`) > `none`.
  */
-export function evaluateBashCliPolicies(
-	units: readonly ArgvCommandUnit[],
+export function evaluateBashCliPolicies<Unit extends ArgvCommandUnit>(
+	units: readonly Unit[],
 	policies: BashCliPolicies | undefined,
+	authorizeKeyWrite?: AuthorizeKeyWrite<Unit>,
 ): CliPolicyVerdict {
 	if (!policies || Object.keys(policies).length === 0 || units.length === 0) {
 		return { kind: "none" };
@@ -210,7 +292,7 @@ export function evaluateBashCliPolicies(
 
 	for (const unit of units) {
 		if (unit.argv.length === 0) continue;
-		const verdict = evaluateUnit(unit, policies);
+		const verdict = evaluateUnit(unit, policies, authorizeKeyWrite);
 		if (verdict.kind === "deny") return verdict;
 		if (verdict.kind === "prompt") {
 			promptVerdict ??= verdict;

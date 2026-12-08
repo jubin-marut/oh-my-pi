@@ -46,6 +46,7 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
+import { BROAD_GIT_CONFIG_PROMPTS, isBroadGitConfigPrompt } from "./bash-cli-policy";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
@@ -748,6 +749,7 @@ function resolveBashPatternDecision(
 	compoundClauses: readonly (ApprovalAndClause & { simple: ApprovalSimpleCommand })[] | null,
 	patternRules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
+	allowProvenConfigClauses = false,
 ): BashPatternDecision {
 	if (compoundClauses) {
 		let promptRule: MatchedBashRule | undefined;
@@ -774,7 +776,17 @@ function resolveBashPatternDecision(
 			);
 			if (segmentRule?.approval === "deny") return { kind: "deny", rule: segmentRule };
 			if (segmentRule?.approval === "prompt" && (!promptRule || segmentRule.operandPrompt)) promptRule = segmentRule;
-			if (!segmentRule) hasUnmatchedSegment = true;
+			if (
+				!segmentRule &&
+				!(
+					allowProvenConfigClauses &&
+					clause.restrictionSegments.some(segment =>
+						BROAD_GIT_CONFIG_PROMPTS.some(match => commandMatchesBashApprovalPattern(segment, match)),
+					)
+				)
+			) {
+				hasUnmatchedSegment = true;
+			}
 		}
 		if (promptRule) return { kind: "prompt", rule: promptRule };
 		return hasUnmatchedSegment ? { kind: "unmatched" } : { kind: "allow" };
@@ -1158,6 +1170,8 @@ class ToolCommandRecorder {
 // Signal name → number from the OS table. A Map holds only the table's own names, so a wire name the table lacks misses without a cast.
 const SIGNAL_NUMBERS: ReadonlyMap<string, number> = new Map(Object.entries(os.constants.signals));
 
+const GIT_CONFIG_SCOPE_ENV = ["GIT_CONFIG", "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"];
+
 /**
  * Bash tool implementation.
  *
@@ -1183,8 +1197,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
-		const shell = this.session.settings.getShellConfig().shell;
-		const dialect = bashApprovalDialect(shell);
+		const shellConfig = this.session.settings.getShellConfig();
+		const dialect = bashApprovalDialect(shellConfig.shell);
 		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
 		// Invalid syntax cannot be made runnable by approval, including tool-command lines.
 		if (analysis && !analysis.valid) {
@@ -1231,27 +1245,22 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			compoundSegments && analysis?.andChain
 				? (analysis.andChain as (ApprovalAndClause & { simple: ApprovalSimpleCommand })[])
 				: null;
-		const decision = resolveBashPatternDecision(
-			command,
-			analysis,
-			extraRestrictionSegments,
-			compoundClauses,
-			policy.rules,
-			policy.allowedEnvVars,
-		);
+		const patternDecision = (view: BashPatternPolicy, skipGitConfigPrompts = false) =>
+			resolveBashPatternDecision(
+				command,
+				analysis,
+				extraRestrictionSegments,
+				compoundClauses,
+				skipGitConfigPrompts
+					? view.rules.filter(rule => rule.approval !== "prompt" || !isBroadGitConfigPrompt(rule.match))
+					: view.rules,
+				view.allowedEnvVars,
+				skipGitConfigPrompts,
+			);
+		const decision = patternDecision(policy);
 		// Project layers may tighten the operator's `bash.patterns`, never loosen
 		// them: an operator deny or prompt still applies under a project allow.
-		const authorityDecision =
-			authority === policy
-				? decision
-				: resolveBashPatternDecision(
-						command,
-						analysis,
-						extraRestrictionSegments,
-						compoundClauses,
-						authority.rules,
-						authority.allowedEnvVars,
-					);
+		const authorityDecision = authority === policy ? decision : patternDecision(authority);
 		const denied =
 			authorityDecision.kind === "deny" ? authorityDecision : decision.kind === "deny" ? decision : undefined;
 		if (denied) {
@@ -1268,9 +1277,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const sessionPrompt = decision.kind === "prompt" ? decision : undefined;
 		const authorityPrompt = authorityDecision.kind === "prompt" ? authorityDecision : undefined;
 		const prompted = sessionPrompt?.rule.operandPrompt ? sessionPrompt : authorityPrompt ?? sessionPrompt;
-		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
+		const searchPath = shellConfig.env?.PATH ?? process.env.PATH;
 		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
 		const effectiveEnvVars = authority === policy ? policy.allowedEnvVars : authority.allowedEnvVars;
+		const cliPolicies = cfgBashCliPolicies.get(this.session.settings);
+		const gitConfigWriteEnabled = cliPolicies?.git?.subcommands?.config?.allowKeyWrite !== undefined;
 		const semantic = evaluateBashApprovalViaPdp({
 			command,
 			analysis,
@@ -1278,11 +1289,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			allowedEnvVars: effectiveEnvVars,
 			cwd: this.session.cwd,
 			searchPath,
+			hasGitConfigEnvOverride:
+				gitConfigWriteEnabled &&
+				GIT_CONFIG_SCOPE_ENV.some(key => (shellConfig.env?.[key] ?? process.env[key]) !== undefined),
 			extensionRoot,
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,
 			baseAllowMatch: decision.kind === "allow" ? decision.rule?.match : undefined,
-			cliPolicies: cfgBashCliPolicies.get(this.session.settings),
+			cliPolicies,
 			matchesPattern: commandMatchesBashApprovalPattern,
 		});
 		if (semantic.kind === "deny") {
@@ -1323,6 +1337,39 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				policy: "prompt",
 				reason: `Prompt required by bash pattern: ${reasonMatch}`,
 			};
+		}
+		if (
+			semantic.kind === "clear-git-config-prompt" &&
+			prompted &&
+			!prompted.rule.operandPrompt &&
+			isBroadGitConfigPrompt(prompted.rule.match)
+		) {
+			// Exempt the broad Git config prompts, not another restriction in the
+			// same shell command or inherited from the operator layer.
+			const sessionRemainder = patternDecision(policy, true);
+			const authorityRemainder = authority === policy ? sessionRemainder : patternDecision(authority, true);
+			for (const remaining of [authorityRemainder, sessionRemainder]) {
+				if (remaining.kind === "deny") {
+					return {
+						tier: "exec",
+						override: true,
+						policy: "deny",
+						reason: `Blocked by bash pattern: ${remaining.rule.match}`,
+					};
+				}
+			}
+			const otherPrompt = authorityRemainder.kind === "prompt" ? authorityRemainder : sessionRemainder;
+			if (otherPrompt.kind === "prompt") {
+				return {
+					tier: "exec",
+					override: true,
+					policy: "prompt",
+					reason: `Prompt required by bash pattern: ${otherPrompt.rule.match}`,
+				};
+			}
+			return semantic.coversAllUnits || sessionRemainder.kind === "allow"
+				? { tier: "write", policy: "allow" }
+				: "exec";
 		}
 		if (prompted && (prompted.rule.operandPrompt || semantic.kind !== "allow")) {
 			return {
