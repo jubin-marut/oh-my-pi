@@ -38,6 +38,7 @@ export interface SemanticBashGuardInput {
 	baseKind: "deny" | "prompt" | "allow" | "unmatched";
 	basePromptMatch?: string;
 	baseAllowMatch?: string;
+	hasRemainingPatternRestriction?: (skipPrompt: (match: string) => boolean) => boolean;
 	matchesPattern: (text: string, pattern: string) => boolean;
 	cliPolicies?: BashCliPolicies;
 }
@@ -635,15 +636,17 @@ function canAllowReviewCleanup(kind: ReviewCleanup, git: GitApprovalCommand, arg
 	return !!target && isRemovableWorktree(git, target) && (!forced || isCleanReviewWorktree(git, target));
 }
 
+export function isGenericReviewRefPrompt(match: string): boolean {
+	return match === "git -C * update-ref *" || match === "git -C * update-ref --no-deref -d *";
+}
+
 function isGenericReviewCleanupPrompt(kind: ReviewCleanup, match: string): boolean {
 	if (kind === "remove") {
 		return match === "git -C * worktree remove *" ||
 			isBroadGitPromptRule(match, "worktree-force-remove") ||
 			match === "git -C * worktree remove --force*";
 	}
-	if (kind === "ref") {
-		return match === "git -C * update-ref *" || match === "git -C * update-ref --no-deref -d *";
-	}
+	if (kind === "ref") return isGenericReviewRefPrompt(match);
 	return match === "git -C * worktree prune" || match === "git -C * worktree prune*";
 }
 
@@ -679,6 +682,35 @@ interface CommandUnit {
 	strictlyLiteral: boolean;
 	directory: ApprovalDirectory;
 	gitExecutionUncertain?: boolean;
+}
+
+/** Only a flat list of literal PR-ref deletions and inert neighbors can reuse the standalone proof. */
+function isLiteralReviewRefList(input: SemanticBashGuardInput, units: readonly CommandUnit[]): boolean {
+	const { analysis, command, dialect } = input;
+	if (!analysis?.valid || analysis.hasComment || analysis.hasControlChars || units.length < 2) return false;
+	for (const token of lexShellCommand(command, true)) {
+		if (token.kind !== "separator") continue;
+		const separator = token.raw.trim();
+		if (separator && separator !== "&&" && separator !== ";") return false;
+	}
+	return units.every(unit => {
+		const { argv } = unit;
+		if (
+			argv[0] !== "echo" &&
+			argv[0] !== "true" &&
+			!(argv[0] === "git" && argv[1] === "-C" && argv[3] === "update-ref" && argv[5] === "-d")
+		) {
+			return false;
+		}
+		// The fallback tokenizer for semicolons is not proof of an executable command.
+		const { single } = analyzeBashApproval(unit.text, dialect);
+		return (
+			!!single?.strictlyLiteral &&
+			single.assignNames.length === 0 &&
+			single.argv.length === argv.length &&
+			single.argv.every((arg, i) => arg === argv[i])
+		);
+	});
 }
 
 /**
@@ -1377,6 +1409,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	let allGitConfigsReadOnly = true;
 	let gitWorktreeRemoveCount = 0;
 	let allGitWorktreeRemovesNonForce = true;
+	let literalReviewRefList: boolean | undefined;
+	let provenReviewRefCount = 0;
 	for (const unit of units) {
 		const { argv, assignNames, unknown, directory, strictlyLiteral } = unit;
 		if (argv.length === 0) continue;
@@ -1435,6 +1469,14 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 
 		const cleanup = reviewCleanupKind(git, argv);
 		if (cleanup) {
+			if (cleanup === "ref" && !analysis?.single && (literalReviewRefList ??= isLiteralReviewRefList(input, units))) {
+				if (!canAllowReviewCleanup(cleanup, git, argv)) {
+					return { kind: "prompt", reason: "git review cleanup (ref not proven safe)" };
+				}
+				provenReviewRefCount++;
+				allUnitsSafe = false;
+				continue;
+			}
 			const eligible =
 				analysis?.single &&
 				!analysis.hasComment &&
@@ -1537,6 +1579,18 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		}
 
 		allUnitsSafe = false;
+	}
+	if (provenReviewRefCount !== 0 && provenReviewRefCount === units.filter(unit => unit.argv[0] === "git").length) {
+		// Do not return an allow merely because one ref is safe. In a compound call, a
+		// generic ref prompt can be bypassed only if both policy layers have nothing else to enforce.
+		if (
+			input.basePromptMatch &&
+			isGenericReviewRefPrompt(input.basePromptMatch) &&
+			input.hasRemainingPatternRestriction?.(isGenericReviewRefPrompt) === false
+		) {
+			return { kind: "allow" };
+		}
+		return { kind: "none" };
 	}
 
 	if (cliVerdict.kind === "allow" && input.baseKind === "prompt" && /^marut\b/u.test(input.basePromptMatch ?? "")) {

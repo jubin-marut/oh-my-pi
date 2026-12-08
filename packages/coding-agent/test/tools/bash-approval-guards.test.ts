@@ -652,6 +652,46 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 	});
 
+	it("proves each local PR-ref deletion in a literal shell list without overriding a neighbor's policy", () => {
+		withGitRepo(cwd => {
+			const ref = `git -C ${cwd} update-ref --no-deref -d refs/remotes/pr/155`;
+			const second = `git -C ${cwd} update-ref --no-deref -d refs/remotes/pr/156`;
+			for (const patterns of [
+				[],
+				[
+					{ match: "git -C * update-ref *", approval: "prompt" },
+					{ match: "echo gated", approval: "prompt" },
+					{ match: "echo blocked", approval: "deny" },
+				],
+			]) {
+				const bash = createBashTool({ "bash.patterns": patterns }, { cwd });
+				const policy = (command: string) => resolveApproval(bash, { command }, "yolo").policy;
+				for (const command of [
+					ref,
+					`${ref} && echo x`,
+					`${ref}; echo x`,
+					`true && ${ref}`,
+					`${ref} && ${second}`,
+					`${ref}; ${second}`,
+				]) {
+					expect({ command, policy: policy(command) }).toEqual({ command, policy: "allow" });
+				}
+				for (const command of [
+					`${ref} && ${second.replace("refs/remotes/pr/156", "refs/heads/main")}`,
+					`export GIT_DIR=elsewhere; ${ref}`,
+					`${ref} && echo "$(git -C ${cwd} update-ref -d refs/heads/main)"`,
+					`${ref} | echo x`,
+				]) {
+					expect({ command, policy: policy(command) }).toEqual({ command, policy: "prompt" });
+				}
+				if (patterns.length) {
+					expect(policy(`${ref} && echo gated`)).toBe("prompt");
+					expect(policy(`${ref}; echo blocked`)).toBe("deny");
+				}
+			}
+		});
+	});
+
 	it("only exempts ordinary prune flags from a generic worktree prune prompt", () => {
 		withGitRepo(cwd => {
 			const bash = createBashTool({
