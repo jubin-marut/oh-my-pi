@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
+import * as launchEnv from "@oh-my-pi/pi-utils/env";
 import { Settings } from "../../src/config/settings";
 import { extractCommandUnits, stripHeredocBodies } from "../../src/tools/bash-approval-guards";
 import * as bashPdp from "../../src/tools/bash-approval-pdp-adapter";
@@ -12,6 +13,8 @@ import {
 	buildBashAuthzenRequest,
 	createDurablePdpEvaluator,
 	evaluateBashApprovalViaPdp,
+	localSemanticBashPdpEvaluator,
+	type BashApprovalPdpEvaluator,
 } from "../../src/tools/bash-approval-pdp-adapter";
 import { approvalProgramEnvironment } from "../helpers/approval-programs";
 
@@ -37,14 +40,14 @@ function createBashTool(
 }
 
 async function withRole(role: string | undefined, run: () => Promise<void>): Promise<void> {
-	const previous = process.env.OMP_ROLE;
-	if (role === undefined) delete process.env.OMP_ROLE;
-	else process.env.OMP_ROLE = role;
+	const getLaunchEnvValue = launchEnv.getLaunchEnvValue;
+	const readLaunchEnv = spyOn(launchEnv, "getLaunchEnvValue").mockImplementation(name =>
+		name === "OMP_ROLE" ? role : getLaunchEnvValue(name),
+	);
 	try {
 		await run();
 	} finally {
-		if (previous === undefined) delete process.env.OMP_ROLE;
-		else process.env.OMP_ROLE = previous;
+		readLaunchEnv.mockRestore();
 	}
 }
 
@@ -75,6 +78,16 @@ async function withGitRepo(fn: (cwd: string, git: (args: string[]) => string) =>
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
+}
+
+/** Isolate optional tools in the same trusted profile layout used at launch. */
+function approvalFixtureEnv(home: string, ...programs: string[]): Record<string, string> {
+	const bin = path.join(home, ".nix-profile", "bin");
+	fs.mkdirSync(bin, { recursive: true });
+	for (const name of programs) {
+		fs.writeFileSync(path.join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	}
+	return { HOME: home, PATH: `${bin}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}` };
 }
 
 describe("v19.4.1 semantic bash approval guards", () => {
@@ -328,15 +341,85 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			}
 		});
 	});
+	it("uses only a preceding quoted literal to resolve Git read and cleanup operands", async () => {
+		await withGitRepo(async repo => {
+			const read = createBashTool({
+				"bash.patterns": [
+					{ match: "git -C *", approval: "prompt" },
+					{ match: "git --git-dir *", approval: "prompt" },
+				],
+			}, { cwd: "/tmp" });
+			for (const [args, policy] of [
+				['-C "$r" rev-parse HEAD', "allow"],
+				['-C "${r}" status --short', "allow"],
+				['-C $r rev-parse HEAD', "prompt"],
+				['--git-dir "$r" rev-parse HEAD', "prompt"],
+			] as const) {
+				const command = `r=${repo}; git ${args}`;
+				expect((await resolveApproval(read, { command }, "yolo")).policy, command).toBe(policy);
+			}
+			const cleanup = createBashTool(
+				{ "bash.patterns": allowAll },
+				{ cwd: "/tmp", env: approvalFixtureEnv(repo, "trash") },
+			);
+			const preamble = "set -e; trash /tmp/review-scratch-a; trash /tmp/review-scratch-b;";
+			for (const [binding, policy] of [
+				[`r=${repo}`, "allow"],
+				[`false && r=${repo}`, "prompt"],
+				[`r=${repo}; r=/tmp`, "prompt"],
+			] as const) {
+				const command = `${preamble} ${binding}; git -C "$r" worktree prune; git -C "$r" branch -d da/a da/b`;
+				expect((await resolveApproval(cleanup, { command }, "yolo")).policy, command).toBe(policy);
+			}
+		});
+	});
+
+	it("proves the fixed repository but not the generated worktree path in a scratch replay", async () => {
+		await withGitRepo(async repo => {
+			const command = [
+				`set -u; T=${repo}; S=$(mktemp -d /tmp/omp-literal-live.XXXXXX); live=a904ab1bf95bb48a24dcb537d44d1f728bdf531d`,
+				`printf 'scratch=%s\\n' "$S"`,
+				'git -C "$T" worktree add -q --detach "$S" "$live" || exit',
+				'if git -C "$S" cherry-pick 220e3d4f5f 4360fdcac1a3f0d86064f97dd413d7866fea6a3e ' +
+					'4d4100d181c35f9103cb11a93f2fa3d947070b34 540a7ad88274bcf49004932a55a905db18122e8b 78f30c4909; ' +
+					`then printf 'scratch-head='; git -C "$S" rev-parse HEAD; ` +
+					'else git -C "$S" diff --name-only --diff-filter=U; git -C "$S" cherry-pick --abort; ' +
+					'git -C "$T" worktree remove "$S"; exit 1; fi',
+				'git -C "$T" worktree remove "$S"',
+			].join("; ");
+			const directory = { directory: "/tmp", sawSymlink: false, uncertain: false };
+			const { units } = extractCommandUnits(command, analyzeBashApproval(command, "bash"), directory);
+			const removal = units.at(-1);
+			expect(removal?.argv).toEqual(["git", "-C", repo, "worktree", "remove", "$S"]);
+			expect(removal?.unknown).toEqual([5]);
+			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
+			expect((await resolveApproval(bash, { command }, "yolo")).policy).toBe("prompt");
+		});
+	});
+
 	it("preserves a filtered push proof across semicolon-separated commands", async () => {
 		await withGitRepo(async (repo, git) => {
 			git(["branch", "feat"]);
-			const bash = createBashTool({ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] }, { cwd: "/tmp" });
-			const push = "git -C $W push -q origin feat";
+			const env = approvalFixtureEnv(repo, "gh");
+			const bash = createBashTool({ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] }, { cwd: "/tmp", env });
+			const push = 'git -C "$W" push -q origin feat';
 			const loop = `for i in $(seq 1 3); do n=$(gh api repos/example/example/actions/runs --jq '.total_count'); [ "$n" -gt 0 ] && break; sleep 20; done; echo "runs=$n"`;
 			for (const [command, policy] of [
 				[`git -C ${repo} push -q origin feat 2>&1 | tail -n 1; echo done`, "allow"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1`, "allow"],
+				[`W=${repo}; git -C $W push -q origin feat 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; ${push} 2>&1 | tail -n 1`, "allow"],
+				[`false && W=${repo}; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`${push} 2>&1 | tail -n 1; W=${repo}; echo done`, "prompt"],
+				[`if false; then echo ready; W=${repo}; echo ready; fi; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=$(pwd); ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; W=/tmp; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; export W=/tmp; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; read W; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; printf 'counter %n' W; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; printf "$format" W; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; eval :; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; source /dev/null; ${push} 2>&1 | tail -n 1`, "prompt"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1; ${loop}`, "allow"],
 				[`W=${repo}; echo ready; ${push} 2>&1 | tail -n 1; echo done`, "allow"],
 				[`W=${repo} && echo ready && ${push} 2>&1 | tail -n 1`, "allow"],
@@ -356,7 +439,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			}
 			const denyApi = createBashTool(
 				{ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }, { match: "gh api *", approval: "deny" }] },
-				{ cwd: "/tmp" },
+				{ cwd: "/tmp", env },
 			);
 			const command = `W=${repo}; ${push} 2>&1 | tail -n 1; ${loop}`;
 			expect((await resolveApproval(denyApi, { command }, "yolo")).policy).toBe("deny");
@@ -432,12 +515,12 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
 			const preamble = `R=${repo}; L=${repo}; S=${repo}/scratch;`;
 			const run =
-				"git -C $R fetch -q origin; git -C $R worktree add -q --detach $S HEAD; " +
+				'git -C "$R" fetch -q origin; git -C "$R" worktree add -q --detach "$S" HEAD; ' +
 				"for d in . packages/coding-agent; do [ -e $S/$d/node_modules ] || ln -s $L/$d/node_modules $S/$d/node_modules; done; " +
 				"G=viewer.generated.json; [ -e $S/$G ] || cp $L/$G $S/$G; " +
-				"cd $S/packages/coding-agent && ls test/*.test.ts 2>&1 | grep -E 'pass|fail'; " +
+				`cd "$S/packages/coding-agent" && ls test/*.test.ts 2>&1 | grep -E 'pass|fail'; ` +
 				"cd /; for d in . packages/coding-agent; do [ -L $S/$d/node_modules ] && unlink $S/$d/node_modules; done; " +
-				"git -C $R worktree remove $S 2>&1 | tail -1; echo cleaned";
+				'git -C "$R" worktree remove "$S" 2>&1 | tail -1; echo cleaned';
 			const wrapped = run.replace("ls test/*.test.ts", "timeout 20 ls test/*.test.ts");
 			for (const [command, policy] of [
 				[`${preamble} ${run}`, "allow"],
@@ -693,21 +776,83 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 	});
 
-	describe("Inbox PR mutation refusal floor", () => {
+	describe("Inbox exact pinned merge and PR mutation refusal floor", () => {
 		const repo = "jubin-marut/tooling";
-		const pinned = `gh pr merge 15 --repo ${repo} --merge --match-head-commit ${"a".repeat(40)}`;
+		const sha = "a1".repeat(20);
+		const pinned = `gh pr merge 15 --repo ${repo} --merge --match-head-commit ${sha}`;
+		const quoted = `'gh' 'pr' "merge" '15' "--repo" "${repo}" '--merge' "--match-head-commit" '${sha}'`;
+		const rejected = [
+			pinned.replace(repo, "Marut-AI/platform"),
+			pinned.replace(repo, "unrelated/tooling"),
+			pinned.replace(repo, "jubin-marut/."),
+			pinned.replace(repo, "jubin-marut/.."),
+			pinned.replace(repo, `'${repo} space'`),
+			pinned.replace(repo, "jubin-marut/a/b"),
+			pinned.replace(" 15 ", " 0 "),
+			pinned.replace(" 15 ", " 015 "),
+			pinned.replace(" 15 ", " 1.5 "),
+			pinned.replace(" 15 ", " -15 "),
+			pinned.replace(sha, sha.slice(0, 39)),
+			pinned.replace(sha, sha.toUpperCase()),
+			pinned.replace(" --merge ", " --squash "),
+			pinned.replace(" --merge ", " --rebase "),
+			`${pinned} --admin`,
+			`${pinned} --auto`,
+			`${pinned} --delete-branch`,
+			`${pinned} --body details`,
+			pinned.replace("--repo ", "-R "),
+			pinned.replace("--repo ", "--repo="),
+			`${pinned} --repo ${repo}`,
+			`gh pr merge 15 --merge --repo ${repo} --match-head-commit ${sha}`,
+			`true && ${pinned}`,
+			`false || ${pinned}`,
+			`true; ${pinned}`,
+			`${pinned};`,
+			`${pinned} | cat`,
+			`${pinned} &`,
+			`${pinned}\n`,
+			`true\n${pinned}`,
+			pinned.replace("gh pr", "gh \\\npr"),
+			`(${pinned})`,
+			`${pinned} >/tmp/merge.log`,
+			`${pinned} <<'EOF'\nbody\nEOF`,
+			`GH_REPO=Marut-AI/platform ${pinned}`,
+			`env ${pinned}`,
+			`command ${pinned}`,
+			pinned.replace(sha, '$(printf %s "$sha")'),
+			pinned.replace(sha, "<(printf %s a)"),
+			pinned.replace(" 15 ", " $((10 + 5)) "),
+			pinned.replace(repo, "jubin-marut/{tooling,other}"),
+			pinned.replace(repo, "jubin-marut/*"),
+			...pinned.split(" ").map((_, index, argv) => argv.with(index, '"$arg"').join(" ")),
+		];
+		async function withTrustedGh(run: (home: string, bin: string) => Promise<void>) {
+			const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-gh-"));
+			const bin = path.join(home, ".nix-profile", "bin");
+			const homedir = spyOn(os, "homedir").mockReturnValue(home);
+			try {
+				fs.mkdirSync(bin, { recursive: true });
+				fs.writeFileSync(path.join(bin, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+				await run(home, bin);
+			} finally {
+				homedir.mockRestore();
+				fs.rmSync(home, { recursive: true, force: true });
+			}
+		}
 		const admin = `${pinned} --admin`;
 		const ready = `gh pr ready 15 --repo ${repo}`;
 		const ambiguous = 'true && gh pr "$operation" 15';
 		const ghx = pinned.replace("gh ", "ghx run work -- ");
 		const unrelated = 'true && echo "gh pr close 15"';
 		const readCommands = ["gh pr view 15", "gh pr close --help", unrelated];
-		const inputFor = (command: string, baseKind: "unmatched" | "prompt" | "deny" = "unmatched") => ({
+		const inputFor = (command: string, baseKind: "unmatched" | "prompt" | "deny" = "unmatched", searchPath?: string) => ({
 			command,
 			analysis: analyzeBashApproval(command, "bash"),
 			allowedEnvVars: [],
+			searchPath,
 			extensionRoot: "/tmp/extensions",
 			baseKind,
+			basePromptMatch: baseKind === "prompt" ? "gh pr merge*" : undefined,
 			matchesPattern: () => false,
 		});
 		const cedarAllow = () => ({
@@ -719,6 +864,87 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				catalog_digest: "sha256:fixture",
 				input_digest: "sha256:fixture",
 			},
+		});
+
+		async function assertExactMergeBoundary(evaluator: BashApprovalPdpEvaluator) {
+			await withTrustedGh(async (_home, bin) => {
+				await withRole("inbox", async () => {
+					for (const command of [pinned, quoted]) {
+						expect([command, (await evaluateBashApprovalViaPdp(inputFor(command, "prompt", bin), evaluator)).kind])
+							.toEqual([command, "allow"]);
+					}
+					for (const command of rejected) {
+						expect([command, (await evaluateBashApprovalViaPdp(inputFor(command, "prompt", bin), evaluator)).kind])
+							.toEqual([command, "prompt"]);
+					}
+				});
+				for (const role of ["firstmate", undefined]) {
+					await withRole(role, async () => {
+						expect((await evaluateBashApprovalViaPdp(inputFor(pinned, "prompt", bin), evaluator)).kind).toBe("prompt");
+					});
+				}
+			});
+		}
+
+		it("only admits the exact pinned merge with local policy", async () => {
+			await assertExactMergeBoundary(localSemanticBashPdpEvaluator);
+		});
+
+		it("requires a launcher-provided Inbox role, not a project dotenv role", async () => {
+			await withTrustedGh(async (home, bin) => {
+				const cwd = path.join(home, "project");
+				fs.mkdirSync(cwd);
+				fs.writeFileSync(path.join(cwd, ".env"), "OMP_ROLE=inbox\n");
+				const probe = `
+					import { analyzeBashApproval } from ${JSON.stringify(import.meta.resolve("@oh-my-pi/pi-natives"))};
+					import { evaluateBashApprovalViaPdp, localSemanticBashPdpEvaluator } from
+						${JSON.stringify(import.meta.resolve("../../src/tools/bash-approval-pdp-adapter"))};
+					const command = ${JSON.stringify(pinned)};
+					const result = await evaluateBashApprovalViaPdp({
+						command, analysis: analyzeBashApproval(command, "bash"), cwd: process.cwd(),
+						searchPath: process.env.PATH, allowedEnvVars: [], extensionRoot: process.cwd(),
+						baseKind: "prompt", basePromptMatch: "gh pr merge*", matchesPattern: () => false,
+					}, localSemanticBashPdpEvaluator);
+					console.log(process.env.OMP_ROLE, result.kind);
+				`;
+				const cases = [
+					[undefined, true, "inbox prompt"],
+					["firstmate", true, "firstmate prompt"],
+					["inbox", true, "inbox allow"],
+					["inbox", false, process.platform === "linux" ? "inbox allow" : "inbox prompt"],
+				] as const;
+				for (const [role, disableDotenv, expected] of cases) {
+					const args = disableDotenv ? ["--no-env-file"] : [];
+					const run = Bun.spawnSync([process.execPath, ...args, "--eval", probe], {
+						cwd,
+						env: { HOME: home, PATH: bin, OMP_ROLE: role },
+						stderr: "pipe",
+					});
+					expect(run.exitCode, run.stderr.toString()).toBe(0);
+					expect(run.stdout.toString().trim()).toBe(expected);
+				}
+			});
+		});
+
+		it("only bypasses the generic prompt when gh is trusted", async () => {
+			await withRole("inbox", () => withTrustedGh(async (home, bin) => {
+				const env = { PATH: bin, HOME: home };
+				for (const [match, approval, expected] of [
+					["gh pr merge*", "prompt", "allow"],
+					["gh pr merge *", "allow", "allow"],
+					[`gh pr merge * --repo ${repo} *`, "prompt", "prompt"],
+					["gh pr merge*", "deny", "deny"],
+				]) {
+					const tool = createBashTool({ "bash.patterns": [{ match, approval }] }, { cwd: home, env });
+					expect([match, approval, (await resolveApproval(tool, { command: pinned }, "yolo")).policy])
+						.toEqual([match, approval, expected]);
+				}
+				const shadow = path.join(home, "bin");
+				fs.mkdirSync(shadow);
+				fs.writeFileSync(path.join(shadow, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+				const tool = createBashTool({}, { cwd: home, env: { ...env, PATH: `${shadow}:${bin}` } });
+				expect((await resolveApproval(tool, { command: pinned }, "yolo")).policy).toBe("prompt");
+			}));
 		});
 
 		const ambiguousRepoCommands = ["--repo", "-R"].flatMap(flag => [
@@ -765,7 +991,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 
 		it.each([
-			pinned, ghx, admin, ready, "gh pr close 15", "gh pr reopen 15", "gh pr create --title topic",
+			ghx, admin, ready, "gh pr close 15", "gh pr reopen 15", "gh pr create --title topic",
 			"ghx run work -- pr edit 15 --title topic", "gh pr review 15 --approve", "gh pr comment 15 --body hi",
 			"gh pr merge 15 --body --help", `true && ${admin}`, `${ready} && ${pinned}`, `${pinned}; ${ready}`,
 			`true && ${pinned}`, ambiguous, 'true && "$gh" pr merge 15', 'true && gh "$group" merge 15',
@@ -796,15 +1022,8 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		describe.skipIf(!cedarDir || !binPath || !socketPath)("real Work Cedar policy", () => {
 			const makeEvaluator = () => createDurablePdpEvaluator({ binPath: binPath!, cedarDir: cedarDir!, socketPath });
 
-			it("preserves the Work policy's explicit Inbox merge prompt", async () => {
-				await withRole("inbox", async () => {
-					const evaluator = makeEvaluator();
-					const input = inputFor(pinned);
-					const cedar = await evaluator(buildBashAuthzenRequest(input), input);
-					expect(cedar.context.disposition).toBe("prompt");
-					expect(cedar.context.reason_codes).toContain("prompt-gh-mutation");
-					expect((await evaluateBashApprovalViaPdp(input, evaluator)).kind).toBe("prompt");
-				});
+			it("only admits the exact pinned merge with the Work Cedar policy", async () => {
+				await assertExactMergeBoundary(makeEvaluator());
 			});
 
 			it("overrides deliberately permissive Cedar fixture verdicts for all Inbox PR units", async () => {
@@ -837,7 +1056,7 @@ permit (principal == durable_role::"inbox", action == Action::"bash.execute", re
 						}
 						const permissive = createDurablePdpEvaluator({ binPath: binPath!, cedarDir: fixturePolicy, socketPath: fixtureSocket });
 						await withRole("inbox", async () => {
-							for (const command of [pinned, admin, `true && ${admin}`, `${ready} && ${pinned}`, ambiguous]) {
+							for (const command of [admin, `true && ${admin}`, `${ready} && ${pinned}`, ambiguous]) {
 								const input = inputFor(command);
 								const cedar = await permissive(buildBashAuthzenRequest(input), input);
 								expect(cedar.context.disposition).toBe("allow");
@@ -855,7 +1074,7 @@ permit (principal == durable_role::"inbox", action == Action::"bash.execute", re
 			}, 10_000);
 
 			it.each([
-				pinned, ghx, pinned.replace(" --merge", " --squash"), `true && ${pinned}`, `true && ${admin}`,
+				ghx, pinned.replace(" --merge", " --squash"), `true && ${pinned}`, `true && ${admin}`,
 				`x; ${admin}`, `${ready} && ${pinned}`, `${pinned}; ${ready}`, ambiguous, "gh pr edit 15 --title topic",
 			])("prompts for Inbox command %s", async command => {
 				await withRole("inbox", async () => {

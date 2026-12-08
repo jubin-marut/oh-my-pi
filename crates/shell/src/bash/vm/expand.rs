@@ -362,6 +362,35 @@ impl<'e, 'c> Expander<'e, 'c> {
 		unit: &Arc<Unit>,
 		w: &Word,
 		out: &mut Vec<BString>,
+		globs: Option<&mut Vec<(u32, BString)>>,
+	) -> X<()> {
+		let guarded = self.vp.program_bindings.as_ref().and_then(|guard| {
+			if guard.literal_operands.is_empty() {
+				return None;
+			}
+			let node = unit.nodes.get(w.node as usize)?;
+			let from_end = unit.source.len().checked_sub(node.lo as usize)?;
+			let index = guard.literal_operands.iter().position(|operand| operand.from_end == from_end)?;
+			// Compiled code from a substitution, source file or other script
+			// may use the same byte offset. It isn't the approved operand.
+			(unit.source == guard.literal_source).then(|| (Arc::clone(guard), index))
+		});
+		let start = out.len();
+		self.expand_fields(unit, w, out, globs)?;
+		if let Some((guard, index)) = guarded
+			&& !matches!(&out[start..], [word] if *word == guard.literal_operands[index].value)
+		{
+			guard.literal_mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
+			return Err(Stop::Fatal(Diag::ApprovedLiteralMismatch));
+		}
+		Ok(())
+	}
+
+	fn expand_fields(
+		&mut self,
+		unit: &Arc<Unit>,
+		w: &Word,
+		out: &mut Vec<BString>,
 		mut globs: Option<&mut Vec<(u32, BString)>>,
 	) -> X<()> {
 		if w.fixed && (w.noglob || globs.is_none()) {

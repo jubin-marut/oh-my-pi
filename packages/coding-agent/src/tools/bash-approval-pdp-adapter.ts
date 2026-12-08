@@ -3,7 +3,9 @@ import * as fs from "node:fs/promises";
 import { createConnection } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getLaunchEnvValue } from "@oh-my-pi/pi-utils/env";
 import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
+import { isExactPinnedGithubMerge, MUTATION_REASON } from "./bash-approval-github-guard";
 import {
 	evaluateSemanticBashGuards,
 	extractCommandUnits,
@@ -11,6 +13,7 @@ import {
 	type SemanticBashGuardInput,
 	type SemanticBashGuardResult,
 } from "./bash-approval-guards";
+import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 
 export interface AuthzenSubject {
 	type: "durable_role" | "omp_session";
@@ -70,7 +73,7 @@ function canonicalDigest(value: unknown): string {
 }
 
 export function buildBashAuthzenRequest(input: SemanticBashGuardInput): AuthzenRequest {
-	const role = process.env.OMP_ROLE?.trim();
+	const role = getLaunchEnvValue("OMP_ROLE")?.trim();
 	return {
 		subject: role
 			? { type: "durable_role", id: role, properties: { host: "omp" } }
@@ -165,7 +168,7 @@ async function isCanaryEnabled(cwd?: string): Promise<boolean> {
 		const roles = (await Bun.file(canaryPath).json()) as unknown;
 		if (!Array.isArray(roles)) return false;
 		if (roles.includes("*")) return true;
-		const role = process.env.OMP_ROLE?.trim() || (cwd ? path.basename(cwd) : "");
+		const role = getLaunchEnvValue("OMP_ROLE")?.trim() || (cwd ? path.basename(cwd) : "");
 		return Boolean(role && roles.includes(role));
 	} catch {
 		return false;
@@ -199,9 +202,27 @@ export async function evaluateBashApprovalViaPdp(
 	if (disposition === "deny") {
 		return { kind: "deny", reason: reason ?? "Denied by PDP policy" };
 	}
-	// Cedar or operator globs may permit this shape. Inbox still needs approval,
-	// including when Cedar's generic prompt would otherwise go to the fuzzy fallback.
+	// Only the exact, trusted Inbox merge may supersede the PR mutation floor.
+	// Keep other PDP prompts (including an unavailable PDP) and narrower operator rules.
 	if (request.subject.type === "durable_role" && request.subject.id === "inbox" && hasGithubPrMutation(input)) {
+		const genericPrompt =
+			disposition === "prompt" &&
+			reason_codes.length === 1 &&
+			(reason_codes[0] === "prompt-gh-mutation" ||
+				(reason_codes[0] === "semantic_guard_prompt" && reason === MUTATION_REASON));
+		const localPatternAllow =
+			disposition === "unknown" && reason_codes.includes("no_semantic_override") && input.baseKind === "allow";
+		if (
+			input.baseKind !== "deny" &&
+			(input.baseKind !== "prompt" ||
+				input.basePromptMatch === "gh pr merge*" ||
+				input.basePromptMatch === "gh pr merge *") &&
+			(genericPrompt || localPatternAllow || (response.decision && disposition === "allow")) &&
+			isExactPinnedGithubMerge(input.analysis) &&
+			resolveTrustedApprovalExecutable("gh", input.searchPath, input.cwd)
+		) {
+			return { kind: "allow" };
+		}
 		return { kind: "prompt", reason: "Inbox pull request mutations require approval" };
 	}
 	if (disposition === "prompt") {
@@ -210,7 +231,8 @@ export async function evaluateBashApprovalViaPdp(
 			(reason_codes.includes("no_matching_allow") ||
 				(typeof reason === "string" && reason.includes("No matching Cedar allow policy")))
 		) {
-			const role = process.env.OMP_ROLE?.trim() || (input.cwd ? path.basename(input.cwd) : "omp");
+			const role =
+				request.subject.type === "durable_role" ? request.subject.id : input.cwd ? path.basename(input.cwd) : "omp";
 			const fuzzy = fuzzyClassifier({ command: input.command, cwd: input.cwd, role, cedarReason: reason });
 			if (fuzzy.verdict === "allow") {
 				return { kind: "allow" };

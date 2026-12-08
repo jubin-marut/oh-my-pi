@@ -4859,6 +4859,16 @@ export interface ShellFsStatFs {
   nameMax?: number | bigint
 }
 
+/** One quoted operand tied to the approved command's source. */
+export interface ShellLiteralOperand {
+  /** UTF-8 byte distance from the operand to the end of the command. */
+  fromEnd: number
+  /** Exact shell word, including its quotes. */
+  raw: string
+  /** Full expanded field, including any literal suffix. */
+  value: string
+}
+
 /** Options for configuring a persistent shell session. */
 export interface ShellOptions {
   /** Environment variables to apply once per session. */
@@ -4890,6 +4900,10 @@ export interface ShellResolution {
   env: Record<string, string>
   /** External programs inspected by approval, keyed by their command spelling. */
   programs: Record<string, string>
+  /** Literal values used by approval to resolve quoted operands. */
+  literals?: Record<string, string>
+  /** Exact quoted operands used by approval, after normal shell expansion. */
+  literalOperands?: Array<ShellLiteralOperand>
 }
 
 /** Options for running a shell command. */
@@ -4939,6 +4953,8 @@ export interface ShellRunResult {
   cancelled: boolean
   /** Whether the command timed out before completion. */
   timedOut: boolean
+  /** True if the guard rejected before submitting any shell command. */
+  approvalRejected?: boolean
   /**
    * The command ended through `exit` or `set -e`: the termination path,
    * not a claim about what was left; a trailing `exit` sets it too.
