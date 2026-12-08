@@ -158,17 +158,27 @@ const PR_VALUE_FLAGS: Record<string, true> = {
 };
 const PR_BOOLEAN_FLAGS: Record<string, true> = {
 	"--admin": true,
+	"--allow-escape-sequences": true,
 	"--approve": true,
 	"--auto": true,
+	"--comments": true,
+	"--conflict-status": true,
 	"--delete-branch": true,
 	"--disable-auto": true,
 	"--draft": true,
+	"--fail-fast": true,
 	"--merge": true,
+	"--name-only": true,
+	"--patch": true,
 	"--rebase": true,
 	"--request-changes": true,
+	"--required": true,
 	"--squash": true,
 	"--undo": true,
+	"--watch": true,
+	"--web": true,
 	"--yes": true,
+	"-w": true,
 };
 
 function inspectInboxGhPr(argv: readonly string[], dynamic: ReadonlySet<number>, start: number): string | undefined {
@@ -196,7 +206,7 @@ function inspectInboxGhPr(argv: readonly string[], dynamic: ReadonlySet<number>,
 				if (flag === word && ++i === argv.length) return inPr ? AMBIGUOUS_REASON : undefined;
 				continue;
 			}
-			if (word.startsWith("-R") || flag === "--version" || (hasSubcommand && PR_BOOLEAN_FLAGS[flag])) {
+			if (word.startsWith("-R") || flag === "--version" || (inPr && PR_BOOLEAN_FLAGS[flag])) {
 				continue;
 			}
 			if (flag === "--help" || flag === "-h") {

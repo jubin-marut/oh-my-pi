@@ -538,6 +538,9 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			"gh -Rx pr merge 15",
 			"gh pr merge 15 --body --help",
 			"gh pr merge 15 -- --help",
+			"gh pr --web merge 15",
+			"gh pr --bogus merge 15",
+			"gh pr --bogus view 15",
 		])("prompts despite injected Cedar allow: %s", command => {
 			withRole("inbox", () => {
 				expect(evaluateBashApprovalViaPdp(inputFor(command), cedarAllow).kind).toBe("prompt");
@@ -549,6 +552,10 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			"gh pr ready 15 -h",
 			"gh pr merge 15 --body explanation --help",
 			"ghx run work -- pr --repo x merge 15 --help",
+			"gh pr --web view 15",
+			"gh pr -w view 15",
+			"gh pr --name-only diff 15",
+			"gh pr --watch=false checks 15",
 			...["view", "list", "diff", "checks", "status"].flatMap(command => [
 				`gh pr ${command}`,
 				`gh --repo=x pr -R x ${command}`,
