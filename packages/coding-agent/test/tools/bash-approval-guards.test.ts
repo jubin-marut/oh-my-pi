@@ -387,7 +387,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				expect((await resolveApproval(bash, { command }, "yolo")).policy, [flags, ...intervening].join("; ")).toBe(policy);
 			}
 			const repoScript = [...prelude, "./.github/scripts/no-platform-refs.sh", push].join("\n");
-			expect(resolveApproval(bash, { command: repoScript }, "yolo").policy).toBe("prompt");
+			expect((await resolveApproval(bash, { command: repoScript }, "yolo")).policy).toBe("prompt");
 		});
 	});
 	it("preserves cwd across redirected commands only on paths where cd succeeded", async () => {

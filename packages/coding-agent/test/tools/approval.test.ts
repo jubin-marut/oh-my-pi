@@ -490,8 +490,22 @@ describe("bash critical patterns", () => {
 		for (const command of commands) expect(await bashApproval(command)).toBe("exec");
 	});
 
-	it("prompts for a local source instead of treating it as a critical denial", () => {
-		expect(bashApproval("source ./local-script.sh")).toMatchObject({ tier: "exec", policy: "prompt" });
+	it("prompts for a local source instead of treating it as a critical denial", async () => {
+		expect(await bashApproval("source ./local-script.sh")).toMatchObject({ tier: "exec", policy: "prompt" });
+	});
+
+	it("prompts instead of throwing when the loaded addon omits launch metadata", async () => {
+		const analyze = natives.analyzeBashApproval;
+		using _legacyAddon = spyOn(natives, "analyzeBashApproval").mockImplementation((command, dialect) => {
+			const result = { ...analyze(command, dialect) };
+			Reflect.deleteProperty(result, "invocations");
+			return result;
+		});
+		const bash = createBashTool(patterns(["*", "allow"]));
+		expect(await resolveApproval(bash, { command: "uname -s" }, "yolo")).toMatchObject({
+			policy: "prompt", reason: expect.stringContaining("native addon"),
+		});
+		expect(await resolveApproval(bash, { command: "rm -rf /" }, "yolo")).toMatchObject(CRITICAL);
 	});
 
 	it.each([

@@ -9,23 +9,18 @@ const trustedSystemDirectories = [
 	"/usr/sbin",
 	"/sbin",
 	"/opt/homebrew/bin",
-	"/nix/store",
-	"/run/current-system/sw/bin",
 ];
 
 function isWithin(candidate: string, directory: string): boolean {
 	return candidate.startsWith(`${directory}/`);
 }
 
-function trustedDirectory(candidate: string, home: string): string | undefined {
-	for (const directory of trustedSystemDirectories) {
-		if (isWithin(candidate, directory)) return directory;
+function canonicalPath(candidate: string): string | undefined {
+	try {
+		return fs.realpathSync(candidate);
+	} catch {
+		return undefined;
 	}
-	if (path.isAbsolute(home)) {
-		const profileBin = path.join(home, ".nix-profile", "bin");
-		if (isWithin(candidate, profileBin)) return profileBin;
-	}
-	return candidate.match(/^(\/etc\/profiles\/per-user\/[^/]+\/bin)\//)?.[1];
 }
 
 function hasUnprovableTraversal(candidate: string): boolean {
@@ -46,33 +41,31 @@ function hasUnprovableTraversal(candidate: string): boolean {
 	}
 }
 
-function isTrustedCandidate(candidate: string, home: string): boolean {
-	const directory = trustedDirectory(path.normalize(candidate), home);
-	if (directory === undefined) return false;
-	try {
-		const root = fs.realpathSync(directory);
-		const parent = fs.realpathSync(path.dirname(candidate));
-		// The containing directory must remain inside its trusted anchor even
-		// through nested directory symlinks.
-		return parent === root || isWithin(parent, root);
-	} catch {
-		return false;
-	}
+function trustedExecutable(candidate: string, home: string): string | undefined {
+	const canonical = canonicalPath(candidate);
+	if (!canonical || !isExecutable(canonical)) return undefined;
+	if (trustedSystemDirectories.some(directory => isWithin(canonical, directory))) return canonical;
+
+	const canonicalHome = path.isAbsolute(home) ? canonicalPath(home) : undefined;
+	const profile = canonicalHome && path.join(canonicalHome, ".nix-profile", "bin");
+	if (profile && isWithin(canonical, profile)) return canonical;
+	if (!isWithin(canonical, "/nix/store")) return undefined;
+
+	// Anyone who can build a derivation can place an executable in the store.
+	// It must be the executable selected by an installed profile for this name.
+	const name = path.basename(candidate);
+	const profiles = [profile, `/etc/profiles/per-user/${os.userInfo().username}/bin`, "/run/current-system/sw/bin"];
+	return profiles.some(root => root && canonicalPath(path.join(root, name)) === canonical) ? canonical : undefined;
 }
 
 /**
  * Prove executable provenance for approval classification, without executing it.
- * Trust belongs to the selected entry inside an approved bin/store directory,
- * not its basename or its eventual symlink target. File symlinks installed in
- * trusted bins are accepted (Homebrew Cellar and Nix profile layouts need this);
- * an untrusted entry pointing at /usr/bin/cat is still untrusted. Trusted bin
- * roots may themselves be symlinks, but nested directory escapes are rejected.
+ * Nix store executables must be selected by a trusted profile for the name.
  * Paths mixing ".." with any symlink component are deliberately unprovable.
  *
  * PATH lookup is uncached and stops at its first executable file. An unknown cwd
  * makes an earlier relative/empty PATH entry unprovable, never safe to skip.
- * Returns the selected absolute entry path, preserving symlinks and traversal
- * so callers can execute exactly the file whose provenance was checked.
+ * Returns the trusted canonical executable, never a mutable PATH shim.
  */
 export function resolveTrustedApprovalExecutable(
 	executable: string,
@@ -82,9 +75,7 @@ export function resolveTrustedApprovalExecutable(
 ): string | undefined {
 	if (!executable || executable.includes("\0")) return undefined;
 	if (path.isAbsolute(executable)) {
-		return !hasUnprovableTraversal(executable) && isExecutable(executable) && isTrustedCandidate(executable, home)
-			? executable
-			: undefined;
+		return !hasUnprovableTraversal(executable) ? trustedExecutable(executable, home) : undefined;
 	}
 	if (executable.includes("/") || searchPath === undefined) return undefined;
 
@@ -98,7 +89,7 @@ export function resolveTrustedApprovalExecutable(
 		}
 		const candidate = `${directory}/${executable}`;
 		if (hasUnprovableTraversal(candidate)) return undefined;
-		if (isExecutable(candidate)) return isTrustedCandidate(candidate, home) ? candidate : undefined;
+		if (isExecutable(candidate)) return trustedExecutable(candidate, home);
 	}
 	return undefined;
 }

@@ -87,7 +87,7 @@ afterEach(() => {
 });
 
 describe("BashTool ACP terminal routing", () => {
-	it("asks before a client terminal can run a command with an embedded-shell permit", () => {
+	it("asks before a client terminal can run a command with an embedded-shell permit", async () => {
 		const { bridge } = acpTerminal();
 		const tool = new BashTool({
 			...makeSession(bridge),
@@ -96,7 +96,7 @@ describe("BashTool ACP terminal routing", () => {
 				"bash.patterns": [{ match: "printf *", approval: "allow" }],
 			}),
 		});
-		expect(resolveApproval(tool, { command: "printf hello" }, "yolo").policy).toBe("prompt");
+		expect((await resolveApproval(tool, { command: "printf hello" }, "yolo")).policy).toBe("prompt");
 	});
 
 	it("emits a live terminal update but releases it before the completed result", async () => {
