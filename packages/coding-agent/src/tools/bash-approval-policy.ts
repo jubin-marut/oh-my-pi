@@ -385,13 +385,14 @@ function scanOptionFlags(
 		const arg = argv[i]!;
 		if (arg === "--") break;
 		if (globIndices?.has(i) && canGlobExpandToOption(arg)) return true;
+		if (spec.allowPlusOptions && arg === "+") continue;
 		const isOpt = arg.startsWith("-") || (spec.allowPlusOptions && arg.startsWith("+"));
-		if (spec.stopAtPositional && (!isOpt || arg === "-" || arg === "+")) {
+		if (spec.stopAtPositional && (!isOpt || arg === "-")) {
 			// Under `nullglob`, an unmatched positional glob disappears and exposes later flags.
 			if (globIndices?.has(i)) continue;
 			break;
 		}
-		if (!isOpt || arg === "-" || arg === "+") continue;
+		if (!isOpt || arg === "-") continue;
 		if (matchesLongFlag(arg, spec.execLong, true)) return true;
 		if (arg.startsWith("--")) {
 			if (spec.valueOpts?.includes(arg)) i++;
@@ -414,7 +415,9 @@ export function shellCommandPayload(argv: readonly string[], startIndex: number)
 	let i = startIndex;
 	for (; i < argv.length; i++) {
 		const arg = argv[i]!;
-		if (arg === "--" || arg === "-" || arg === "+") {
+		// Bash skips a bare "+" but ends option parsing at "-" or "--".
+		if (arg === "+") continue;
+		if (arg === "--" || arg === "-") {
 			i++;
 			break;
 		}

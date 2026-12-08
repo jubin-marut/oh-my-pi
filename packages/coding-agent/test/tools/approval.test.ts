@@ -409,6 +409,7 @@ describe("bash critical patterns", () => {
 		"bash --norc -c 'printf \"%s\\n\" \"$1\"' bash 'rm -rf /'",
 		"bash -c -e \"echo 'rm -rf /'\"",
 		"bash -c -- 'printf \"%s\\n\" \"$1\"' bash 'rm -rf /'",
+		"bash -c - -e 'rm -rf /'",
 	])("does not deny command-shaped data in %j", command => {
 		for (const overrides of [{}, patterns(["*", "allow"])]) {
 			expect(resolveApproval(createBashTool(overrides), { command }, "yolo").policy).not.toBe("deny");
@@ -427,6 +428,8 @@ describe("bash critical patterns", () => {
 		"sh -c -- 'rm -rf /'",
 		"bash -c - 'rm -rf /'",
 		"bash -c + 'rm -rf /'",
+		"bash -c + -e 'rm -rf ~/'",
+		"bash + -c 'rm -rf /'",
 		"bash -O extglob -c 'rm -rf ~/'",
 		"bash +O nullglob -c 'rm -rf /'",
 		"bash -o pipefail -c 'rm -rf ~/'",
@@ -874,6 +877,7 @@ describe("bash reinterpretable flags and quoting", () => {
 		// shell and interpreter code flags
 		["sh -c 'id'", "bash -lc 'echo hi'", 'bash -c"ls -la; id"', "/bin/s[h] -c 'id'", "xargs sh -c"],
 		["bash -euo pipefail -c 'id'", "bash -O extglob -c 'id'", "pwsh -co 'id'", "powershell 'id'"],
+		["bash + -c 'echo hi'"],
 		["python3 -c 'import os'", "node -e 'process.exit(1)'", 'node -e"1-1"', "bun -e '1+1'"],
 		['php -r"echo 1-1;"', "python3 -uW ignore -c 'import os'", "ruby -W -e 'system(1)'"],
 		["bun -c -e '1+1'", "python3 /safe/*.missing -c 'import os'", "deno -A eval '1+1'"],
