@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
 import { githubMutationApproval } from "./bash-approval-github-guard";
 import type { BashCliPolicies } from "../exec/settings";
-import { evaluateBashCliPolicies } from "./bash-cli-policy";
+import { evaluateBashCliPolicies, matchesKeyRead } from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
@@ -1524,6 +1524,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		return cliVerdict;
 	}
 
+	const configPolicy = input.cliPolicies?.git?.subcommands?.config;
 
 	const safeKinds = new Set<"config" | "push" | "worktree" | "readonly">();
 	const readOnlyGitSpellings: string[] = [];
@@ -1578,7 +1579,12 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		const isSafeWorktreeSubcmd =
 			sub === "worktree" && (git.argv[2] === "list" || git.argv[2] === "prune" || git.argv[2] === "add");
 		const isReadOnlyConfig =
-			sub === "config" && !git.configOverride && !git.unknown && isGitConfigRead(git.argv.slice(2));
+			sub === "config" &&
+			!git.configOverride &&
+			!git.unknown &&
+			(configPolicy?.allowKeyRead
+				? matchesKeyRead(git.argv, 2, configPolicy.allowKeyRead, configPolicy.allowFlags ?? [])
+				: isGitConfigRead(git.argv.slice(2)));
 		if (
 			(git.unknown && /^(?:config|push|worktree)$/u.test(sub) && !isSafeWorktreeSubcmd) ||
 			(git.pathUncertain && /^(?:config|push|worktree)$/u.test(sub) && !isSafeWorktreeSubcmd && !isReadOnlyConfig) ||
@@ -1655,7 +1661,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 
 		if (sub === "config") {
 			gitConfigCount++;
-			if (!git.configOverride && !git.unknown && isGitConfigRead(git.argv.slice(2))) {
+			if (isReadOnlyConfig) {
 				safeKinds.add("config");
 				continue;
 			}

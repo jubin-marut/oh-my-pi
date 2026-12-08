@@ -37,6 +37,42 @@ function matchesFlag(token: string, flag: string): boolean {
 	return false;
 }
 
+/** Strict read grammar shared with the legacy Git-config prompt exception. */
+export function matchesKeyRead(
+	argv: readonly string[],
+	start: number,
+	read: NonNullable<BashCliSubcommandPolicy["allowKeyRead"]>,
+	allowFlags: readonly string[],
+): boolean {
+	let first: string | undefined;
+	let second: string | undefined;
+	let count = 0;
+	let sawReadFlag = false;
+	for (let i = start; i < argv.length; i++) {
+		const token = argv[i]!;
+		if (token === "--") return false;
+		if (token.startsWith("-")) {
+			if (
+				read.scopeFlags.some(flag => (flag.endsWith("=*") ? token.startsWith(flag.slice(0, -1)) : token === flag))
+			) {
+				continue;
+			}
+			if (sawReadFlag || !allowFlags.includes(token)) return false;
+			sawReadFlag = true;
+		} else {
+			if (count === 0) first = token;
+			else if (count === 1) second = token;
+			count++;
+		}
+	}
+
+	if (sawReadFlag) return true;
+	const verbArity = first === undefined ? undefined : read.verbs?.[first];
+	if (verbArity === 0) return count === 1;
+	const key = verbArity === 1 ? (count === 2 ? second : undefined) : (count === 1 ? first : undefined);
+	return key !== undefined && !key.includes("=") && new RegExp(read.keyPattern, "u").test(key);
+}
+
 function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPolicyVerdict {
 	const unknown = new Set(unit.unknown);
 	const unwrapped = unwrapArgv(unit.argv, unknown);
@@ -140,8 +176,16 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 		}
 	}
 
+	if (
+		subPolicy.allowKeyRead &&
+		unknown.size === 0 &&
+		matchesKeyRead(argv, restStart, subPolicy.allowKeyRead, allowFlags)
+	) {
+		return { kind: "allow" };
+	}
+
 	// Check allowVerbs against the first positional (non-flag) argument after the subcommand.
-	if (allowVerbs.length > 0) {
+	if (!subPolicy.allowKeyRead && allowVerbs.length > 0) {
 		let verbIdx = -1;
 		for (let j = restStart; j < argv.length; j++) {
 			const tok = argv[j]!;
@@ -165,7 +209,7 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 	}
 
 	// Check allowFlags (e.g. git config --get / --list) when at least one allowFlag is present.
-	if (allowFlags.length > 0) {
+	if (!subPolicy.allowKeyRead && allowFlags.length > 0) {
 		let sawAllowFlag = false;
 		let sawUnknownFlag = false;
 		for (let j = restStart; j < argv.length; j++) {

@@ -28,6 +28,15 @@ export interface BashCliSubcommandPolicy {
 	allow?: string[];
 	/** Flags that mark this subcommand as read-only / allowed (e.g. ["--get", "--list"]). */
 	allowFlags?: string[];
+	/** Opt in to strict read syntax instead of `allow`: one key, a listed read verb, or one legacy allowFlag. */
+	allowKeyRead?: {
+		/** Regex for a literal key. Keys containing '=' are never accepted. */
+		keyPattern: string;
+		/** Exact flags; `--name=*` matches an attached value only. */
+		scopeFlags: string[];
+		/** Read verbs and the number of keys each takes. */
+		verbs?: Record<string, 0 | 1>;
+	};
 	/** Flags that always force a prompt even if an allow verb/flag is present (e.g. ["--allow-write"]). */
 	promptFlags?: string[];
 	/** Default decision when subcommand matches and no allow rule matched (defaults to "prompt"). */
