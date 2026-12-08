@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentTool, AgentToolContext, ToolTier } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -29,8 +29,10 @@ import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-ag
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 
+type SyncTool = AgentTool & { approval?: ToolApproval<ToolApprovalDecision> };
+
 /** Tool that keys `args.path` like read/write/edit do. */
-function pathTool(name: string, tier: ToolTier, cwd: string): AgentTool {
+function pathTool(name: string, tier: ToolTier, cwd: string): SyncTool {
 	return {
 		name,
 		label: name,
@@ -51,7 +53,7 @@ afterAll(() => {
 	root.removeSync();
 });
 
-const cached = (tool: AgentTool, args: Record<string, unknown>, grants?: ApprovalGrants) =>
+const cached = (tool: SyncTool, args: Record<string, unknown>, grants?: ApprovalGrants) =>
 	resolveApproval(tool, args, "always-ask-cached", {}, grants);
 
 /** A fresh agent directory per case, so grants never leak between cases. */
@@ -92,7 +94,7 @@ describe("always-ask-cached resolution", () => {
 
 		expect(cached(read, { path: "dir/a.ts" }, grants).policy).toBe("allow");
 		expect(cached(read, { path: "dir/sub/a.ts" }, grants).policy).toBe("prompt");
-		const subDir: AgentTool = {
+		const subDir: SyncTool = {
 			...read,
 			approvalCacheTargets: () => [approvalDirectoryKey(path.join(cwd, "dir", "sub"))],
 		};
@@ -115,8 +117,8 @@ describe("always-ask-cached resolution", () => {
 	});
 
 	it("leaves read-tier calls without targets auto-approved and prompts write/exec ones", () => {
-		const glob = { name: "lsp", approval: "read" as const } as AgentTool;
-		const evalTool = { name: "eval", approval: "exec" as const } as AgentTool;
+		const glob = { name: "lsp", approval: "read" as const } as SyncTool;
+		const evalTool = { name: "eval", approval: "exec" as const } as SyncTool;
 		expect(cached(glob, {}).policy).toBe("allow");
 		expect(cached(evalTool, {})).toMatchObject({
 			policy: "prompt",
@@ -132,7 +134,7 @@ describe("always-ask-cached resolution", () => {
 		expect(
 			resolveApproval(write, { path: "notes.txt" }, "always-ask-cached", { write: "prompt" }, grants),
 		).toMatchObject({ policy: "prompt", source: "user" });
-		const guarded: AgentTool = { ...write, approval: () => ({ tier: "write", override: true, reason: "guarded" }) };
+		const guarded: SyncTool = { ...write, approval: () => ({ tier: "write", override: true, reason: "guarded" }) };
 		expect(cached(guarded, { path: "notes.txt" }, grants)).toMatchObject({
 			policy: "prompt",
 			source: "tool",

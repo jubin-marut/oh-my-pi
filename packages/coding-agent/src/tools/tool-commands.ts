@@ -444,7 +444,7 @@ export async function dispatchToolCommand(
 		// (prewalk then declines to switch).
 		let tier: ToolTier | undefined;
 		try {
-			tier = resolveToolTier(canonical, validated);
+			tier = await resolveToolTier(canonical, validated);
 		} catch {
 			tier = undefined;
 		}
