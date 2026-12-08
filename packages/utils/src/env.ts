@@ -136,6 +136,11 @@ function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
 const launchEnvValues = readLaunchEnv();
 const projectEnvNamesLoadedByOmp = new Set<string>();
 
+/** Read a launcher-provided value, excluding dotenv and later process mutations. */
+export function getLaunchEnvValue(name: string): string | undefined {
+	return launchEnvValues?.get(name);
+}
+
 function expandDotenvValues(values: Record<string, string>, env: Record<string, string>): Record<string, string> {
 	const expanded: Record<string, string> = {};
 	for (const key in values) {
