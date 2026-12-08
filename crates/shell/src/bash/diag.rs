@@ -131,6 +131,9 @@ pub enum Diag {
 		/// Message (default "parameter null or not set").
 		msg:  BString,
 	},
+	/// A resolution-bound quoted operand differed at execution.
+	#[error("an approved shell operand changed during execution")]
+	ApprovedLiteralMismatch,
 	/// Arithmetic error with bash's error-token suffix.
 	#[error("{expr}: {msg} (error token is \"{token}\")")]
 	Arith {

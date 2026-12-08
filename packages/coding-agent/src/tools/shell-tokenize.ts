@@ -28,7 +28,9 @@ export function tokenizeShellSegments(command: string): string[][] {
 }
 
 /** One lexical piece of a shell command: a word, or the whitespace/operator run between words. */
-export type ShellToken = { kind: "word"; raw: string; value: string } | { kind: "separator"; raw: string };
+export type ShellToken =
+	| { kind: "word"; raw: string; value: string; start: number }
+	| { kind: "separator"; raw: string; start: number };
 
 /** Conservatively identifies a shell word whose value is not known before execution. */
 export function rawWordIsDynamic(raw: string): boolean {
@@ -78,14 +80,14 @@ export function lexShellCommand(command: string, splitRedirects = false): ShellT
 	const startWord = (index: number) => {
 		if (wordStart >= 0) return;
 		if (separatorStart >= 0) {
-			tokens.push({ kind: "separator", raw: command.slice(separatorStart, index) });
+			tokens.push({ kind: "separator", raw: command.slice(separatorStart, index), start: separatorStart });
 			separatorStart = -1;
 		}
 		wordStart = index;
 	};
 	const endWord = (index: number) => {
 		if (wordStart < 0) return;
-		tokens.push({ kind: "word", raw: command.slice(wordStart, index), value });
+		tokens.push({ kind: "word", raw: command.slice(wordStart, index), value, start: wordStart });
 		value = "";
 		wordStart = -1;
 	};
@@ -145,7 +147,7 @@ export function lexShellCommand(command: string, splitRedirects = false): ShellT
 		}
 	}
 	endWord(command.length);
-	if (separatorStart >= 0) tokens.push({ kind: "separator", raw: command.slice(separatorStart) });
+	if (separatorStart >= 0) tokens.push({ kind: "separator", raw: command.slice(separatorStart), start: separatorStart });
 	return tokens;
 }
 

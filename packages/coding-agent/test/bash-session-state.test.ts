@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
@@ -91,6 +92,89 @@ posixIt("resolves a guarded Git read independently of a prior shell function, al
 		const result = await tool.execute("check-git", checked);
 		expect(result.content.find(block => block.type === "text")?.text).toMatch(/^git version /);
 	}
+});
+
+posixIt.each([
+	"readonly r=/before",
+	"declare -i r=1",
+	"declare -n r=other",
+	"declare -a r=(before earlier)",
+])("requests approval before executing when the shell inherited %s", async setup => {
+	expect(Bun.spawnSync(["git", "-C", cwd, "init", "--quiet"]).exitCode).toBe(0);
+	const tool = bashTool({
+		"bash.autoBackground.enabled": false,
+		"bash.patterns": [{ match: "git -C *", approval: "prompt" }],
+	});
+	await run(tool, setup);
+	const checked = { command: `started=yes; r='${cwd}'; git -C "$r" rev-parse --is-inside-work-tree` };
+	expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+	const approve = spyOn({ show: () => "deny" as const }, "show");
+	const ctx = { hasUI: true, ui: { approve } } as unknown as AgentToolContext;
+	await expect(tool.execute("guarded-read", checked, undefined, undefined, ctx)).rejects.toThrow(/denied/i);
+	expect(approve).toHaveBeenCalledTimes(1);
+	expect((await run(tool, 'printf "%s" "${started-unset}"')).text).toBe("unset");
+});
+
+posixIt("overwrites a plain prior scalar, and retries an attributed scalar only with one-time approval", async () => {
+	expect(Bun.spawnSync(["git", "-C", cwd, "init", "--quiet"]).exitCode).toBe(0);
+	const tool = bashTool({
+		"bash.autoBackground.enabled": false,
+		"bash.patterns": [{ match: "git -C *", approval: "prompt" }],
+	});
+	await run(tool, "r=/before");
+	const command = `r='${cwd}'; git -C "$r" rev-parse --is-inside-work-tree`;
+	const approve = spyOn({ show: () => "once" as const }, "show");
+	const ctx = { hasUI: true, ui: { approve } } as unknown as AgentToolContext;
+	const checked = async () => {
+		const args = { command };
+		expect(resolveApproval(tool, args, "yolo").policy).toBe("allow");
+		const result = await tool.execute("guarded-read", args, undefined, undefined, ctx);
+		expect(result.content.find(block => block.type === "text")?.text.trimEnd()).toBe("true");
+	};
+	await checked();
+	expect(approve).not.toHaveBeenCalled();
+	await run(tool, "export r=/before");
+	await checked();
+	expect(approve).toHaveBeenCalledTimes(1);
+});
+
+posixIt("uses the old scalar for a read before the proven assignment", async () => {
+	expect(Bun.spawnSync(["git", "-C", cwd, "init", "--quiet"]).exitCode).toBe(0);
+	const tool = bashTool({
+		"bash.autoBackground.enabled": false,
+		"bash.patterns": [{ match: "*", approval: "allow" }],
+	});
+	await run(tool, "r=original");
+	const checked = { command: `echo "$r"; r='${cwd}'; git -C "$r" rev-parse --is-inside-work-tree; echo 'λ'` };
+	expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+	const result = await tool.execute("guarded-read", checked);
+	expect(result.content.find(block => block.type === "text")?.text.trimEnd()).toBe("original\ntrue\nλ");
+});
+
+posixIt("refuses a one-time literal retry if the original ticket identity changed during the prompt", async () => {
+	expect(Bun.spawnSync(["git", "-C", cwd, "init", "--quiet"]).exitCode).toBe(0);
+	const settings = Settings.isolated({
+		"bash.autoBackground.enabled": false,
+		"bash.patterns": [{ match: "git -C *", approval: "prompt" }],
+	});
+	const shell = settings.getShellConfig();
+	const readShell = spyOn(settings, "getShellConfig").mockReturnValue(shell);
+	const tool = bashTool({}, { settings });
+	await run(tool, "export r=/before");
+	const checked = { command: `started=yes; r='${cwd}'; git -C "$r" rev-parse --is-inside-work-tree` };
+	expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+	const ctx = {
+		hasUI: true,
+		ui: {
+			approve: () => {
+				readShell.mockReturnValue({ ...shell, env: { ...shell.env, TEST_EXECUTION_IDENTITY: "changed" } });
+				return "once";
+			},
+		},
+	} as unknown as AgentToolContext;
+	await expect(tool.execute("guarded-retry", checked, undefined, undefined, ctx)).rejects.toThrow(/changed after approval/i);
+	readShell.mockReturnValue(shell);
+	expect((await run(tool, 'printf "%s" "${started-unset}"')).text).toBe("unset");
 });
 
 posixIt("uses the launch HOME for guarded cd and keeps the ordinary environment", async () => {

@@ -32,7 +32,7 @@ use omp_shell::{
 	},
 	bash::trace::viz::{self, model},
 	execute_shell as core_execute_shell, minimizer,
-	session::ApprovedResolution,
+	session::{ApprovedLiteralOperand, ApprovedResolution},
 };
 
 use self::{commands::ShellCommands, speech::ShellSpeech, vfs::ShellFilesystem};
@@ -394,6 +394,21 @@ pub struct ShellResolution {
 	pub env: HashMap<String, String>,
 	/// External programs inspected by approval, keyed by their command spelling.
 	pub programs: HashMap<String, String>,
+	/// Literal values used by approval to resolve quoted operands.
+	pub literals: Option<HashMap<String, String>>,
+	/// Exact quoted operands used by approval, after normal shell expansion.
+	pub literal_operands: Option<Vec<ShellLiteralOperand>>,
+}
+
+/// One quoted operand tied to the approved command's source.
+#[napi(object, object_to_js = false)]
+pub struct ShellLiteralOperand {
+	/// UTF-8 byte distance from the operand to the end of the command.
+	pub from_end: u32,
+	/// Exact shell word, including its quotes.
+	pub raw: String,
+	/// Full expanded field, including any literal suffix.
+	pub value: String,
 }
 
 /// Options for running a shell command.
@@ -700,6 +715,8 @@ pub struct ShellRunResult {
 	pub cancelled: bool,
 	/// Whether the command timed out before completion.
 	pub timed_out: bool,
+	/// True if the guard rejected before submitting any shell command.
+	pub approval_rejected: Option<bool>,
 	/// The command ended through `exit` or `set -e`: the termination path,
 	/// not a claim about what was left; a trailing `exit` sets it too.
 	pub exited:    bool,
@@ -725,6 +742,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			exit_code:   value.exit_code,
 			cancelled:   value.cancelled,
 			timed_out:   value.timed_out,
+			approval_rejected: value.approval_rejected.then_some(true),
 			exited:      value.exited,
 			minimized:   value.minimized.map(Into::into),
 			working_dir: value.working_dir,
@@ -812,7 +830,18 @@ impl Shell {
 		let pairs = |values: HashMap<String, String>| {
 			values.into_iter().map(|(name, value)| (name.into(), value.into())).collect::<Vec<_>>()
 		};
-		let approved = ApprovedResolution { env: pairs(resolution.env), programs: pairs(resolution.programs).into() };
+		let approved = ApprovedResolution {
+			env: pairs(resolution.env),
+			programs: pairs(resolution.programs).into(),
+			literals: resolution.literals.map(pairs).unwrap_or_default().into(),
+			literal_operands: resolution.literal_operands.unwrap_or_default().into_iter().map(|operand| {
+				ApprovedLiteralOperand {
+					from_end: operand.from_end as usize,
+					raw: operand.raw.into(),
+					value: operand.value.into(),
+				}
+			}).collect(),
+		};
 		self.run_inner(env, options, Some(approved), on_chunk)
 	}
 
@@ -1248,6 +1277,7 @@ mod tests {
 			exit_code:   Some(0),
 			cancelled:   false,
 			timed_out:   false,
+			approval_rejected: None,
 			exited:      false,
 			minimized:   None,
 			working_dir: None,
@@ -1287,6 +1317,7 @@ mod tests {
 			exit_code:   None,
 			cancelled:   false,
 			timed_out:   true,
+			approval_rejected: None,
 			exited:      false,
 			minimized:   None,
 			working_dir: None,

@@ -77,6 +77,16 @@ function withGitRepo(fn: (cwd: string, git: (args: string[]) => string) => void)
 	}
 }
 
+/** Isolate optional tools in the same trusted profile layout used at launch. */
+function approvalFixtureEnv(home: string, ...programs: string[]): Record<string, string> {
+	const bin = path.join(home, ".nix-profile", "bin");
+	fs.mkdirSync(bin, { recursive: true });
+	for (const name of programs) {
+		fs.writeFileSync(path.join(bin, name), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+	}
+	return { HOME: home, PATH: `${bin}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}` };
+}
+
 describe("v19.4.1 semantic bash approval guards", () => {
 	const allowAll = [
 		"gh *",
@@ -284,15 +294,85 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			}
 		});
 	});
+	it("uses only a preceding quoted literal to resolve Git read and cleanup operands", () => {
+		withGitRepo(repo => {
+			const read = createBashTool({
+				"bash.patterns": [
+					{ match: "git -C *", approval: "prompt" },
+					{ match: "git --git-dir *", approval: "prompt" },
+				],
+			}, { cwd: "/tmp" });
+			for (const [args, policy] of [
+				['-C "$r" rev-parse HEAD', "allow"],
+				['-C "${r}" status --short', "allow"],
+				['-C $r rev-parse HEAD', "prompt"],
+				['--git-dir "$r" rev-parse HEAD', "prompt"],
+			] as const) {
+				const command = `r=${repo}; git ${args}`;
+				expect(resolveApproval(read, { command }, "yolo").policy, command).toBe(policy);
+			}
+			const cleanup = createBashTool(
+				{ "bash.patterns": allowAll },
+				{ cwd: "/tmp", env: approvalFixtureEnv(repo, "trash") },
+			);
+			const preamble = "set -e; trash /tmp/review-scratch-a; trash /tmp/review-scratch-b;";
+			for (const [binding, policy] of [
+				[`r=${repo}`, "allow"],
+				[`false && r=${repo}`, "prompt"],
+				[`r=${repo}; r=/tmp`, "prompt"],
+			] as const) {
+				const command = `${preamble} ${binding}; git -C "$r" worktree prune; git -C "$r" branch -d da/a da/b`;
+				expect(resolveApproval(cleanup, { command }, "yolo").policy, command).toBe(policy);
+			}
+		});
+	});
+
+	it("proves the fixed repository but not the generated worktree path in a scratch replay", () => {
+		withGitRepo(repo => {
+			const command = [
+				`set -u; T=${repo}; S=$(mktemp -d /tmp/omp-literal-live.XXXXXX); live=a904ab1bf95bb48a24dcb537d44d1f728bdf531d`,
+				`printf 'scratch=%s\\n' "$S"`,
+				'git -C "$T" worktree add -q --detach "$S" "$live" || exit',
+				'if git -C "$S" cherry-pick 220e3d4f5f 4360fdcac1a3f0d86064f97dd413d7866fea6a3e ' +
+					'4d4100d181c35f9103cb11a93f2fa3d947070b34 540a7ad88274bcf49004932a55a905db18122e8b 78f30c4909; ' +
+					`then printf 'scratch-head='; git -C "$S" rev-parse HEAD; ` +
+					'else git -C "$S" diff --name-only --diff-filter=U; git -C "$S" cherry-pick --abort; ' +
+					'git -C "$T" worktree remove "$S"; exit 1; fi',
+				'git -C "$T" worktree remove "$S"',
+			].join("; ");
+			const directory = { directory: "/tmp", sawSymlink: false, uncertain: false };
+			const { units } = extractCommandUnits(command, analyzeBashApproval(command, "bash"), directory);
+			const removal = units.at(-1);
+			expect(removal?.argv).toEqual(["git", "-C", repo, "worktree", "remove", "$S"]);
+			expect(removal?.unknown).toEqual([5]);
+			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
+			expect(resolveApproval(bash, { command }, "yolo").policy).toBe("prompt");
+		});
+	});
+
 	it("preserves a filtered push proof across semicolon-separated commands", () => {
 		withGitRepo((repo, git) => {
 			git(["branch", "feat"]);
-			const bash = createBashTool({ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] }, { cwd: "/tmp" });
-			const push = "git -C $W push -q origin feat";
+			const env = approvalFixtureEnv(repo, "gh");
+			const bash = createBashTool({ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] }, { cwd: "/tmp", env });
+			const push = 'git -C "$W" push -q origin feat';
 			const loop = `for i in $(seq 1 3); do n=$(gh api repos/example/example/actions/runs --jq '.total_count'); [ "$n" -gt 0 ] && break; sleep 20; done; echo "runs=$n"`;
 			for (const [command, policy] of [
 				[`git -C ${repo} push -q origin feat 2>&1 | tail -n 1; echo done`, "allow"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1`, "allow"],
+				[`W=${repo}; git -C $W push -q origin feat 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; ${push} 2>&1 | tail -n 1`, "allow"],
+				[`false && W=${repo}; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`${push} 2>&1 | tail -n 1; W=${repo}; echo done`, "prompt"],
+				[`if false; then echo ready; W=${repo}; echo ready; fi; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=$(pwd); ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; W=/tmp; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; export W=/tmp; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; read W; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; printf 'counter %n' W; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; printf "$format" W; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; eval :; ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`echo ready; W=${repo}; source /dev/null; ${push} 2>&1 | tail -n 1`, "prompt"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1; ${loop}`, "allow"],
 				[`W=${repo}; echo ready; ${push} 2>&1 | tail -n 1; echo done`, "allow"],
 				[`W=${repo} && echo ready && ${push} 2>&1 | tail -n 1`, "allow"],
@@ -312,7 +392,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			}
 			const denyApi = createBashTool(
 				{ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }, { match: "gh api *", approval: "deny" }] },
-				{ cwd: "/tmp" },
+				{ cwd: "/tmp", env },
 			);
 			const command = `W=${repo}; ${push} 2>&1 | tail -n 1; ${loop}`;
 			expect(resolveApproval(denyApi, { command }, "yolo").policy).toBe("deny");
@@ -388,12 +468,12 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
 			const preamble = `R=${repo}; L=${repo}; S=${repo}/scratch;`;
 			const run =
-				"git -C $R fetch -q origin; git -C $R worktree add -q --detach $S HEAD; " +
+				'git -C "$R" fetch -q origin; git -C "$R" worktree add -q --detach "$S" HEAD; ' +
 				"for d in . packages/coding-agent; do [ -e $S/$d/node_modules ] || ln -s $L/$d/node_modules $S/$d/node_modules; done; " +
 				"G=viewer.generated.json; [ -e $S/$G ] || cp $L/$G $S/$G; " +
-				"cd $S/packages/coding-agent && ls test/*.test.ts 2>&1 | grep -E 'pass|fail'; " +
+				`cd "$S/packages/coding-agent" && ls test/*.test.ts 2>&1 | grep -E 'pass|fail'; ` +
 				"cd /; for d in . packages/coding-agent; do [ -L $S/$d/node_modules ] && unlink $S/$d/node_modules; done; " +
-				"git -C $R worktree remove $S 2>&1 | tail -1; echo cleaned";
+				'git -C "$R" worktree remove "$S" 2>&1 | tail -1; echo cleaned';
 			const wrapped = run.replace("ls test/*.test.ts", "timeout 20 ls test/*.test.ts");
 			for (const [command, policy] of [
 				[`${preamble} ${run}`, "allow"],
