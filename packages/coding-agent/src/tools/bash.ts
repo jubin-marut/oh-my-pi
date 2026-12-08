@@ -94,8 +94,11 @@ import {
 	extractLiteralAndChainFromAnalysis,
 	hasReinterpretableExecutionArg,
 	isCompoundLiteralClauseEligible,
+	isShellCommandInterpreter,
 	NON_POSIX_CONTROL_RE,
+	unwrapLauncherIndex,
 } from "./bash-approval-policy";
+import { extractCommandUnits, stripHeredocBodies } from "./bash-approval-guards";
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
@@ -241,6 +244,148 @@ const CRITICAL_BASH_CATEGORIES = [
 const CRITICAL_BASH_RULES = CRITICAL_BASH_CATEGORIES.flatMap(({ start, end, reason }) =>
 	CRITICAL_BASH_PATTERNS.slice(start, end).map(pattern => ({ pattern, reason })),
 );
+
+const CRITICAL_COMMAND_RULES = CRITICAL_BASH_RULES.flatMap((rule, index) =>
+	// These rules depend on shell syntax rather than argv.
+	index === 6 || index === 7 || index === 12 || (index >= 14 && index <= 16)
+		? []
+		: [{ ...rule, pattern: new RegExp(`^(?:${rule.pattern.source})`, rule.pattern.flags) }],
+);
+const CRITICAL_SYNTAX_RULES = [
+	CRITICAL_BASH_RULES[6]!,
+	CRITICAL_BASH_RULES[7]!,
+	CRITICAL_BASH_RULES[12]!,
+	{
+		pattern: /(?:^|[;\n&|()])\s*(?:curl|wget|fetch)\b[^|]*\|\s*(?:bash|sh|zsh|fish)\b/i,
+		reason: CRITICAL_BASH_RULES[14]!.reason,
+	},
+	CRITICAL_BASH_RULES[15]!,
+	CRITICAL_BASH_RULES[16]!,
+];
+
+// A serialized argv must not turn whitespace or shell operators *inside* a
+// word into boundaries the floor can match across.
+function criticalWord(word: string): string {
+	// The native decoder retains quotes on dynamic words. Preserve the
+	// protected-home operand spelling instead of masking its quotes.
+	return /^"\$(?:HOME|\{HOME\})(?:\/[.*\/]*)?"$/u.test(word)
+		? word
+		: word === "" ? "\0" : word.replace(/[\s;&|()<>"'`\\]/gu, "\0");
+}
+
+const XARGS_VALUE_FLAG = /^(?:-[adEIJLnPRsS]|--(?:arg-file|delimiter|eof|replace|max-lines|max-args|max-procs|max-chars))$/u;
+
+function criticalBashRule(
+	command: string,
+	analysis: BashApprovalAnalysis | null,
+	dialect: "bash" | "zsh" | null,
+	depth = 0,
+): (typeof CRITICAL_BASH_RULES)[number] | undefined {
+	const rawCheck = () => CRITICAL_BASH_RULES.find(({ pattern }) => pattern.test(command));
+	if (!analysis?.valid || analysis.restrictionIncomplete || depth === 8) return rawCheck();
+	const source = command.includes("<<") ? stripHeredocBodies(command) : command;
+	if (source === undefined) return rawCheck();
+	if (analysis.single && !analysis.hasComment && analysis.single.argv.length === 0) return undefined;
+	const { units } = extractCommandUnits(
+		analysis.single ? analysis.single.text : source,
+		analysis,
+		{ directory: undefined, sawSymlink: false, uncertain: false },
+		{ dialect: dialect ?? undefined, splitRedirects: true },
+	);
+	for (const { argv } of units) {
+		for (let start = 0; start < argv.length;) {
+			const name = path.posix.basename(argv[start]!).toLowerCase();
+			const candidate = [criticalWord(name), ...argv.slice(start + 1).map(criticalWord)].join(" ");
+			const hit = CRITICAL_COMMAND_RULES.find(({ pattern }) => pattern.test(candidate));
+			if (hit) return hit;
+			const next = unwrapLauncherIndex(argv.slice(start));
+			if (next === "reject") return rawCheck();
+			if (next > 0) {
+				start += next;
+				continue;
+			}
+			const checkScript = (script: string) =>
+				criticalBashRule(script, dialect ? analyzeBashApproval(script, dialect) : null, dialect, depth + 1);
+			if (name === "eval") {
+				const nested = checkScript(argv.slice(start + 1).join(" "));
+				if (nested) return nested;
+			} else if (isShellCommandInterpreter(name)) {
+				for (let i = start + 1; i < argv.length; i++) {
+					const arg = argv[i]!;
+					if (arg === "--command" || arg.startsWith("--command=")) {
+						const nested = checkScript(arg === "--command" ? (argv[i + 1] ?? "") : arg.slice(10));
+						if (nested) return nested;
+						break;
+					}
+					if (arg === "--" || !arg.startsWith("-") || arg === "-") break;
+					if (/^-[^-]*c/u.test(arg) && argv[i + 1] !== undefined) {
+						const nested = checkScript(argv[i + 1]!);
+						if (nested) return nested;
+						break;
+					}
+					if (arg === "-o" || arg === "+o" || arg === "--rcfile" || arg === "--init-file") i++;
+				}
+			} else if (name === "xargs") {
+				let i = start + 1;
+				for (; i < argv.length; i++) {
+					const arg = argv[i]!;
+					if (arg === "--") {
+						i++;
+						break;
+					}
+					if (!arg.startsWith("-") || arg === "-") break;
+					if (XARGS_VALUE_FLAG.test(arg)) i++;
+				}
+				start = i;
+				continue;
+			} else if (hasReinterpretableExecutionArg(argv.slice(start))) {
+				// These launchers can take an argv tail or a command string.
+				for (let i = start + 1; i < argv.length; i++) {
+					const nested = checkScript(argv[i]!) ??
+						CRITICAL_COMMAND_RULES.find(({ pattern }) =>
+							pattern.test(argv.slice(i).map(criticalWord).join(" ")),
+						);
+					if (nested) return nested;
+				}
+			}
+			break;
+		}
+	}
+	// Preserve shell operators for structural rules, but never operators from
+	// a quoted argument. Unquoted substitutions are also visited by the native
+	// parser (not by the flat command-unit extractor).
+	let nestedSyntax = source !== command;
+	let comment = false;
+	let syntax = "";
+	let previousWord = "";
+	for (const token of lexShellCommand(source)) {
+		if (token.kind === "separator") {
+			nestedSyntax ||= token.raw.startsWith("(") && /(?<!\\)[$<>]$/u.test(previousWord);
+			if (/\S/u.test(token.raw)) previousWord = "";
+			const newline = token.raw.indexOf("\n");
+			if (!comment) syntax += token.raw;
+			else if (newline >= 0) {
+				comment = false;
+				syntax += token.raw.slice(newline);
+			}
+		} else if (!comment) {
+			if (token.raw.startsWith("#")) {
+				comment = true;
+				continue;
+			}
+			const substitution = /(?:^|[^\\])(?:\$\(|[<>]\(|`)/u.test(token.raw) && !token.raw.startsWith("'");
+			nestedSyntax ||= substitution;
+			syntax += token.raw === token.value || (substitution && previousWord === "eval")
+				? token.raw
+				: criticalWord(token.value);
+			previousWord = token.raw;
+		}
+	}
+	return CRITICAL_SYNTAX_RULES.find(({ pattern }) => pattern.test(syntax)) ??
+		(nestedSyntax || units.length === 0 || /(?:^|[;\n&|])\s*(?:if|then|elif|else|do|while|until|case)\s/u.test(syntax)
+			? CRITICAL_COMMAND_RULES.find(({ pattern }) => analysis.restrictionSegments.some(segment => pattern.test(segment)))
+			: undefined);
+}
 
 function normalizeBashApprovalPattern(value: string): string {
 	return value.trim().replace(/\s+/gu, " ");
@@ -1049,6 +1194,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
 		// Invalid syntax cannot be made runnable by approval, including tool-command lines.
 		if (analysis && !analysis.valid) {
+			const critical = criticalBashRule(command, analysis, dialect);
+			if (critical) return { tier: "exec", override: true, policy: "deny", reason: critical.reason };
 			return {
 				tier: "exec",
 				override: true,
@@ -1078,7 +1225,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (isToolCommandLine(command, toolCommands)) return "read";
 		const { session: policy, authority } = this.#patternPolicies();
 		if (query?.prompts === false && policy.rules.length === 0 && authority.rules.length === 0 && !this.session.cwd) {
-			const critical = CRITICAL_BASH_RULES.find(({ pattern }) => pattern.test(command));
+			const critical = criticalBashRule(command, analysis, dialect);
 			return critical ? { tier: "exec", override: true, policy: "deny", reason: critical.reason } : "exec";
 		}
 		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
@@ -1121,14 +1268,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Blocked by bash pattern: ${denied.rule.match}`,
 			};
 		}
-		const singleArgvLine = analysis?.valid && analysis.single ? analysis.single.argv.join(" ") : undefined;
 		// Critical patterns are a floor, ahead of prompts and every local or Cedar allow.
-		const critical = CRITICAL_BASH_RULES.find(
-			({ pattern }) =>
-				pattern.test(command) ||
-				(singleArgvLine !== undefined && pattern.test(singleArgvLine)) ||
-				compoundSegments?.some(segment => pattern.test(segment.argv.join(" "))),
-		);
+		const critical = criticalBashRule(command, analysis, dialect);
 		if (critical) return { tier: "exec", override: true, policy: "deny", reason: critical.reason };
 		const sessionPrompt = decision.kind === "prompt" ? decision : undefined;
 		const authorityPrompt = authorityDecision.kind === "prompt" ? authorityDecision : undefined;
