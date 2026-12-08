@@ -238,13 +238,18 @@ const EXEC_FLAG_SPECS: Record<string, ExecFlagSpec> = {
 	},
 };
 
-const POSIX_SHELL_SPEC: ExecFlagSpec = {
+const POSIX_SHELL_SPEC = {
 	valueOpts: ["-o", "+o", "-O", "+O", "--rcfile", "--init-file"],
 	execLong: ["--command"],
 	execShort: "c",
 	stopAtPositional: true,
 	allowPlusOptions: true,
-};
+	knownLong: [
+		"--debugger", "--help", "--login", "--noediting", "--noprofile", "--norc",
+		"--posix", "--restricted", "--verbose", "--version",
+	],
+	knownShort: "abefhiklmnprstuvxBCEHPT",
+} satisfies ExecFlagSpec & { knownLong: readonly string[]; knownShort: string };
 
 const DENO_VALUE_OPTS = new Set([
 	"-c",
@@ -345,19 +350,27 @@ function scanShortCluster(
 	valueOpts: readonly string[] | undefined,
 	rejectShort: string | undefined,
 	allowPlus: boolean,
-): "reject" | "consume-next" | "ok" {
+	knownShort?: string,
+): "reject" | "consume-next" | "ok" | "unknown" {
 	const prefix = arg[0];
 	if ((prefix !== "-" && !(allowPlus && prefix === "+")) || arg.length < 2 || arg[1] === "-") {
-		return "ok";
+		return knownShort === undefined ? "ok" : "unknown";
 	}
+	let rejects = false;
 	for (let k = 1; k < arg.length; k++) {
 		const ch = arg[k]!;
-		if (prefix === "-" && rejectShort?.includes(ch)) return "reject";
+		if (prefix === "-" && rejectShort?.includes(ch)) {
+			if (knownShort === undefined) return "reject";
+			rejects = true;
+			continue;
+		}
 		if (valueOpts?.includes(`${prefix}${ch}`)) {
+			if (rejects || (knownShort !== undefined && k !== arg.length - 1)) return "unknown";
 			return k === arg.length - 1 ? "consume-next" : "ok";
 		}
+		if (knownShort !== undefined && !knownShort.includes(ch)) return "unknown";
 	}
-	return "ok";
+	return rejects ? "reject" : "ok";
 }
 
 // getopt_long-style parsers (GNU tar/sort/env, git) accept unambiguous long-option
@@ -389,6 +402,32 @@ function scanOptionFlags(
 		if (result === "consume-next") i++;
 	}
 	return false;
+}
+
+/**
+ * Returns the inline shell script, or the argv index at which option parsing
+ * became uncertain. Nothing after a known script or file operand is shell code.
+ */
+export function shellCommandPayload(argv: readonly string[], startIndex: number): string | number | undefined {
+	const { valueOpts, execLong, execShort, allowPlusOptions, knownLong, knownShort } = POSIX_SHELL_SPEC;
+	for (let i = startIndex; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg === "--" || arg === "-" || arg === "+" || (arg[0] !== "-" && arg[0] !== "+")) break;
+		if (arg.startsWith("--")) {
+			if (matchesLongFlag(arg, execLong)) {
+				const eq = arg.indexOf("=");
+				return eq < 0 ? argv[i + 1] : arg.slice(eq + 1);
+			}
+			if (valueOpts.includes(arg)) i++;
+			else if (!knownLong.includes(arg)) return i;
+			continue;
+		}
+		const kind = scanShortCluster(arg, valueOpts, execShort, allowPlusOptions, knownShort);
+		if (kind === "reject") return argv[i + 1];
+		if (kind === "unknown") return i;
+		if (kind === "consume-next") i++;
+	}
+	return undefined;
 }
 
 export function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
