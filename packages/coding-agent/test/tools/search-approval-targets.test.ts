@@ -20,14 +20,14 @@ import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, ToolApproval, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 /** The tool shape approval resolution reads. */
 type SearchSubject = Pick<
 	AgentTool,
-	"name" | "approval" | "formatApprovalDetails" | "approvalCacheTargets" | "approvalRestrictionPaths"
->;
+	"name" | "formatApprovalDetails" | "approvalCacheTargets" | "approvalRestrictionPaths"
+> & { approval?: ToolApproval<ToolApprovalDecision> };
 
 /** Minimal tool session for directly exercising a search tool's approval-cache keys. */
 function createToolSession(cwd: string): ToolSession {

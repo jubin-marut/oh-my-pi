@@ -1282,7 +1282,10 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const args = mcpCallArgs(call);
 		const { tool, preferReplace } = resolveMcpTool(this.options, toolName, args);
 		if (!tool) return undefined;
-		return resolveToolEffect(tool, preferReplace ? normalizeCursorReplaceArgs(args) : args);
+		const effect = resolveToolEffect(tool, preferReplace ? normalizeCursorReplaceArgs(args) : args);
+		// Frames must claim their arrival order synchronously. An async classifier is
+		// an ordering barrier, not an approval; the real execution gate awaits it.
+		return effect instanceof Promise ? "write" : effect;
 	}
 
 	/**
@@ -1301,7 +1304,7 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		const context = this.options.getToolContext?.();
 		const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
 		const normalizedArgs = preferReplace ? normalizeCursorReplaceArgs(args) : args;
-		const approval = resolveApproval(
+		const approval = await resolveApproval(
 			tool,
 			normalizedArgs,
 			approvalMode,

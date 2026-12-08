@@ -1377,7 +1377,7 @@ export class SessionTools {
 						settings: this.#host.settings,
 					});
 					const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
-					const acpResolved = resolveApproval(
+					const acpResolved = await resolveApproval(
 						target,
 						isRecord(args) ? { ...args } : args,
 						mode,

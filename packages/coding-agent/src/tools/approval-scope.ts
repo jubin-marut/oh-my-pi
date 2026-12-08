@@ -1,4 +1,7 @@
-/** Run a wrapped tool call; nothing reads per-call approval bindings, so there is no scope state to isolate. */
-export function withToolApprovalScope<T>(run: () => T): T {
-	return run();
-}
+import { AsyncLocalStorage } from "node:async_hooks";
+
+/** The interactive gate for the exact tool invocation that reached execution. */
+export const toolApprovalScope = new AsyncLocalStorage<{
+	toolCallId: string;
+	request: (reason?: string) => Promise<void>;
+}>();

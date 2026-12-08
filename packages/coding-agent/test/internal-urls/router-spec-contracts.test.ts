@@ -133,7 +133,7 @@ describe("InternalUrlRouter write approval", () => {
 		await Settings.init({ inMemory: true });
 	});
 
-	it("denies writes to read-only schemes at the gate instead of prompting", () => {
+	it("denies writes to read-only schemes at the gate instead of prompting", async () => {
 		const session: ToolSession = {
 			cwd: os.tmpdir(),
 			hasUI: false,
@@ -143,13 +143,13 @@ describe("InternalUrlRouter write approval", () => {
 		};
 		const tool = new WriteTool(session);
 		for (const target of ["history://Worker", "skill://docs/SKILL.md"]) {
-			expect(resolveApproval(tool, { path: target, content: "x" }, "always-ask")).toMatchObject({
+			expect(await resolveApproval(tool, { path: target, content: "x" }, "always-ask")).toMatchObject({
 				policy: "deny",
 				source: "tool",
 			});
 		}
 		// Declared policies still decide: local:// is session scratch, approved at read tier.
-		expect(resolveApproval(tool, { path: "local:/notes.md", content: "x" }, "always-ask").policy).toBe("allow");
-		expect(resolveApproval(tool, { path: "notes.md", content: "x" }, "always-ask").policy).toBe("prompt");
+		expect((await resolveApproval(tool, { path: "local:/notes.md", content: "x" }, "always-ask")).policy).toBe("allow");
+		expect((await resolveApproval(tool, { path: "notes.md", content: "x" }, "always-ask")).policy).toBe("prompt");
 	});
 });

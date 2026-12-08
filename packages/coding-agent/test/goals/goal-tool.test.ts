@@ -149,11 +149,11 @@ describe("GoalTool", () => {
 		if (continues !== null) expect(h.runtime.buildContinuationPrompt() !== undefined).toBe(continues);
 	});
 
-	it("auto-approves every op in write mode; always-ask prompts only for goal changes (#14368)", () => {
+	it("auto-approves every op in write mode; always-ask prompts only for goal changes (#14368)", async () => {
 		const tool = new GoalTool({} as ToolSession);
 		for (const op of ["get", "create", "complete", "pause", "resume", "drop"]) {
-			expect(resolveApproval(tool, { op }, "write").policy).toBe("allow");
-			expect(resolveApproval(tool, { op }, "always-ask").policy).toBe(op === "get" ? "allow" : "prompt");
+			expect((await resolveApproval(tool, { op }, "write")).policy).toBe("allow");
+			expect((await resolveApproval(tool, { op }, "always-ask")).policy).toBe(op === "get" ? "allow" : "prompt");
 		}
 	});
 });
