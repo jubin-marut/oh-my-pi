@@ -1,6 +1,7 @@
 import * as path from "node:path";
+import type { BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
 
-const MUTATION_REASON = "GitHub mutation requires approval";
+export const MUTATION_REASON = "GitHub mutation requires approval";
 const AMBIGUOUS_REASON = "Ambiguous GitHub mutation options require approval";
 const NO_DYNAMIC_ARGS: ReadonlySet<number> = new Set();
 const READ_METHODS: Record<string, true> = { GET: true, HEAD: true, OPTIONS: true };
@@ -35,6 +36,37 @@ const API_SHORT_OPTIONS: Record<string, string> = {
 	t: "template",
 	R: "repo",
 };
+
+/** Match the whole script's native AST, never an extracted command segment. */
+export function isExactPinnedGithubMerge(analysis: BashApprovalAnalysis | null): boolean {
+	const simple = analysis?.single;
+	if (
+		!analysis?.valid ||
+		analysis.hasControlChars ||
+		analysis.hasComment ||
+		!simple?.strictlyLiteral ||
+		simple.assignNames.length ||
+		simple.globWordIndices.length ||
+		simple.argv.length !== 9
+	) {
+		return false;
+	}
+
+	const [gh, pr, merge, number, repoFlag, repository, method, pinFlag, sha] = simple.argv;
+	return (
+		gh === "gh" &&
+		pr === "pr" &&
+		merge === "merge" &&
+		/^[1-9][0-9]*$/u.test(number!) &&
+		repoFlag === "--repo" &&
+		/^jubin-marut\/[A-Za-z0-9._-]+$/u.test(repository!) &&
+		repository !== "jubin-marut/." &&
+		repository !== "jubin-marut/.." &&
+		method === "--merge" &&
+		pinFlag === "--match-head-commit" &&
+		/^[0-9a-f]{40}$/u.test(sha!)
+	);
+}
 
 /** Defensive only: undefined means no additional restriction, never permission. */
 export function githubMutationApproval(
