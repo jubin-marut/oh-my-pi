@@ -55,12 +55,27 @@ function trustedExecutable(candidate: string, home: string): string | undefined 
 	// It must be the executable selected by an installed profile for this name.
 	const name = path.basename(candidate);
 	const profiles = [profile, `/etc/profiles/per-user/${os.userInfo().username}/bin`, "/run/current-system/sw/bin"];
-	return profiles.some(root => root && canonicalPath(path.join(root, name)) === canonical) ? canonical : undefined;
+	if (profiles.some(root => root && canonicalPath(path.join(root, name)) === canonical)) return canonical;
+
+	// Home Manager may install a named executable outside the user's Nix
+	// profile. Read the active immutable generation, not the deployed shim.
+	const generation = canonicalHome && canonicalPath(path.join(canonicalHome, ".local/state/nix/profiles/home-manager"));
+	if (!generation || path.dirname(generation) !== "/nix/store" || !generation.endsWith("-home-manager-generation")) {
+		return undefined;
+	}
+	for (const relative of ["home-path/bin", "home-files/.local/bin", "home-files/bin"]) {
+		const anchor = canonicalPath(path.join(generation, relative));
+		if (anchor && isWithin(anchor, "/nix/store") && canonicalPath(path.join(anchor, name)) === canonical) {
+			return canonical;
+		}
+	}
+	return undefined;
 }
 
 /**
  * Prove executable provenance for approval classification, without executing it.
- * Nix store executables must be selected by a trusted profile for the name.
+ * Nix store executables must be selected by a trusted profile or the active
+ * Home Manager generation for the name.
  * Paths mixing ".." with any symlink component are deliberately unprovable.
  *
  * PATH lookup is uncached and stops at its first executable file. An unknown cwd

@@ -10,6 +10,9 @@ let trustedBin: string;
 let untrustedBin: string;
 const installedGh = `${os.homedir()}/.nix-profile/bin/gh`;
 const hasInstalledNixGh = fs.existsSync(installedGh) && fs.realpathSync(installedGh).startsWith("/nix/store/");
+const activeHomeManager = `${os.homedir()}/.local/state/nix/profiles/home-manager`;
+const installedHmTool = `${activeHomeManager}/home-files/.local/bin/board-health`;
+const hasInstalledHmTool = fs.existsSync(installedHmTool) && fs.realpathSync(installedHmTool).startsWith("/nix/store/");
 
 async function executable(filename: string): Promise<string> {
 	await Bun.write(filename, "#!/bin/sh\nexit 0\n");
@@ -150,6 +153,30 @@ describe("resolveTrustedApprovalExecutable", () => {
 		expect(resolveTrustedApprovalExecutable("gh", untrustedBin, undefined, home)).toBe(canonical);
 		fs.symlinkSync(canonical, path.join(untrustedBin, "uninstalled-omp-fixture-name"));
 		expect(resolveTrustedApprovalExecutable("uninstalled-omp-fixture-name", untrustedBin, undefined, home)).toBeUndefined();
+	});
+
+	it.skipIf(!hasInstalledHmTool)("binds the executable named by the active Home Manager generation", () => {
+		const profile = path.join(home, ".local/state/nix/profiles/home-manager");
+		fs.mkdirSync(path.dirname(profile), { recursive: true });
+		fs.symlinkSync(fs.realpathSync(activeHomeManager), profile);
+		const canonical = fs.realpathSync(installedHmTool);
+		const shim = path.join(untrustedBin, "board-health");
+		fs.symlinkSync(canonical, shim);
+		expect(resolveTrustedApprovalExecutable("board-health", untrustedBin, undefined, home)).toBe(canonical);
+
+		// A different name does not get the generation's authorization for
+		// the same store file. Nor can a mutable replacement for the active
+		// generation mint a new installation.
+		const uninstalled = "uninstalled-omp-hm-fixture";
+		fs.symlinkSync(canonical, path.join(untrustedBin, uninstalled));
+		expect(resolveTrustedApprovalExecutable(uninstalled, untrustedBin, undefined, home)).toBeUndefined();
+		const writableGeneration = path.join(temporary, "writable-home-manager-generation");
+		const writableBin = path.join(writableGeneration, "home-files/.local/bin");
+		fs.mkdirSync(writableBin, { recursive: true });
+		fs.symlinkSync(canonical, path.join(writableBin, uninstalled));
+		fs.unlinkSync(profile);
+		fs.symlinkSync(writableGeneration, profile);
+		expect(resolveTrustedApprovalExecutable(uninstalled, untrustedBin, undefined, home)).toBeUndefined();
 	});
 
 	it("does not make a writable directory trusted by calling it a Nix profile", async () => {
