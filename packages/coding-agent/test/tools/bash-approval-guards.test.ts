@@ -257,6 +257,28 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			}
 		});
 	});
+	it("requires proof of the cwd after a shell list that can continue after cd fails", () => {
+		withGitRepo(repo => {
+			const patterns = { "bash.patterns": [{ match: "git push *", approval: "prompt" }] };
+			const bash = createBashTool(patterns, { cwd: repo });
+			const unmatched = createBashTool({ "bash.patterns": [{ match: "echo *", approval: "prompt" }] });
+			const push = "git push -u origin feature/topic";
+			const missing = path.join(repo, "not-a-directory");
+			for (const setup of [
+				`cd ${missing} && false;`,
+				`cd ${repo} && true;`,
+				`cd ${repo} || true;`,
+				`cd ${repo};`,
+			]) {
+				const command = `${setup} ${push}`;
+				expect(resolveApproval(bash, { command }, "yolo").policy, setup).toBe("prompt");
+				expect(resolveApproval(unmatched, { command }, "yolo").policy, setup).toBe("prompt");
+			}
+			for (const setup of [`set -e; cd ${repo};`, `cd ${repo} &&`]) {
+				expect(resolveApproval(bash, { command: `${setup} ${push}` }, "yolo").policy, setup).toBe("allow");
+			}
+		});
+	});
 	it("proves scratch-worktree paths across loops, substitutions, and directory changes", () => {
 		withGitRepo(repo => {
 			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });

@@ -1359,6 +1359,7 @@ export function extractCommandUnits(
 	let gitExecutionUncertain = false;
 	let nextSegment = 0;
 	let conditionalDirectory = false;
+	let errexit = false;
 	for (let i = 0; i < rawSegments.length; i++) {
 		const seg = rawSegments[i]!;
 		const afterAnd = isAndSeparator(seg.before);
@@ -1440,18 +1441,27 @@ export function extractCommandUnits(
 					? "none"
 					: "unknown";
 			gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
-			if (effect === "directory") {
+			const mayEnableErrexit = !errexit && argv[0] === "set" && effect === "none" && unit.strictlyLiteral;
+			if (effect === "directory" || mayEnableErrexit) {
 				const beforeAnd = isAndSeparator(seg.after);
+				const standalone =
+					!afterAnd &&
+					isSequentialSeparator(seg.after) &&
+					(seg.start === 0 || isSequentialSeparator(seg.before));
 				const topLevel =
 					seg.start === 0 ||
 					((afterAnd || isSequentialSeparator(seg.before)) &&
 						analyzeBashApproval(`${tokens.slice(0, seg.start).map(t => t.raw).join("")}:`, options.dialect).valid);
-				// The left side of && can fail even under errexit. Only
-				// successors on that && path are guaranteed to see this cwd.
-				conditionalDirectory = beforeAnd;
-				dir = topLevel && (beforeAnd || (!afterAnd && isSequentialSeparator(seg.after)))
-					? directoryAfterCd(unit, dir)
-					: unknownShellDirectory(dir);
+				if (effect === "directory") {
+					// The left side of && can fail even under errexit. Only
+					// successors on that && path are guaranteed to see this cwd.
+					conditionalDirectory ||= beforeAnd;
+					dir = topLevel && (beforeAnd || (standalone && errexit))
+						? directoryAfterCd(unit, dir)
+						: unknownShellDirectory(dir);
+				} else if (topLevel && standalone) {
+					errexit = argv.some((arg, idx) => idx > 0 && /^-[eu]*e[eu]*o?$/u.test(arg));
+				}
 			} else if (effect === "unknown") {
 				dir = unknownShellDirectory(dir);
 			}
@@ -1558,7 +1568,9 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			(git.pathUncertain && /^(?:config|push|worktree)$/u.test(sub) && !isSafeWorktreeSubcmd && !isReadOnlyConfig) ||
 			(sub === "push" && (git.repositoryOverride || git.configOverride))
 		) {
-			if (enforceOnUnmatched) return { kind: "prompt", reason: "git (uncertain arguments or repository selection)" };
+			if (enforceOnUnmatched || (sub === "push" && git.pathUncertain)) {
+				return { kind: "prompt", reason: "git (uncertain arguments or repository selection)" };
+			}
 			allUnitsSafe = false;
 			continue;
 		}
