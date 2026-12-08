@@ -180,6 +180,33 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			}
 		});
 	});
+	it("preserves a filtered push proof across semicolon-separated commands", () => {
+		withGitRepo((repo, git) => {
+			git(["branch", "feat"]);
+			const bash = createBashTool({ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] }, { cwd: "/tmp" });
+			const push = "git -C $W push -q origin feat";
+			const loop = `for i in $(seq 1 3); do n=$(gh api repos/example/example/actions/runs --jq '.total_count'); [ "$n" -gt 0 ] && break; sleep 20; done; echo "runs=$n"`;
+			for (const [command, policy] of [
+				[`git -C ${repo} push -q origin feat 2>&1 | tail -n 1; echo done`, "allow"],
+				[`W=${repo}; ${push} 2>&1 | tail -n 1`, "allow"],
+				[`W=${repo}; ${push} 2>&1 | tail -n 1; ${loop}`, "allow"],
+				[`W=${repo}; ${push} 2>&1 | tail -n 1; echo 'rm -rf /'`, "allow"],
+				[`W=${repo}; ${push} 2>&1 | tail -n 1; r\\m -rf '/'`, "deny"],
+				[`W=${repo}; ${push} 2>&1 | tail -n 1; gh api -X POST repos/example/example`, "prompt"],
+				[`W=${repo}; ${push} 2>&1 | tail -n 1 | tee out.txt; echo done`, "prompt"],
+				[`W=${repo}; ${push} 2>&1 | tail -n 1 > out.txt; echo done`, "prompt"],
+				[`W=${repo}; echo $(echo start; ${push} 2>&1 | tail -n 1; echo done)`, "prompt"],
+			] as const) {
+				expect(resolveApproval(bash, { command }, "yolo").policy, command).toBe(policy);
+			}
+			const denyApi = createBashTool(
+				{ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }, { match: "gh api *", approval: "deny" }] },
+				{ cwd: "/tmp" },
+			);
+			const command = `W=${repo}; ${push} 2>&1 | tail -n 1; ${loop}`;
+			expect(resolveApproval(denyApi, { command }, "yolo").policy).toBe("deny");
+		});
+	});
 	it("allows read-only git config chained with non-git commands under git config * rule, while prompting writes", () => {
 		const bash = createBashTool({ "bash.patterns": [{ match: "git config *", approval: "prompt" }] }, { cwd: "/tmp" });
 		expect(resolveApproval(bash, { command: "printf 'tools\\n' && git config --get user.name" }, "yolo").policy).toBe(

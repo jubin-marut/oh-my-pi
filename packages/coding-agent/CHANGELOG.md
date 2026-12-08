@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter.
+- Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.
 - Bash allow rules for `rm`, `rmdir`, and `unlink` now require approval for any path that is not individually allowed or cannot be determined before execution.
 - Bash no longer blocks quoted arguments or heredoc text just because they mention a critical command.
 
