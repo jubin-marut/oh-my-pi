@@ -538,6 +538,7 @@ interface CommandUnit {
 	unknown: readonly number[];
 	strictlyLiteral: boolean;
 	directory: ApprovalDirectory;
+	gitExecutionUncertain?: boolean;
 }
 
 /**
@@ -769,6 +770,18 @@ function appendOutputFilterUnits(
 	}
 }
 
+const GIT_EXECUTION_ENV = /^(?:(?:GIT_|MARUT_|LD_|DYLD_)|(?:PATH|HOME|XDG_CONFIG_HOME|IFS|CDPATH|ENV|BASH_ENV|BASHOPTS|SHELLOPTS)$)/u;
+
+// These literal commands leave shell resolution unchanged only while the
+// prefix has not had an opportunity to redefine them.
+function preservesGitExecution(unit: CommandUnit): boolean {
+	return (
+		unit.strictlyLiteral &&
+		unit.assignNames.length === 0 &&
+		(unit.argv[0] === "cd" || unit.argv[0] === "echo" || unit.argv[0] === "git")
+	);
+}
+
 // A leading literal assignment can prove the next segment's expansion only.
 // Beyond that, even an ordinary-looking command may be a shell function or
 // builtin that changes shell state. Do not try to infer its effects.
@@ -777,7 +790,7 @@ function leadingLiteralAssignments(text: string): ReadonlyMap<string, string> | 
 	for (const token of lexShellCommand(text)) {
 		if (token.kind !== "word" || rawWordIsDynamic(token.raw)) return undefined;
 		const name = /^[A-Za-z_][A-Za-z0-9_]*(?==)/u.exec(token.raw)?.[0];
-		if (!name) return undefined;
+		if (!name || GIT_EXECUTION_ENV.test(name)) return undefined;
 		bindings.set(name, token.value.slice(name.length + 1));
 	}
 	return bindings;
@@ -817,6 +830,7 @@ export function extractCommandUnits(
 		let dir = initialDir;
 		let sawNonLiteralChain = false;
 		let leadingBindings: ReadonlyMap<string, string> | undefined;
+		let gitExecutionUncertain = false;
 		for (let i = 0; i < clauses.length; i++) {
 			const clause = clauses[i]!;
 			const pipeline = clause.simple
@@ -825,10 +839,14 @@ export function extractCommandUnits(
 			const simple = clause.simple ?? pipeline?.[0];
 			if (simple) {
 				if (simple.argv.length === 0) {
-					if (i === 0) leadingBindings = leadingLiteralAssignments(clause.text);
+					const bindings = leadingLiteralAssignments(clause.text);
+					if (i === 0) leadingBindings = bindings;
+					gitExecutionUncertain ||= !bindings;
 					continue;
 				}
 				const unit = simpleCommandUnit(simple, clause.text, dir, (i === 1 && leadingBindings) || NO_LITERAL_ASSIGNMENTS);
+				unit.gitExecutionUncertain = gitExecutionUncertain;
+				gitExecutionUncertain ||= pipeline !== undefined || !preservesGitExecution(unit);
 				units.push(unit);
 				const { argv, strictlyLiteral } = unit;
 				if (pipeline) {
@@ -860,8 +878,10 @@ export function extractCommandUnits(
 						unknown: detectUnknownFromText(clause.text, cmdArgv.length),
 						strictlyLiteral: false,
 						directory: dir,
+						gitExecutionUncertain,
 					});
 				}
+				gitExecutionUncertain = true;
 				if (clause.syntacticallyStateful) {
 					dir = { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
 				}
@@ -959,8 +979,12 @@ export function extractCommandUnits(
 	flushSegment();
 	if (sawPipe) endGroup(tokens.length, true);
 	let dir = initialDir;
+	let gitExecutionUncertain = false;
+	let nextSegment = 0;
 	for (let i = 0; i < rawSegments.length; i++) {
 		const seg = rawSegments[i]!;
+		gitExecutionUncertain ||= seg.index !== nextSegment;
+		nextSegment = seg.index + 1;
 		const literalVars = (seg.index === 1 && leadingBindings) || NO_LITERAL_ASSIGNMENTS;
 		if (seg.pipeline && analysis?.valid) {
 			const { start, end, after } = seg.pipeline;
@@ -971,8 +995,11 @@ export function extractCommandUnits(
 			if (pipeline) {
 				const prefix = tokens.slice(0, start).map(t => t.raw).join("");
 				if (start === 0 || analyzeBashApproval(`${prefix}:`, options.dialect).valid) {
-					units.push(simpleCommandUnit(pipeline[0]!, text, dir, literalVars));
+					const unit = simpleCommandUnit(pipeline[0]!, text, dir, literalVars);
+					unit.gitExecutionUncertain = gitExecutionUncertain;
+					units.push(unit);
 					appendOutputFilterUnits(units, pipeline, text, dir);
+					gitExecutionUncertain = true;
 					i = after - 1;
 					continue;
 				}
@@ -986,7 +1013,10 @@ export function extractCommandUnits(
 			start++;
 		}
 		const cmdWords = seg.words.slice(start);
-		if (cmdWords.length === 0) continue;
+		if (cmdWords.length === 0) {
+			gitExecutionUncertain ||= seg.index !== 0 || !leadingBindings;
+			continue;
+		}
 		const unknown: number[] = [];
 		const argv: string[] = [];
 		for (let i = 0; i < cmdWords.length; i++) {
@@ -1002,14 +1032,26 @@ export function extractCommandUnits(
 			}
 			argv.push(w.value);
 		}
-		units.push({
+		const unit: CommandUnit = {
 			text: seg.text,
 			argv,
 			assignNames,
 			unknown,
 			strictlyLiteral: unknown.length === 0,
 			directory: dir,
-		});
+			gitExecutionUncertain,
+		};
+		units.push(unit);
+		if (!gitExecutionUncertain) {
+			// Legacy segments can omit redirect operands and split shell groups.
+			// Only a native simple command can preserve the proof for a successor.
+			if (!preservesGitExecution(unit)) {
+				gitExecutionUncertain = true;
+			} else {
+				const parsed = analyzeBashApproval(seg.text, options.dialect);
+				gitExecutionUncertain = !parsed.single || parsed.hasComment;
+			}
+		}
 		if (argv[0] === "cd") {
 			if (unknown.length === 0 && argv.length === 2) {
 				dir = advanceApprovalDirectory(dir, argv[1]!);
@@ -1124,18 +1166,20 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			continue;
 		}
 
-		const hasProtectedEnv = assignNames.some(name => /^(?:GIT_|MARUT_)/u.test(name));
+		const hasProtectedEnv = assignNames.some(name => GIT_EXECUTION_ENV.test(name));
 		const cleanEnv = !hasProtectedEnv && assignNames.every(name => allowedEnvVars.includes(name));
 		const semanticEligible = strictlyLiteral && !sawNonLiteralChain && cleanEnv;
 
 		if (sub === "push") {
 			gitPushCount++;
+			if (unit.gitExecutionUncertain || hasProtectedEnv) {
+				return { kind: "prompt", reason: "git push (uncertain shell executable or environment)" };
+			}
 			const pushAssessment = assessFeaturePush(git);
-			if (pushAssessment === "prompt" || hasProtectedEnv) {
+			if (pushAssessment === "prompt") {
 				allGitPushesSafe = false;
 				if (
 					enforceOnUnmatched ||
-					hasProtectedEnv ||
 					git.argv.some(a => /^(?:--tags|--follow-tags|--mirror|--all)$/u.test(a))
 				) {
 					return { kind: "prompt", reason: "git push (unproven branch or tag selection)" };
