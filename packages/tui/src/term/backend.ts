@@ -1735,9 +1735,10 @@ export class TermBackend {
 					break;
 				case "paste": {
 					const focused = this.#surface.focused();
-					const path = focused ? pathTo(this.#regions(), focused) : [];
-					if (bubblePaste(path, event.paste)) break;
-					if (focused) widgetFor(focused)?.paste?.(focused, event.paste, this.#widgetContext(path));
+					if (!focused) break;
+					const path = pathTo(this.#regions(), focused);
+					if (path.length === 0 || bubblePaste(path, event.paste)) break;
+					widgetFor(focused)?.paste?.(focused, event.paste, this.#widgetContext(path));
 					break;
 				}
 				case "mouse":
