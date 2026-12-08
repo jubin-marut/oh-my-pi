@@ -83,7 +83,7 @@ class DaemonMcpAccess implements McpHostAccess {
 		};
 		try {
 			signal?.throwIfAborted();
-			const tunnel = await this.#daemon.attach(opened.unit.id, undefined, signal);
+			const tunnel = await this.#daemon.attach(opened.unit.id, lease, signal);
 			return {
 				tunnel,
 				release,
@@ -92,7 +92,7 @@ class DaemonMcpAccess implements McpHostAccess {
 					if (!leaseId || spec.transport !== "stdio") return;
 					try {
 						const current = await this.#daemon.request({ op: "mcp-own-lease", lease: leaseId });
-						return lease === leaseId ? current.lease : undefined;
+						return lease === leaseId && current.lease?.tunnelBound === true ? current.lease : undefined;
 					} catch {
 						// Older daemons have no owner inspection; a count cannot replace it.
 						return;

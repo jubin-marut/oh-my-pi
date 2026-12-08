@@ -103,6 +103,7 @@ export interface OpenResult {
 export interface McpLeaseSnapshot {
 	leaseId: string;
 	childPid: number;
+	tunnelBound: true;
 	exclusive: boolean;
 	/** Changes when unit membership changes, even if it returns to one lease between observations. */
 	custodyRevision: number;

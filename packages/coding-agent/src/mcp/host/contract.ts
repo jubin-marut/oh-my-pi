@@ -199,6 +199,8 @@ export const OmpMeta = {
 	cache: "omp/cache",
 	/** Result flag: the entry served under {@link MCP_STALE_OK} was past its TTL. */
 	stale: "omp/stale",
+	/** A published tool bound to a stdio child must not be dispatched on its successor. */
+	childPid: "omp/child-pid",
 } as const;
 
 /**

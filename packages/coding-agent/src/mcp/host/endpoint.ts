@@ -492,6 +492,7 @@ export class McpEndpoint implements ModuleUnit {
 
 	#state: McpUpstreamStatus["state"] = "idle";
 	#current: PeerRecord | undefined;
+	#lastChildPid: number | undefined;
 	#starting: Promise<PeerRecord> | undefined;
 	#startAbort: AbortController | undefined;
 	/** Requests waiting for the start in progress. */
@@ -733,7 +734,16 @@ export class McpEndpoint implements ModuleUnit {
 				: undefined;
 		let response: unknown;
 		try {
-			const result = await this.#answer(link, method, forwarded, meta[OmpMeta.cache], controller.signal, onProgress);
+			const childPid = meta[OmpMeta.childPid];
+			const result = await this.#answer(
+				link,
+				method,
+				forwarded,
+				meta[OmpMeta.cache],
+				controller.signal,
+				onProgress,
+				method === "tools/call" && typeof childPid === "number" ? childPid : undefined,
+			);
 			response = { jsonrpc: "2.0", id, result };
 		} catch (error) {
 			response = errorResponse(id, this.#encode(error));
@@ -751,6 +761,7 @@ export class McpEndpoint implements ModuleUnit {
 		hint: unknown,
 		signal: AbortSignal,
 		onProgress: ((progress: Record<string, unknown>) => void) | undefined,
+		expectedPid?: number,
 	): Promise<Record<string, unknown>> {
 		// The store is bypassed for results that are not cacheable, for stateful units,
 		// for MRTR retries, and on request.
@@ -763,7 +774,7 @@ export class McpEndpoint implements ModuleUnit {
 		) {
 			this.#served = link;
 			try {
-				return await this.#call(method, params, { signal, onProgress });
+				return await this.#call(method, params, { signal, onProgress, expectedPid });
 			} catch (error) {
 				this.#noteUnknownTool(method, error);
 				throw error;
@@ -802,7 +813,7 @@ export class McpEndpoint implements ModuleUnit {
 	async #call(
 		method: string,
 		params: Record<string, unknown>,
-		options: { signal: AbortSignal; onProgress?: (progress: Record<string, unknown>) => void },
+		options: { signal: AbortSignal; onProgress?: (progress: Record<string, unknown>) => void; expectedPid?: number },
 	): Promise<Record<string, unknown>> {
 		this.#inflight++;
 		this.#armIdle();
@@ -810,8 +821,18 @@ export class McpEndpoint implements ModuleUnit {
 		try {
 			record = await this.#awaitPeer(options.signal);
 			options.signal.throwIfAborted();
+			if (
+				options.expectedPid !== undefined &&
+				(record !== this.#current || record.peer.pid !== options.expectedPid)
+			) {
+				throw new Error("MCP stdio child changed before tool dispatch; retry with the new catalog");
+			}
 			if (!isCacheableMethod(method)) record.sessionBearing = true;
-			return await record.peer.request(method, params, options);
+			const result = await record.peer.request(method, params, options);
+			if (options.expectedPid !== undefined && record !== this.#current) {
+				throw new Error("MCP stdio child changed before tool completion; retry with the new catalog");
+			}
+			return result;
 		} catch (error) {
 			throw await this.#failure(error, record, "receive");
 		} finally {
@@ -1175,6 +1196,13 @@ export class McpEndpoint implements ModuleUnit {
 	}
 
 	#adopt(peer: McpPeer): PeerRecord {
+		if (peer.pid !== undefined) {
+			if (this.#lastChildPid !== undefined && this.#lastChildPid !== peer.pid) {
+				// Neither shared store entries nor outstanding list flights describe the new process.
+				this.#invalidate([DISCOVER_METHOD, ...LIST_METHODS, RESOURCE_READ_METHOD]);
+			}
+			this.#lastChildPid = peer.pid;
+		}
 		const record: PeerRecord = { peer, expected: false, sessionBearing: false };
 		this.#current = record;
 		this.#lastExit = undefined;

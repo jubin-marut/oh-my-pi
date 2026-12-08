@@ -54,10 +54,11 @@ if (!tool) throw new Error("whoami is not registered");
 const result = await tool.execute("peer-call", {}, () => {}, {});
 const { pid } = JSON.parse(result.content[0].text);
 const own = await manager.ownLease(${JSON.stringify(MODERN)});
-const foreign = await (await daemonClient()).request({ op: "mcp-own-lease", lease: foreignLeaseId });
+const control = await daemonClient();
+const foreign = await control.request({ op: "mcp-own-lease", lease: foreignLeaseId });
 console.log(JSON.stringify({ pid, own, foreign }));
 for await (const _ of Bun.stdin.stream()) {
-	// Attached until the test closes stdin.
+	control.close(); // The raw MCP tunnel is independent and stays open until stdin ends.
 }
 await manager.disconnectAll();
 shared.release();
@@ -202,6 +203,18 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			// Both sessions are attached right now, and the server did not restart for the second.
 			await waitFor(() => manager.getServerRuntime(MODERN)?.links === 2, "two links on the modern unit", WAIT_MS);
 			expect(await whoami()).toBe(modernPid);
+			child.stdin.write("close-control\n");
+			await child.stdin.flush();
+			const orphanedPeer = await waitFor(
+				async () => {
+					const lease = await manager.ownLease(MODERN);
+					return lease && shared && lease.custodyRevision > shared.custodyRevision ? lease : undefined;
+				},
+				"the second pane drops its control connection",
+				WAIT_MS,
+			);
+			expect(manager.getServerRuntime(MODERN)?.links).toBe(2);
+			expect(orphanedPeer.exclusive).toBe(false);
 
 			child.stdin.end();
 			expect(await child.exited).toBe(0);

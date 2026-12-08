@@ -168,7 +168,13 @@ export class LocalMcpHost implements McpHostAccess {
 				const childPid = held.endpoint.stdioPid;
 				if (released || this.#units.get(key) !== held || childPid === undefined) return;
 				leaseId ??= crypto.randomUUID();
-				return { leaseId, childPid, exclusive: held.leases === 1, custodyRevision: held.custodyRevision };
+				return {
+					leaseId,
+					childPid,
+					tunnelBound: true as const,
+					exclusive: held.leases === 1,
+					custodyRevision: held.custodyRevision,
+				};
 			},
 			release: () => {
 				if (released) return;

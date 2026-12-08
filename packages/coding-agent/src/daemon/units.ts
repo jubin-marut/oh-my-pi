@@ -153,6 +153,7 @@ interface UnitEntry {
 	removedByDetach?: true;
 	leases: Set<string>;
 	mcpCustodyRevision?: number;
+	mcpTunnels?: Map<ModuleTunnel, string | undefined>;
 	lastUsed: number;
 	idleTimer?: NodeJS.Timeout;
 	/** The idle timer fires no earlier than this: a lease holder's connection dropped and it may reconnect. */
@@ -694,11 +695,14 @@ export class UnitTable {
 		const { kind, state, pids } = entry.snapshot;
 		const childPid = pids[0];
 		if (kind !== "mcp" || state !== "ready" || childPid === undefined) return {};
+		const tunnels = entry.mcpTunnels;
+		if (!tunnels || !tunnels.values().some(linked => linked === leaseId)) return {};
 		return {
 			lease: {
 				leaseId,
 				childPid,
-				exclusive: entry.leases.size === 1,
+				tunnelBound: true,
+				exclusive: entry.leases.size === 1 && tunnels.size === 1,
 				custodyRevision: entry.mcpCustodyRevision ?? 0,
 			},
 		};
@@ -948,6 +952,42 @@ export class UnitTable {
 		entry.lastUsed = Date.now();
 		const unit = entry.moduleRuntime?.unit;
 		if (unit) {
+			if (entry.snapshot.kind === "mcp") {
+				// MCP uses the attach channel to prove which control lease opened this tunnel.
+				// Legacy/unlinked tunnels still count against exclusivity while they can reach the child.
+				if (channel !== undefined) {
+					const lease = this.#leases.get(channel);
+					if (lease?.entry !== entry || lease.connection.client.pid !== tunnel.client.pid) {
+						throw new Error("MCP tunnel lease is not held by this client");
+					}
+				}
+				const tunnels = (entry.mcpTunnels ??= new Map());
+				tunnels.set(tunnel, channel);
+				const changed = () => {
+					entry.mcpCustodyRevision = (entry.mcpCustodyRevision ?? 0) + 1;
+				};
+				const detached = () => {
+					if (tunnels.delete(tunnel)) changed();
+				};
+				changed();
+				try {
+					await unit.attach({
+						client: tunnel.client,
+						send: data => tunnel.send(data),
+						drained: () => tunnel.drained(),
+						start: (onData, onClose) =>
+							tunnel.start(onData, () => {
+								detached();
+								onClose();
+							}),
+						close: () => tunnel.close(),
+					});
+				} catch (error) {
+					detached();
+					throw error;
+				}
+				return;
+			}
 			await unit.attach(tunnel, channel);
 			return;
 		}
