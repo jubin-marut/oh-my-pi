@@ -1366,6 +1366,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** The last frame presented (seeds a new recorder or stream viewer). */
 	#lastFrame: PresentedFrame | undefined;
 	#editorAreaDialog: OverlayHandle | undefined;
+	#editorAreaFallback: OverlayHandle | undefined;
 	/** Until when a theme change replays history again (Ctrl+L's appearance query); 0 when none waits. */
 	#appearanceRefreshDeadline = 0;
 	#planReviewOwner: object | undefined;
@@ -6148,6 +6149,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#recorder = undefined;
 		this.#working.clear();
 		this.setTerminalProgress(false);
+		this.#editorAreaFallback?.close();
 		this.#editorAreaDialog?.close();
 		this.#micCursor?.dispose();
 		this.#micCursor = undefined;
@@ -6577,12 +6579,17 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Whether a dialog holds the composer's place ({@link showEditorAreaDialog}). */
 	editorAreaDialogOpen(): boolean {
-		return this.#editorAreaDialog !== undefined;
+		return this.#editorAreaDialog !== undefined || this.#editorAreaFallback !== undefined;
 	}
 
 	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */
-	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
-		this.#editorAreaDialog?.close();
+	showEditorAreaDialog(
+		factory: () => JSXNode,
+		options?: OverlayOptions & { readonly fallback?: boolean },
+	): OverlayHandle {
+		const fallback = options?.fallback === true;
+		if (fallback) this.#editorAreaFallback?.close();
+		else this.#editorAreaDialog?.close();
 		const view = mountNode(factory, "An editor-area dialog");
 		const frame = this.#frame;
 		let closed = false;
@@ -6594,23 +6601,33 @@ export class InteractiveMode implements InteractiveModeContext {
 			close: () => {
 				if (closed) return;
 				closed = true;
-				if (this.#editorAreaDialog === handle) this.#editorAreaDialog = undefined;
+				if (fallback) this.#editorAreaFallback = undefined;
+				else this.#editorAreaDialog = undefined;
 				const focused = this.shell.focused();
 				const held = focused !== null && (focused === view.node || within(focused, view.node));
 				if (frame.editorArea.peek() === view.node) {
-					frame.editorArea.set(undefined);
-					this.shell.setHome(this.composer.field);
+					const next = this.#editorAreaFallback?.node;
+					frame.editorArea.set(next);
+					this.shell.setHome(next ?? this.composer.field);
 				}
 				view.dispose();
 				if (held) this.shell.focus(null);
 				options?.onClose?.();
 			},
 		};
-		this.#editorAreaDialog = handle;
+		if (fallback) {
+			this.#editorAreaFallback = handle;
+			if (this.#editorAreaDialog) return handle;
+		} else {
+			this.#editorAreaDialog = handle;
+		}
 		frame.editorArea.set(view.node);
 		this.shell.setHome(view.node);
-		const focus = options?.focus ?? true;
-		if (focus) this.shell.focus(focus === true ? view.node : focus(view.node));
+		// A fallback takes over from the composer, not from another surface holding the keys.
+		if (!fallback) {
+			const focus = options?.focus ?? true;
+			if (focus) this.shell.focus(focus === true ? view.node : focus(view.node));
+		}
 		return handle;
 	}
 

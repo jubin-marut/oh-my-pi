@@ -9,6 +9,7 @@
 - Bash allow rules for `rm`, `rmdir`, and `unlink` now require approval for any path that is not individually allowed or cannot be determined before execution.
 - Bash can approve cleanup of registered, unlocked review worktrees and deletion of numeric local PR refs with `--no-deref`. Forced removal still prompts for local changes, untracked or ignored files, or a Git operation in progress.
 - Bash no longer blocks quoted arguments or heredoc text just because they mention a critical command.
+- Space mutes or unmutes `/live` again after an approval or another prompt closes.
 
 ## [19.4.2] - 2026-12-03
 

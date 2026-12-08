@@ -510,10 +510,13 @@ export interface InteractiveModeContext {
 	/**
 	 * Mount `factory` in the composer's place (an extension select/input/editor/custom view, an
 	 * approval or login prompt); focus moves into it unless `options.focus` is false. Closing the
-	 * handle puts the composer back and returns focus to it. A newer call closes the older one.
-	 * Replaces `editorContainer.clear(); editorContainer.addChild(dialog); ui.setFocus(dialog)`.
+	 * handle returns to the underlying surface. A newer dialog replaces the older one, but a
+	 * `fallback` stays mounted beneath dialogs and takes the composer's place when they close.
 	 */
-	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle;
+	showEditorAreaDialog(
+		factory: () => JSXNode,
+		options?: OverlayOptions & { readonly fallback?: boolean },
+	): OverlayHandle;
 	/** Whether a dialog holds the composer's place. */
 	editorAreaDialogOpen(): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */

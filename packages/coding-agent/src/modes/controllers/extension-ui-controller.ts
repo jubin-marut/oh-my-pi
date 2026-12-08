@@ -867,10 +867,10 @@ export class ExtensionUiController {
 		return true;
 	}
 
-	/** Gives the keys to the composer (Tab past an ask's last stop, the ask closing). */
+	/** Gives the keys back to the composer or the surface standing in for it. */
 	#focusComposer(): void {
 		this.#ask.peek()?.setFocused?.(false);
-		this.ctx.shell.focus(this.ctx.composer.field);
+		this.ctx.shell.focus(null);
 	}
 
 	#composerFocused(): boolean {
