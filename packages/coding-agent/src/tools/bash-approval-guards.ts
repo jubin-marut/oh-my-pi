@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
 import { githubMutationApproval } from "./bash-approval-github-guard";
@@ -1523,9 +1524,11 @@ export function stripLiteralRmForce(
 	};
 }
 
+const RM_HOME_FORCE_PROMPT = `rm -*f* ${path.join(os.homedir(), "*")}`;
+
 /** Only the blanket force/home prompts, not a prompt naming a protected subdirectory. */
 export function isBroadRmForcePrompt(match: string): boolean {
-	return /^rm -\*f\* (?:\*~(?:\/\*)?|\*\$(?:HOME|\{HOME\})\*|\/(?:Users|home)\/[^/* ]+\/\*)$/u.test(match);
+	return match === RM_HOME_FORCE_PROMPT || /^rm -\*f\* (?:\*~(?:\/\*)?|\*\$(?:HOME|\{HOME\})\*)$/u.test(match);
 }
 
 function isBroadGitPromptRule(

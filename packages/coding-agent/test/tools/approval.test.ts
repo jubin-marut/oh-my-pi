@@ -1,3 +1,4 @@
+import * as os from "node:os";
 import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentTool, ToolApproval, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
 import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -550,16 +551,22 @@ describe("bash.patterns", () => {
 	});
 
 	it("uses plain rm approval for a standalone -f on literal operands, including the mode fallback", async () => {
-		const broad = "rm -*f* /Users/example/*";
-		const overrides = patterns([broad, "prompt"]);
-		const bash = createBashTool(overrides);
-		const archive = "/Users/example/agent-work/x/y.tar.gz";
-		for (const command of [`rm -f ${archive}`, `rm -f '${archive}'`]) {
+		for (const [broad, operand] of [
+			[`rm -*f* ${os.homedir()}/*`, `'${os.homedir()}/agent-work/x/y.tar.gz'`],
+			["rm -*f* *~/*", "'scratch~/archive'"],
+			["rm -*f* *~", "archive~"],
+			["rm -*f* *$HOME*", "'scratch$HOME/archive'"],
+			["rm -*f* *${HOME}*", "'scratch${HOME}/archive'"],
+		] as const) {
+			const command = `rm -f ${operand}`;
+			const overrides = patterns([broad, "prompt"]);
+			const bash = createBashTool(overrides);
+			expect(await bashApproval(command, patterns([broad, "deny"]))).toEqual(denied(broad));
 			expect((await resolveApproval(bash, { command }, "yolo", {})).policy).toBe("allow");
-			expect(await bashApproval(command, overrides)).toEqual(await bashApproval(`rm ${archive}`, overrides));
+			expect(await bashApproval(command, overrides)).toEqual(await bashApproval(`rm ${operand}`, overrides));
 		}
 
-		const explicit = patterns([broad, "prompt"], ["rm *", "allow"], ["*", "prompt"]);
+		const explicit = patterns(["rm *", "allow"]);
 		for (const [forced, plain] of [
 			["rm -f a b", "rm a b"],
 			["rm -f -- '-r' b", "rm -- '-r' b"],
@@ -580,14 +587,38 @@ describe("bash.patterns", () => {
 			const result = await resolveApproval(createBashTool(overrides), { command }, "yolo", {});
 			expect(result.policy).toBe("prompt");
 		}
-		expect(await bashApproval("rm -f a b", patterns(["rm a", "allow"], ["rm b", "allow"]))).toEqual(ALLOW);
+		expect(await bashApproval("rm -f a b", patterns(["rm a", "allow"], ["rm b", "allow"]))).toMatchObject({
+			policy: "prompt",
+		});
+		expect(await bashApproval("rm -f a", patterns(["rm a", "allow"]))).toBe("exec");
 		expect(
 			await bashApproval("rm -f a b c", patterns(["rm a", "allow"], ["rm b", "prompt"], ["rm c", "deny"])),
 		).toEqual(denied("rm c"));
 	});
 
+	it("preserves force-specific prompts and denies even behind a broad force allow", async () => {
+		const rules: [string, Policy][] = [
+			["rm a", "allow"],
+			["rm b", "allow"],
+			["rm -f other *", "prompt"],
+			["rm -f *", "allow"],
+		];
+		const overrides = patterns(...rules);
+		expect(await bashApproval("rm -f other", overrides)).toEqual(prompted("rm -f other *"));
+		expect(await bashApproval("rm -f a b", overrides)).toMatchObject({ policy: "prompt" });
+		const broadFirst = patterns(rules[3]!, rules[2]!, ["rm -f blocked", "deny"]);
+		expect(await bashApproval("rm -f other", broadFirst)).toEqual(prompted("rm -f other *"));
+		expect(await bashApproval("rm -f a blocked", broadFirst)).toEqual(denied("rm -f blocked"));
+
+		const archive = `${os.homedir()}/agent-work/x/y.tar.gz`;
+		const broad = `rm -*f* ${os.homedir()}/*`;
+		const precise = `*${archive}`;
+		const broadHomeFirst = patterns([broad, "prompt"], ["rm *", "allow"], [precise, "prompt"]);
+		expect(await bashApproval(`rm -f '${archive}'`, broadHomeFirst)).toEqual(prompted(precise));
+	});
+
 	it("keeps protected path and force-specific restrictions ahead of a literal rm force normalization", async () => {
-		const broad = "rm -*f* /Users/example/*";
+		const broad = `rm -*f* ${os.homedir()}/*`;
 		const overrides = patterns(
 			[broad, "prompt"],
 			["rm /Users/example/Vault/*", "prompt"],
@@ -1051,10 +1082,10 @@ describe("bash compound (&&) approval", () => {
 			["rm *", "allow"],
 			["*", "prompt"],
 		];
-		const command = "cmp tmp/result.json artifacts/result.json && rm -f tmp/result.json";
+		const command = "cmp tmp/result.json artifacts/result.json && rm tmp/result.json";
 		expect(await bashApproval(command, patterns(...rules))).toMatchObject({ policy: "prompt" });
 		expect(await bashApproval(command, compound(...rules))).toEqual(ALLOW);
-		const quoted = 'cmp "tmp/draft result.json" artifacts/result.json && rm -f "tmp/draft result.json"';
+		const quoted = 'cmp "tmp/draft result.json" artifacts/result.json && rm "tmp/draft result.json"';
 		expect(await bashApproval(quoted, compound(...rules))).toEqual(ALLOW);
 	});
 
@@ -1143,13 +1174,13 @@ describe("bash compound (&&) approval", () => {
 			for (const [mode, userPolicy, policy] of cases) await expectPolicy(bash, { command }, mode, policy, userPolicy);
 		}
 		expect(
-			await resolveApproval(bash, { command: "cmp before after && rm -f tmp/result.json" }, "always-ask"),
+			await resolveApproval(bash, { command: "cmp before after && rm tmp/result.json" }, "always-ask"),
 		).toMatchObject({ policy: "allow", source: "tool" });
 	});
 
 	it("honors a narrow deletion allow without requiring a comparison allow", async () => {
 		const bash = createBashTool(compound(["rm tmp/*", "allow"], ["rm *", "prompt"]));
-		const args = { command: "cmp tmp/result.json artifacts/result.json && rm -f tmp/result.json" };
+		const args = { command: "cmp tmp/result.json artifacts/result.json && rm tmp/result.json" };
 		await expectPolicy(bash, args, "write", "allow", { bash: "allow" });
 		await expectPolicy(bash, args, "write", "prompt", { bash: "prompt" });
 		await expectPolicy(bash, args, "write", "deny", { bash: "deny" });

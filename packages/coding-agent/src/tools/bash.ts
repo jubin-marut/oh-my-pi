@@ -674,7 +674,7 @@ function checkRemovalOperands(
 	const words = removalWords(simple);
 	if (!words || words.unknown?.has(0)) return UNPROVEN_REMOVAL_OPERAND;
 	const { rawWords, unknown } = words;
-	let allow = wholeRule?.approval === "allow" ? wholeRule : undefined;
+	const allow = wholeRule?.approval === "allow" ? wholeRule : undefined;
 	let prompt: MatchedBashRule | undefined =
 		wholeRule?.approval === "prompt" ? { ...wholeRule, operandPrompt: true } : undefined;
 	let matched = wholeRule !== undefined;
@@ -693,14 +693,13 @@ function checkRemovalOperands(
 				: commandSegmentMatchesBashApprovalPattern(text, rule.match, segments),
 		);
 		if (match?.approval === "deny") return match;
-		if (match?.approval === "allow") allow ??= match;
 		if (match?.approval === "prompt") prompt ??= { ...match, operandPrompt: true };
 		if (match) matched = true;
 		else prompt ??= UNPROVEN_REMOVAL_OPERAND;
 	}
-	// With no removal rule at all, leave the decision to the approval mode.
-	// Once a rule matches, an uncovered operand must not ride on the match.
-	return matched ? (prompt ?? allow) : undefined;
+	// Individual rules cannot grant a removal that has no whole-command rule.
+	// With no applicable removal rule at all, leave the decision to the mode.
+	return matched ? (prompt ?? allow ?? UNPROVEN_REMOVAL_OPERAND) : undefined;
 }
 
 function matchLiteralRmForceRule(
@@ -716,40 +715,52 @@ function matchLiteralRmForceRule(
 	const plain = stripLiteralRmForce(simple, words.rawWords, end);
 	if (!plain) return undefined;
 
-	const plainSegments = [plain.withoutAssignsText, plain.argv.join(" ")];
-	const plainRule = matchPlainBashRule(plain.text, plain, plainSegments, rules, allowedEnvVars, true);
-	if (plainRule?.approval === "deny") return { rule: plainRule };
+	const originalRule = matchPlainBashRule(command, simple, restrictionSegments, rules, allowedEnvVars);
+	if (originalRule?.approval === "deny") return { rule: originalRule };
+	const broadPrompt = originalRule?.approval === "prompt" && isBroadRmForcePrompt(originalRule.match);
+	let specificPrompt = originalRule?.approval === "prompt" && !broadPrompt ? originalRule : undefined;
 
-	// The semantic projection can supersede blanket prompts, never a deny on
-	// either spelling or a more specific prompt on the original spelling.
-	const originalOperands = removalOperandCommands(simple, words.rawWords, end);
+	const plainSegments = [plain.withoutAssignsText, plain.argv.join(" ")];
+	const restrictions = rules.filter(
+		rule => rule.approval === "deny" || (rule.approval === "prompt" && !isBroadRmForcePrompt(rule.match)),
+	);
+	const scanRestrictions = (
+		text: string,
+		segments: readonly string[],
+		strippedText: string,
+		strippedSegments: readonly string[],
+	): BashApprovalPatternRule | undefined => {
+		for (const rule of restrictions) {
+			// A forced removal restriction on `path *` also protects `path` itself.
+			const stem = rule.match.startsWith("rm -f ") && rule.match.endsWith(" *") ? rule.match.slice(0, -2) : "";
+			const matchesOriginal =
+				commandSegmentMatchesBashApprovalPattern(text, rule.match, segments) ||
+				(stem !== "" && commandSegmentMatchesBashApprovalPattern(text, stem, segments));
+			if (rule.approval === "deny") {
+				if (matchesOriginal || commandSegmentMatchesBashApprovalPattern(strippedText, rule.match, strippedSegments)) {
+					return rule;
+				}
+			} else if (matchesOriginal) {
+				specificPrompt ??= rule;
+			}
+		}
+	};
+
+	const wholeDeny = scanRestrictions(command, restrictionSegments, plain.text, plainSegments);
+	if (wholeDeny) return { rule: wholeDeny };
 	const plainOperands = removalOperandCommands(plain, plain.rawWords, removalOptionsEnd(plain.argv));
-	let specificPrompt: BashApprovalPatternRule | undefined;
-	for (const rule of rules) {
-		if (rule.approval === "allow" || (rule.approval === "prompt" && isBroadRmForcePrompt(rule.match))) continue;
-		if (commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments)) {
-			if (rule.approval === "deny") return { rule };
-			if (!commandSegmentMatchesBashApprovalPattern(plain.text, rule.match, plainSegments)) specificPrompt ??= rule;
-		}
-	}
-	for (const original of originalOperands) {
+	for (const operand of removalOperandCommands(simple, words.rawWords, end)) {
 		const stripped = plainOperands.next().value!;
-		for (const rule of rules) {
-			if (rule.approval === "allow" || (rule.approval === "prompt" && isBroadRmForcePrompt(rule.match))) continue;
-			const matchesPlain = commandSegmentMatchesBashApprovalPattern(stripped.text, rule.match, stripped.segments);
-			const matchesOriginal = commandSegmentMatchesBashApprovalPattern(original.text, rule.match, original.segments);
-			if (rule.approval === "deny" && (matchesPlain || matchesOriginal)) return { rule };
-			if (matchesOriginal && !matchesPlain) specificPrompt ??= rule;
-		}
+		const deny = scanRestrictions(operand.text, operand.segments, stripped.text, stripped.segments);
+		if (deny) return { rule: deny };
 	}
 	if (specificPrompt) return { rule: { ...specificPrompt, operandPrompt: true } };
-	if (plainRule) return { rule: plainRule };
 
-	// Force-only grants retain their existing per-operand checks. Only the
-	// blanket force prompt can fall through to the unmatched approval mode.
-	const originalRule = matchPlainBashRule(command, simple, restrictionSegments, rules, allowedEnvVars);
+	const plainRule = matchPlainBashRule(plain.text, plain, plainSegments, rules, allowedEnvVars, true);
+	// The stripped form may always tighten the decision. It may lower it only
+	// when the original winning rule was one of the known blanket prompts.
 	return {
-		rule: originalRule?.approval === "prompt" && isBroadRmForcePrompt(originalRule.match) ? undefined : originalRule,
+		rule: broadPrompt || plainRule?.approval === "deny" || plainRule?.approval === "prompt" ? plainRule : originalRule,
 	};
 }
 
