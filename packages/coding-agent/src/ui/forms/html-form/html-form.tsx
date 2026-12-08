@@ -24,7 +24,7 @@ import {
 	OTHER_ROW,
 	type TextBox,
 } from "./model";
-import { idleCountdown } from "./countdown";
+import { idleCountdown, timeoutLabel } from "./countdown";
 import { type MediaState, pictureRowLimit } from "./media";
 import { actionKbd, actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
@@ -44,8 +44,9 @@ export interface HtmlFormProps {
 	readonly skipNotice?: () => string | undefined;
 	/** Clock (ms) the countdown reads. */
 	readonly now?: () => number;
-	/** Idle time (ms) after which the draft is sent as it is. */
+	/** Idle time (ms) before the form closes. */
 	readonly timeout?: number;
+	readonly discardOnTimeout?: boolean;
 	/** Whether the terminal's cursor marks the caret (`showHardwareCursor`), so the card draws none of its own. */
 	readonly terminalCursor?: () => boolean;
 }
@@ -424,7 +425,11 @@ function Group(
 	);
 }
 
-function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: number }): JSXNode {
+function Actions(props: {
+	readonly model: HtmlFormModel;
+	readonly remaining?: number;
+	readonly discardOnTimeout?: boolean;
+}): JSXNode {
 	const model = props.model;
 	if (model.note())
 		return (
@@ -475,7 +480,7 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 				<text
 					role="omp.ask.summary"
 					truncate="end"
-					spans={[{ s: "muted", t: `Submits these answers in ${Math.ceil(props.remaining / 1000)}s` }]}
+					spans={[{ s: "muted", t: timeoutLabel(props.remaining, props.discardOnTimeout) }]}
 				/>
 			) : null}
 			<spacer grow={1} />
@@ -517,7 +522,6 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 		last = group;
 		reveal.set(untrack(reveal) + 1);
 	});
-	// The countdown restarts on every key; when it runs out the draft is sent as it is.
 	const { remaining, restart } = idleCountdown(props.timeout, props.now ?? Date.now, () => model.timeout());
 	const look = (): HtmlFormLook => ({
 		look: "omp.html-form",
@@ -581,7 +585,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 					/>
 				) : null;
 			}}
-			{() => Actions({ model, remaining: remaining() })}
+			{() => Actions({ model, remaining: remaining(), discardOnTimeout: props.discardOnTimeout })}
 		</col>
 	);
 }

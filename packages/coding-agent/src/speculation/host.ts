@@ -48,16 +48,16 @@ export class CodingAgentSpeculativeExecutionHost implements SpeculativeExecution
 	 * items) pass the lifecycle and approval gate: work that a handler could
 	 * block or a user must approve never starts early.
 	 */
-	authorizeLaunch(context: SpeculativeLaunchContext): SpeculativeAuthorization {
+	async authorizeLaunch(context: SpeculativeLaunchContext): Promise<SpeculativeAuthorization> {
 		return this.#policyGate(context.tool, context.args);
 	}
 
 	/** Extension lifecycle handlers, tool interceptor rules, and non-auto-allow approval all veto early execution. */
-	#policyGate(tool: SpeculativeToolReference, args: unknown): SpeculativeAuthorization {
+	async #policyGate(tool: SpeculativeToolReference, args: unknown): Promise<SpeculativeAuthorization> {
 		if (hasLifecycleHandlers(this.extensionRunner)) {
 			return { allowed: false, reason: "active extension lifecycle handler" };
 		}
-		const approval = resolveApproval(
+		const approval = await resolveApproval(
 			tool,
 			args,
 			cfgToolsApprovalMode.get(this.settings),

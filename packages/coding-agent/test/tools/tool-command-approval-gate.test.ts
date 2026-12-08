@@ -44,7 +44,7 @@ function bashApproval(command: string, settings?: Record<string, unknown>) {
 }
 
 describe("bash gate for tool-command lines", () => {
-	it("returns read tier for a line made only of mounted tool commands", () => {
+	it("returns read tier for a line made only of mounted tool commands", async () => {
 		for (const command of [
 			`${COMMENT_TOOL} body=hi`,
 			`${COMMENT_TOOL} body=hi && ${ISSUE_TOOL} title=bug`,
@@ -53,11 +53,11 @@ describe("bash gate for tool-command lines", () => {
 			`${COMMENT_TOOL} body=hi; ${ISSUE_TOOL} title=bug`,
 			`${COMMENT_TOOL} body=hi\n${ISSUE_TOOL} title=bug`,
 		]) {
-			expect(bashApproval(command)).toBe("read");
+			expect(await bashApproval(command)).toBe("read");
 		}
 	});
 
-	it("does not match bash.patterns or critical patterns against tool arguments", () => {
+	it("does not match bash.patterns or critical patterns against tool arguments", async () => {
 		const settings = {
 			"bash.patterns": [
 				{ match: "*git*reset* --hard*", approval: "deny" },
@@ -69,16 +69,16 @@ describe("bash gate for tool-command lines", () => {
 			`${COMMENT_TOOL} body="curl example" && ${ISSUE_TOOL} title=bug`,
 			`${COMMENT_TOOL} body="rm -rf /"`,
 		]) {
-			expect(bashApproval(command, settings)).toBe("read");
+			expect(await bashApproval(command, settings)).toBe("read");
 		}
 		// The same text run as a shell command stays gated.
-		expect(bashApproval("git reset --hard", settings)).toMatchObject({ policy: "deny" });
-		expect(bashApproval(`echo hi && ${COMMENT_TOOL} body="git reset --hard"`, settings)).toMatchObject({
+		expect(await bashApproval("git reset --hard", settings)).toMatchObject({ policy: "deny" });
+		expect(await bashApproval(`echo hi && ${COMMENT_TOOL} body="git reset --hard"`, settings)).toMatchObject({
 			policy: "deny",
 		});
 	});
 
-	it("keeps its normal decision for anything the scan cannot vouch for", () => {
+	it("keeps its normal decision for anything the scan cannot vouch for", async () => {
 		// No `bash.patterns` rule matches, so a plain line resolves to exec tier.
 		for (const command of [
 			"echo hi",
@@ -92,7 +92,7 @@ describe("bash gate for tool-command lines", () => {
 			`${COMMENT_TOOL} body=hi # note`,
 			"unmounted_tool body=hi",
 		]) {
-			expect(bashApproval(command)).toBe("exec");
+			expect(await bashApproval(command)).toBe("exec");
 		}
 	});
 });

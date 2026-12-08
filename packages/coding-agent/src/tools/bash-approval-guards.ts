@@ -690,6 +690,7 @@ interface CommandUnit {
 	strictlyLiteral: boolean;
 	directory: ApprovalDirectory;
 	gitExecutionUncertain?: boolean;
+	unprovenPipelineInput?: boolean;
 }
 
 /**
@@ -846,6 +847,11 @@ function isLiteralFdDuplication(tokens: readonly ShellToken[], start: number): b
 	);
 }
 
+function isPipelineSeparator(separator: string): boolean {
+	// Match | and |&, not either half of ||.
+	return /(?<!\|)\|(?!\|)/u.test(separator);
+}
+
 /**
  * Use the lexer only to split plain pipes and elide literal fd duplications.
  * Require native simple-command analysis for every resulting stage.
@@ -864,9 +870,11 @@ function parseOutputFilterPipeline(
 		const simple = parsed.single;
 		if (!simple?.argv.length || parsed.hasComment || parsed.hasControlChars) return false;
 		if (stages.length === 0) {
-			// Only simple variable references can be resolved by the same logic as an && clause.
-			for (const token of lexShellCommand(stageText)) {
-				if (token.kind === "word" && rawWordIsDynamic(token.raw) && !SIMPLE_VAR_REF.test(token.raw)) return false;
+			if (!simple.expansionFree || simple.globWordIndices.length > 0) {
+				// Only simple variable references can be resolved like an && clause.
+				for (const token of lexShellCommand(stageText)) {
+					if (token.kind === "word" && rawWordIsDynamic(token.raw) && !SIMPLE_VAR_REF.test(token.raw)) return false;
+				}
 			}
 		} else if (
 			!simple.strictlyLiteral ||
@@ -933,13 +941,12 @@ function simpleCommandUnit(
 function appendOutputFilterUnits(
 	units: CommandUnit[],
 	pipeline: readonly ApprovalSimpleCommand[],
-	text: string,
 	directory: ApprovalDirectory,
 ): void {
 	for (let i = 1; i < pipeline.length; i++) {
 		const stage = pipeline[i]!;
 		units.push({
-			text,
+			text: stage.text,
 			argv: stage.argv,
 			assignNames: stage.assignNames,
 			unknown: [],
@@ -1246,14 +1253,19 @@ export function extractCommandUnits(
 					continue;
 				}
 				const literalVars = persistentBindings ?? ((i === 1 && leadingBindings) || NO_LITERAL_ASSIGNMENTS);
-				const unit = simpleCommandUnit(simple, clause.text, dir, literalVars, recordSite, sourceStart);
+				const unitText = pipeline ? simple.text : clause.text;
+				const offset = clause.text.indexOf(unitText);
+				const unit = simpleCommandUnit(
+					simple, unitText, dir, literalVars, recordSite,
+					sourceStart >= 0 && offset >= 0 ? sourceStart + offset : -1,
+				);
 				unit.gitExecutionUncertain = gitExecutionUncertain;
 				const effect = commandShellEffect(unit);
 				gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
 				units.push(unit);
 				if (unit.argv[0] === "cd" && !unit.strictlyLiteral) sawNonLiteralChain = true;
 				if (pipeline) {
-					appendOutputFilterUnits(units, pipeline, clause.text, dir);
+					appendOutputFilterUnits(units, pipeline, dir);
 				} else if (effect === "directory") {
 					dir = directoryAfterCd(unit, dir);
 				} else if (effect === "unknown") {
@@ -1261,7 +1273,11 @@ export function extractCommandUnits(
 				}
 			} else {
 				sawNonLiteralChain = true;
-				for (const stageArgv of clause.stageCommands) {
+				const stages = clause.stageCommands;
+				const opaquePipeline =
+					stages.length <= 1 &&
+					lexShellCommand(clause.text).some(token => token.kind === "separator" && isPipelineSeparator(token.raw));
+				for (const [stage, stageArgv] of (opaquePipeline && stages.length === 0 ? [[]] : stages).entries()) {
 					const assignNames: string[] = [];
 					let start = 0;
 					while (start < stageArgv.length && isShellEnvironmentAssignment(stageArgv[start]!)) {
@@ -1270,7 +1286,7 @@ export function extractCommandUnits(
 						start++;
 					}
 					const cmdArgv = stageArgv.slice(start);
-					if (cmdArgv.length === 0) continue;
+					if (cmdArgv.length === 0 && !opaquePipeline) continue;
 					units.push({
 						text: clause.text,
 						argv: cmdArgv,
@@ -1279,6 +1295,7 @@ export function extractCommandUnits(
 						strictlyLiteral: false,
 						directory: dir,
 						gitExecutionUncertain,
+						unprovenPipelineInput: opaquePipeline || stage > 0,
 					});
 				}
 				const preservesShell = redirectedCommandPreservesShell(clause.text, clause.stageCommands);
@@ -1309,6 +1326,7 @@ export function extractCommandUnits(
 		start: number;
 		before: string;
 		after: string;
+		unprovenPipelineInput: boolean;
 		pipeline?: { start: number; end: number; after: number };
 	}[] = [];
 	let curText = "";
@@ -1318,6 +1336,7 @@ export function extractCommandUnits(
 	let segmentIndex = 0;
 	let segmentStart = 0;
 	let prevSeparator = "";
+	let unprovenPipelineInput = false;
 	let leadingBindings: ReadonlyMap<string, LiteralAssignment> | undefined;
 	const flushSegment = (separator = "") => {
 		const text = curText.trim();
@@ -1334,6 +1353,7 @@ export function extractCommandUnits(
 				start: segmentStart,
 				before: prevSeparator,
 				after: separator,
+				unprovenPipelineInput,
 			});
 		}
 		segmentIndex++;
@@ -1368,12 +1388,15 @@ export function extractCommandUnits(
 				? /[;\n]|(?<![<>])[|&]/u.test(token.raw)
 				: /[;\n|&]/u.test(token.raw) && !/[<>]/u.test(token.raw);
 			if (boundary) {
+				const hadWords = curWords.length > 0;
 				flushSegment(token.raw);
 				segmentStart = i + 1;
 				prevSeparator = token.raw;
 				if (options.splitRedirects && /[;\n]\s*[<>]/u.test(token.raw)) skipNextWord = true;
 				if (!options.splitRedirects) {
 					const separator = token.raw.trim();
+					unprovenPipelineInput =
+						isPipelineSeparator(token.raw) || (!hadWords && unprovenPipelineInput && separator === "");
 					if (separator === "|") {
 						sawPipe = true;
 					} else {
@@ -1386,7 +1409,7 @@ export function extractCommandUnits(
 			if (/[<>]/u.test(token.raw)) skipNextWord = true;
 			continue;
 		}
-		if (options.splitRedirects && (comment || token.raw.startsWith("#"))) {
+		if (comment || token.raw.startsWith("#")) {
 			comment = true;
 			continue;
 		}
@@ -1428,10 +1451,15 @@ export function extractCommandUnits(
 			if (pipeline) {
 				const prefix = tokens.slice(0, start).map(t => t.raw).join("");
 				if (start === 0 || analyzeBashApproval(`${prefix}:`, options.dialect).valid) {
-					const unit = simpleCommandUnit(pipeline[0]!, text, dir, literalVars, recordSite, tokens[start]?.start);
+					const stage = pipeline[0]!;
+					const offset = text.indexOf(stage.text);
+					const unit = simpleCommandUnit(
+						stage, stage.text, dir, literalVars, recordSite,
+						offset < 0 ? -1 : tokens[start]!.start + offset,
+					);
 					unit.gitExecutionUncertain = gitExecutionUncertain;
 					units.push(unit);
-					appendOutputFilterUnits(units, pipeline, text, dir);
+					appendOutputFilterUnits(units, pipeline, dir);
 					const effect = commandShellEffect(unit);
 					gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
 					nextSegment = rawSegments[after - 1]!.index + 1;
@@ -1449,7 +1477,7 @@ export function extractCommandUnits(
 			start++;
 		}
 		const cmdWords = seg.words.slice(start);
-		if (cmdWords.length === 0) {
+		if (cmdWords.length === 0 && !seg.unprovenPipelineInput) {
 			const assignments = leadingLiteralAssignments(lexShellCommand(seg.text));
 			gitExecutionUncertain ||= !assignments?.size;
 			literalAssignmentList &&= strictlySequentialSegment(seg) &&
@@ -1481,6 +1509,7 @@ export function extractCommandUnits(
 			strictlyLiteral: unknown.length === 0,
 			directory: dir,
 			gitExecutionUncertain,
+			unprovenPipelineInput: seg.unprovenPipelineInput,
 		};
 		units.push(unit);
 		// The legacy view can split compound commands and omit redirect operands.

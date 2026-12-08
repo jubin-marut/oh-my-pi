@@ -1613,7 +1613,7 @@ export class MCPManager implements MCPManagerApi {
 		expect: McpLeaseIdentity,
 		options: {
 			isSessionCurrent(): boolean;
-			approval(tool: CustomTool<TSchema, MCPToolDetails>, args: unknown): ApprovalPolicy;
+			approval(tool: CustomTool<TSchema, MCPToolDetails>, args: unknown): ApprovalPolicy | Promise<ApprovalPolicy>;
 			signal?: AbortSignal;
 		},
 	): Promise<McpOwnToolResult> {
@@ -1625,7 +1625,7 @@ export class MCPManager implements MCPManagerApi {
 				refused: signal?.aborted ? "cancelled" : !isSessionCurrent() ? "session-changed" : "not-ready",
 			};
 		}
-		const check = (params?: { arguments?: unknown }): McpOwnToolRefusal | undefined => {
+		const target = (): CustomTool<TSchema, MCPToolDetails> | McpOwnToolRefusal => {
 			if (signal?.aborted) return "cancelled";
 			if (!isSessionCurrent()) return "session-changed";
 			if (this.#connections.get(name) !== connection) return "lease-changed";
@@ -1648,15 +1648,27 @@ export class MCPManager implements MCPManagerApi {
 			) {
 				return "not-extension-callable";
 			}
-			const tool = this.#tools.find(tool => tool.mcpServerName === name && tool.mcpToolName === toolName);
-			if (!tool) return "unknown-tool";
-			if (params) {
-				const policy = approval(tool, params.arguments);
+			return this.#tools.find(tool => tool.mcpServerName === name && tool.mcpToolName === toolName) ?? "unknown-tool";
+		};
+		let approvedTool: CustomTool<TSchema, MCPToolDetails> | undefined;
+		const check = (): McpOwnToolRefusal | undefined => {
+			const tool = target();
+			if (typeof tool === "string") return tool;
+			if (approvedTool !== undefined && approvedTool !== tool) return "not-ready";
+		};
+		const authorize = async (wireArgs: unknown): Promise<McpOwnToolRefusal | undefined> => {
+			const tool = target();
+			if (typeof tool === "string") return tool;
+			try {
+				const policy = await approval(tool, wireArgs);
 				if (policy === "deny") return "denied";
-				if (policy === "prompt") return "approval-required";
+				if (policy !== "allow") return "approval-required";
+				approvedTool = tool;
+			} catch {
+				return "approval-required";
 			}
 		};
-		const reply = await connection.transport.callOwnTool(toolName, args, expect, check, signal);
+		const reply = await connection.transport.callOwnTool(toolName, args, expect, check, authorize, signal);
 		if (reply.ok && this.#connections.get(name) !== connection) return { ok: false, refused: "lease-changed" };
 		return reply;
 	}

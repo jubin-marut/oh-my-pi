@@ -88,7 +88,7 @@ posixIt("resolves a guarded Git read independently of a prior shell function, al
 		`unalias git; PATH='${cwd}':$PATH`,
 	]) {
 		await run(tool, setup);
-		expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+		expect((await resolveApproval(tool, checked, "yolo")).policy).toBe("allow");
 		const result = await tool.execute("check-git", checked);
 		expect(result.content.find(block => block.type === "text")?.text).toMatch(/^git version /);
 	}
@@ -107,7 +107,7 @@ posixIt.each([
 	});
 	await run(tool, setup);
 	const checked = { command: `started=yes; r='${cwd}'; git -C "$r" rev-parse --is-inside-work-tree` };
-	expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+	expect((await resolveApproval(tool, checked, "yolo")).policy).toBe("allow");
 	const approve = spyOn({ show: () => "deny" as const }, "show");
 	const ctx = { hasUI: true, ui: { approve } } as unknown as AgentToolContext;
 	await expect(tool.execute("guarded-read", checked, undefined, undefined, ctx)).rejects.toThrow(/denied/i);
@@ -127,7 +127,7 @@ posixIt("overwrites a plain prior scalar, and retries an attributed scalar only 
 	const ctx = { hasUI: true, ui: { approve } } as unknown as AgentToolContext;
 	const checked = async () => {
 		const args = { command };
-		expect(resolveApproval(tool, args, "yolo").policy).toBe("allow");
+		expect((await resolveApproval(tool, args, "yolo")).policy).toBe("allow");
 		const result = await tool.execute("guarded-read", args, undefined, undefined, ctx);
 		expect(result.content.find(block => block.type === "text")?.text.trimEnd()).toBe("true");
 	};
@@ -146,7 +146,7 @@ posixIt("uses the old scalar for a read before the proven assignment", async () 
 	});
 	await run(tool, "r=original");
 	const checked = { command: `echo "$r"; r='${cwd}'; git -C "$r" rev-parse --is-inside-work-tree; echo 'λ'` };
-	expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+	expect((await resolveApproval(tool, checked, "yolo")).policy).toBe("allow");
 	const result = await tool.execute("guarded-read", checked);
 	expect(result.content.find(block => block.type === "text")?.text.trimEnd()).toBe("original\ntrue\nλ");
 });
@@ -162,7 +162,7 @@ posixIt("refuses a one-time literal retry if the original ticket identity change
 	const tool = bashTool({}, { settings });
 	await run(tool, "export r=/before");
 	const checked = { command: `started=yes; r='${cwd}'; git -C "$r" rev-parse --is-inside-work-tree` };
-	expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+	expect((await resolveApproval(tool, checked, "yolo")).policy).toBe("allow");
 	const ctx = {
 		hasUI: true,
 		ui: {
@@ -195,7 +195,7 @@ posixIt("uses the launch HOME for guarded cd and keeps the ordinary environment"
 	const tool = bashTool({}, { settings });
 	await run(tool, `export HOME='${changed}' ORDINARY=kept`);
 	const checked = { command: 'cd ~/sub && printf "%s:%s" "$PWD" "$ORDINARY"' };
-	expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+	expect((await resolveApproval(tool, checked, "yolo")).policy).toBe("allow");
 	const result = await tool.execute("checked-home", checked);
 	expect(result.content.find(block => block.type === "text")?.text.split("\n")[0]).toBe(`${path.join(baseline, "sub")}:kept`);
 	await run(tool, "HOME=/command-local /bin/true");
@@ -208,13 +208,13 @@ posixIt("honors a trusted one-shot PATH and keeps a manually approved PATH local
 	await fs.chmod(executable, 0o700);
 	const tool = bashTool({ "bash.patterns": [{ match: "*", approval: "allow", env: ["PATH", "HOME"] }] });
 	const trusted = { command: "PATH=/usr/bin:/bin uname -s" };
-	expect(resolveApproval(tool, trusted, "yolo").policy).toBe("allow");
+	expect((await resolveApproval(tool, trusted, "yolo")).policy).toBe("allow");
 	const result = await tool.execute("checked-scope", trusted);
 	expect(result.content.find(block => block.type === "text")?.text.trim()).toBe(process.platform === "darwin" ? "Darwin" : "Linux");
 
 	const initialPath = (await run(tool, 'printf "%s" "$PATH"')).text;
 	const local = { command: `PATH='${cwd}' omp-path-fixture` };
-	expect(resolveApproval(tool, local, "yolo").policy).toBe("prompt");
+	expect((await resolveApproval(tool, local, "yolo")).policy).toBe("prompt");
 	// BashTool.execute is called only after the approval gate has accepted a prompt.
 	const manuallyApproved = await tool.execute("reviewed-scope", local);
 	expect(manuallyApproved.content.find(block => block.type === "text")?.text.trim()).toBe("fixture selected");
@@ -226,7 +226,7 @@ it.each([{ pty: true }, { name: "changed" }, { async: true }, { command: "printf
 	async patch => {
 		const tool = bashTool({ "bash.patterns": [{ match: "printf *", approval: "allow" }] });
 		const input = { command: "printf original" };
-		expect(resolveApproval(tool, input, "yolo").policy).toBe("allow");
+		expect((await resolveApproval(tool, input, "yolo")).policy).toBe("allow");
 		Object.assign(input, patch);
 		await expect(tool.execute("changed-approval", input)).rejects.toThrow("inputs changed after approval");
 	},
@@ -236,7 +236,7 @@ posixIt("can report the environment without granting utility child execution", a
 	const tool = bashTool({ "bash.patterns": [{ match: "*", approval: "allow" }] });
 	await run(tool, "export ORDINARY_TEST_VAR=present");
 	const command = { command: "env | grep '^ORDINARY_TEST_VAR='" };
-	expect(resolveApproval(tool, command, "yolo").policy).toBe("allow");
+	expect((await resolveApproval(tool, command, "yolo")).policy).toBe("allow");
 	const result = await tool.execute("environment-only", command);
 	expect(result.content.find(block => block.type === "text")?.text.trim()).toBe("ORDINARY_TEST_VAR=present");
 });
