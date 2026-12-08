@@ -700,10 +700,12 @@ export class ExtensionUiController {
 					this.ctx.approvalOwnsComposer = true;
 					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
+						const focused = this.ctx.shell.focused();
+						const held = node && focused && (focused === node || within(focused, node));
 						this.ctx.approvalOwnsComposer = false;
 						releaseComposerOwner();
 						slot.clear();
-						this.#focusComposer();
+						if (held) this.#focusComposer();
 					};
 				}),
 			);
@@ -867,10 +869,10 @@ export class ExtensionUiController {
 		return true;
 	}
 
-	/** Gives the keys to the composer (Tab past an ask's last stop, the ask closing). */
+	/** Gives the keys back to the composer or the surface standing in for it. */
 	#focusComposer(): void {
 		this.#ask.peek()?.setFocused?.(false);
-		this.ctx.shell.focus(this.ctx.composer.field);
+		this.ctx.shell.focus(null);
 	}
 
 	#composerFocused(): boolean {
