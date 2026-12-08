@@ -1487,6 +1487,22 @@ function isBroadGitPromptRule(
 	return /^git worktree remove(?: .*)?$/u.test(match);
 }
 
+/** The Inbox floor needs every executable unit, not only the first Cedar permit. */
+export function hasGithubPrMutation(input: SemanticBashGuardInput): boolean {
+	const { command, analysis, cwd } = input;
+	const directory: ApprovalDirectory = { directory: cwd, sawSymlink: false, uncertain: false };
+	const isPrWrite = ({ argv, unknown }: CommandUnit) => githubMutationApproval(argv, unknown, true) !== undefined;
+	if (extractCommandUnits(command, analysis, directory, input).units.some(isPrWrite)) return true;
+	// The native AST also exposes commands in substitutions and other nested shell forms.
+	return Boolean(
+		analysis?.valid &&
+			!analysis.single?.strictlyLiteral &&
+			analysis.restrictionSegments.some(segment =>
+				extractCommandUnits(segment, null, directory, input).units.some(isPrWrite),
+			),
+	);
+}
+
 /**
  * Evaluates semantic approval guards (protected Git/GitHub mutations, extension-tree writes,
  * and proven-safe Git feature-push/config-read/scratch-worktree exceptions) on top of the

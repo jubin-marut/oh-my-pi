@@ -37,14 +37,21 @@ const API_SHORT_OPTIONS: Record<string, string> = {
 };
 
 /** Defensive only: undefined means no additional restriction, never permission. */
-export function githubMutationApproval(argv: readonly string[], unknown: readonly number[]): string | undefined {
+export function githubMutationApproval(
+	argv: readonly string[],
+	unknown: readonly number[],
+	prWritesOnly = false,
+): string | undefined {
 	const dynamic = unknown.length ? new Set(unknown) : NO_DYNAMIC_ARGS;
 	let start = 0;
+	if (prWritesOnly && dynamic.has(start) && argv[start + 1] === "pr") {
+		return inspectGh(argv, dynamic, start + 1, true);
+	}
 	// Only unwrap grammars whose literal payload boundary is known. Unmodeled
 	// wrappers remain subject to the caller's existing wrapper policy.
 	while (start < argv.length && !dynamic.has(start)) {
 		const executable = path.basename(argv[start]!);
-		if (executable === "gh") return inspectGh(argv, dynamic, start + 1);
+		if (executable === "gh") return inspectGh(argv, dynamic, start + 1, prWritesOnly);
 		if (executable === "ghx") {
 			if (
 				argv[start + 1] !== "run" ||
@@ -55,7 +62,7 @@ export function githubMutationApproval(argv: readonly string[], unknown: readonl
 			)
 				return undefined;
 			// ghx prepends gh; the word after -- is a gh subcommand.
-			return inspectGh(argv, dynamic, start + 4);
+			return inspectGh(argv, dynamic, start + 4, prWritesOnly);
 		}
 		let next = start + 1;
 		if (executable === "command") {
@@ -76,13 +83,22 @@ export function githubMutationApproval(argv: readonly string[], unknown: readonl
 			return undefined;
 		}
 		if (argv[next] === "--" && !dynamic.has(next)) next++;
+		if (prWritesOnly && dynamic.has(next) && argv[next + 1] === "pr") {
+			return inspectGh(argv, dynamic, next + 1, true);
+		}
 		if (!argv[next] || argv[next]!.startsWith("-") || dynamic.has(next)) return undefined;
 		start = next;
 	}
 	return undefined;
 }
 
-function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start: number): string | undefined {
+function inspectGh(
+	argv: readonly string[],
+	dynamic: ReadonlySet<number>,
+	start: number,
+	prWritesOnly: boolean,
+): string | undefined {
+	if (prWritesOnly) return inspectInboxGhPr(argv, dynamic, start);
 	let index = start;
 	// gh's persistent repository flag may precede the subcommand. Do not scan
 	// arbitrary words for "api" or "merge": flag values and read siblings are data.
@@ -123,6 +139,100 @@ function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start:
 		if (argv[j] === "--help" || argv[j] === "-h") return undefined;
 	}
 	return MUTATION_REASON;
+}
+
+// Always consume the value of known string flags, even when it looks like help.
+const PR_VALUE_FLAGS: Record<string, true> = {
+	"--base": true,
+	"--body": true,
+	"--body-file": true,
+	"--comment": true,
+	"--head": true,
+	"--match-head-commit": true,
+	"--subject": true,
+	"--title": true,
+	"-b": true,
+	"-F": true,
+	"-H": true,
+	"-t": true,
+};
+const PR_BOOLEAN_FLAGS: Record<string, true> = {
+	"--admin": true,
+	"--allow-escape-sequences": true,
+	"--approve": true,
+	"--auto": true,
+	"--comments": true,
+	"--conflict-status": true,
+	"--delete-branch": true,
+	"--disable-auto": true,
+	"--draft": true,
+	"--fail-fast": true,
+	"--merge": true,
+	"--name-only": true,
+	"--patch": true,
+	"--rebase": true,
+	"--request-changes": true,
+	"--required": true,
+	"--squash": true,
+	"--undo": true,
+	"--watch": true,
+	"--web": true,
+	"--yes": true,
+	"-w": true,
+};
+
+function inspectInboxGhPr(argv: readonly string[], dynamic: ReadonlySet<number>, start: number): string | undefined {
+	let inPr = false;
+	let hasSubcommand = false;
+	let options = true;
+	let help = false;
+	let ambiguous = false;
+	for (let i = start; i < argv.length; i++) {
+		const word = argv[i]!;
+		if (dynamic.has(i)) {
+			// An expansion can supply a command word, an option, or an option value.
+			if (!hasSubcommand) return AMBIGUOUS_REASON;
+			ambiguous = true;
+			continue;
+		}
+		if (options && word === "--") {
+			options = false;
+			continue;
+		}
+		if (options && word.startsWith("-") && word !== "-") {
+			const equals = word.indexOf("=");
+			const flag = equals === -1 ? word : word.slice(0, equals);
+			if (flag === "--repo" || word === "-R" || (hasSubcommand && PR_VALUE_FLAGS[flag])) {
+				if (flag === word && ++i === argv.length) return inPr ? AMBIGUOUS_REASON : undefined;
+				continue;
+			}
+			if (word.startsWith("-R") || flag === "--version" || (inPr && PR_BOOLEAN_FLAGS[flag])) {
+				continue;
+			}
+			if (flag === "--help" || flag === "-h") {
+				if (word === flag || word === `${flag}=true`) help = true;
+				else if (word === `${flag}=false`) help = false;
+				else ambiguous = true;
+				continue;
+			}
+			// Unknown flags may take a value, so later words cannot prove help or a read.
+			if (!inPr) return argv.includes("pr", i + 1) ? AMBIGUOUS_REASON : undefined;
+			ambiguous = true;
+			continue;
+		}
+		if (!inPr) {
+			if (word !== "pr") return undefined;
+			inPr = true;
+		} else if (!hasSubcommand) {
+			if (word === "") return AMBIGUOUS_REASON;
+			hasSubcommand = true;
+			if (!ambiguous && (word === "checks" || word === "diff" || word === "list" || word === "status" || word === "view")) {
+				return undefined;
+			}
+		}
+	}
+	if (!inPr || (help && !ambiguous)) return undefined;
+	return ambiguous || !hasSubcommand ? AMBIGUOUS_REASON : MUTATION_REASON;
 }
 
 /** Returns true only when `doc` is a syntactically read-only GraphQL query document (no top-level mutation/subscription). */
