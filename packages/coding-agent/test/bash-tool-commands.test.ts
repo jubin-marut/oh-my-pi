@@ -151,9 +151,10 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		try {
 			const settings = Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false });
 			const tool = new BashTool(bashSession([], { settings }));
+			await run(tool, "omp_service_helper() { :; }; export -f omp_service_helper; export OMP_SERVICE_FIXTURE=present BASH_ENV=/tmp/omp-no-startup-fixture; HOME=/tmp/omp-other-home");
 			const launched = await tool.execute("test-launch", {
 				name: "managed",
-				command: "printf 'ready\\n'; exec sleep 30",
+				command: "test \"$OMP_SERVICE_FIXTURE\" = present && test -z \"${BASH_ENV-}\" && test \"$HOME\" != /tmp/omp-other-home && ! command -v omp_service_helper && printf 'ready\\n'; exec sleep 30",
 				pty: false,
 				ready: { log: "^ready$", timeout: 2 },
 			});

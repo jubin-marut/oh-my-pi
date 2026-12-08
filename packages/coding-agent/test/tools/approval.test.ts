@@ -22,6 +22,9 @@ import { MCPTool } from "../../src/mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolDefinition } from "../../src/mcp/types";
 import type { ToolSession } from "../../src/tools";
 import * as bashPdp from "../../src/tools/bash-approval-pdp-adapter";
+import { approvalProgramEnvironment } from "../helpers/approval-programs";
+
+const policyProgramEnv = approvalProgramEnvironment("bd", "bun", "cargo", "go", "jq", "npm", "powershell", "rg");
 
 type ApprovalTool = Pick<AgentTool, "name" | "approval" | "formatApprovalDetails">;
 type Policy = "allow" | "prompt" | "deny";
@@ -45,7 +48,7 @@ function bashToolFor(settings: Settings, resolvedShell = "/bin/bash"): BashTool 
 	spyOn(settings, "getShellConfig").mockReturnValue({
 		shell: resolvedShell,
 		args: ["-c"],
-		env: {},
+		env: policyProgramEnv,
 		prefix: undefined,
 	});
 	return new BashTool({ settings } as unknown as ConstructorParameters<typeof BashTool>[0]);
@@ -905,7 +908,9 @@ describe("bash reinterpretable flags and quoting", () => {
 		["timeout -vs KILL 5 python3 -c 'import os'", "uv run -- bash -c 'id; whoami'"],
 		["docker exec c -- sh -c 'id'", "flock /tmp/l -- sh -c 'id'"],
 	] satisfies string[][])("gates reinterpretable flags and wrappers under an allow-all rule: %j", (...commands) => {
-		for (const command of commands) expect(bashApproval(command, ALLOW_ALL_BUT_ROOT_RM)).toBe("exec");
+		for (const command of commands) {
+			expect(resolveApproval(createBashTool(ALLOW_ALL_BUT_ROOT_RM), { command }, "always-ask").policy).toBe("prompt");
+		}
 	});
 
 	it.each([
@@ -924,7 +929,7 @@ describe("bash reinterpretable flags and quoting", () => {
 		["cmd /cwhoami", "cmd.exe"],
 		["cmd /rwhoami", "cmd.exe"],
 	])("gates shell-specific %s on %s", (command, shell) => {
-		expect(bashApproval(command, patterns(["*", "allow"]), shell)).toBe("exec");
+		expect(resolveApproval(createBashTool(patterns(["*", "allow"]), shell), { command }, "always-ask").policy).toBe("prompt");
 	});
 
 	it.each([
@@ -1030,7 +1035,7 @@ describe("bash compound (&&) approval", () => {
 			"git status --short && go vet GOWORK=off ./...",
 			"git -c alias.x='!touch /tmp/pwn; printf ok' x && git status --short",
 		]) {
-			expect(bashApproval(command, overrides)).toBe("exec");
+			expect(resolveApproval(createBashTool(overrides), { command }, "always-ask").policy).toBe("prompt");
 		}
 	});
 
@@ -1115,7 +1120,9 @@ describe("bash compound (&&) approval", () => {
 		["stateful builtins", ["test -v 'BASH_VERSINFO[$(id >&2)0]' && echo approved", "print -v PATH /x && cmp a b"]],
 		["stateful builtins", ["cmp a b && 'cd' /tmp", "cmp a b && env sh script"]],
 	] satisfies [string, string[]][])("rejects %s compound forms", (_label, commands) => {
-		for (const command of commands) expect(bashApproval(command, compound(["*", "allow"]))).toBe("exec");
+		for (const command of commands) {
+			expect(resolveApproval(createBashTool(compound(["*", "allow"])), { command }, "always-ask").policy).toBe("prompt");
+		}
 	});
 
 	it("does not compose printf variable writes with a retargeted executable", () => {

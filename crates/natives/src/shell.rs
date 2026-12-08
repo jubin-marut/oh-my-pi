@@ -28,7 +28,7 @@ use omp_shell::{
 	approval::{
 		ApprovalAndClause as CoreApprovalAndClause, ApprovalDialect,
 		ApprovalSimpleCommand as CoreApprovalSimpleCommand,
-		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval,
+		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval, is_approval_intrinsic,
 	},
 	bash::trace::viz::{self, model},
 	execute_shell as core_execute_shell, minimizer,
@@ -217,6 +217,7 @@ pub struct ApprovalSimpleCommand {
 	pub glob_word_indices:    Vec<u32>,
 	pub expansion_free:       bool,
 	pub strictly_literal:     bool,
+	pub literal_path: Option<String>,
 }
 
 impl From<CoreApprovalSimpleCommand> for ApprovalSimpleCommand {
@@ -231,6 +232,7 @@ impl From<CoreApprovalSimpleCommand> for ApprovalSimpleCommand {
 			glob_word_indices:    v.glob_word_indices,
 			expansion_free:       v.expansion_free,
 			strictly_literal:     v.strictly_literal,
+			literal_path: v.literal_path,
 		}
 	}
 }
@@ -268,6 +270,7 @@ pub struct BashApprovalAnalysis {
 	pub restriction_segments:   Vec<String>,
 	pub restriction_incomplete: bool,
 	pub resolution_state_change: bool,
+	pub invocations: Vec<ApprovalSimpleCommand>,
 }
 
 impl From<CoreBashApprovalAnalysis> for BashApprovalAnalysis {
@@ -281,6 +284,7 @@ impl From<CoreBashApprovalAnalysis> for BashApprovalAnalysis {
 			restriction_segments:   v.restriction_segments,
 			restriction_incomplete: v.restriction_incomplete,
 			resolution_state_change: v.resolution_state_change,
+			invocations: v.invocations.into_iter().map(Into::into).collect(),
 		}
 	}
 }
@@ -296,6 +300,15 @@ pub fn analyze_bash_approval(
 		_ => ApprovalDialect::Bash,
 	};
 	analyze_approval(&command, d).into()
+}
+
+/// Whether the native shell recognizes this name as an intrinsic.
+#[napi]
+pub fn is_shell_approval_intrinsic(
+	name: String,
+	#[napi(ts_arg_type = "'bash' | 'zsh'")] dialect: String,
+) -> bool {
+	is_approval_intrinsic(&name, if dialect == "zsh" { ApprovalDialect::Zsh } else { ApprovalDialect::Bash })
 }
 
 /// N-API opt-in handle for the minimizer.

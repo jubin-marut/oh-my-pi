@@ -1426,6 +1426,7 @@ export interface ApprovalSimpleCommand {
   globWordIndices: Array<number>
   expansionFree: boolean
   strictlyLiteral: boolean
+  literalPath?: string
 }
 
 /**
@@ -1767,6 +1768,7 @@ export interface BashApprovalAnalysis {
   restrictionSegments: Array<string>
   restrictionIncomplete: boolean
   resolutionStateChange: boolean
+  invocations: Array<ApprovalSimpleCommand>
 }
 
 export interface BlockParseOptions {
@@ -3312,6 +3314,9 @@ export declare function isoStart(kind: IsoBackendKind | undefined | null, lower:
 
 /** Tear down a previously started backend at `merged`. */
 export declare function isoStop(kind: IsoBackendKind | undefined | null, merged: string): Promise<void>
+
+/** Whether the native shell recognizes this name as an intrinsic. */
+export declare function isShellApprovalIntrinsic(name: string, dialect: 'bash' | 'zsh'): boolean
 
 /** Event types from Kitty keyboard protocol (flag 2). */
 export declare enum KeyEventType {

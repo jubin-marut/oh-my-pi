@@ -2020,17 +2020,37 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				other => break other.into(),
 			}
 		};
-		let target = if !std_path
-			&& (target.is_path_search() || matches!(target, Target::External(_)))
-			&& let Some(path) = vp.approved_program(BStr::new(&current_argv(vp)[0]))
-		{
-			Target::External(path.into())
-		} else {
-			target
-		};
 		let s = st(vp);
 		s.target = Some(target);
 		s.via_command = matches!(via, Via::Command | Via::CommandP);
+	}
+	// An approved lookup consumes the descriptor rather than trying PATH again,
+	// including absolute names and targets set by a precommand modifier.
+	if vp.program_bindings.is_some()
+		&& st(vp).target.as_ref().is_some_and(|target| target.is_path_search() || matches!(target, Target::External(_)))
+	{
+		let name = &current_argv(vp)[0];
+		// A temporary PATH changes the invocation's identity. There is no
+		// fallback to an otherwise approved name in the baseline PATH.
+		let scoped_path = !names_path(k, name) && current_exec(vp)
+			.is_some_and(|exec| exec.assigns.iter().any(|(var, _)| var.as_slice() == b"PATH"));
+		let scoped = if scoped_path {
+			let value = state::lookup(&k.root, cx.store, vp, b"PATH").ok().flatten();
+			let path = value.and_then(Var::as_scalar).unwrap_or_default();
+			let mut key = BString::from(format!("\x1fpath:{}:", path.len()));
+			key.extend_from_slice(path);
+			key.extend_from_slice(name);
+			Some(key)
+		} else {
+			None
+		};
+		let name = scoped.as_ref().unwrap_or(name);
+		let Some(path) = (!std_path).then(|| vp.approved_program(BStr::new(name))).flatten() else {
+			let line = line_of(vp, op.node);
+			k.diag(cx, vp, line, Diag::Usage { msg: "no approved executable for this invocation".into() });
+			return Some(Flow::Discard(126));
+		};
+		st(vp).target = Some(Target::External(path.into()));
 	}
 	if let Some(target) = &st(vp).target
 		&& target.is_path_search()
@@ -2050,7 +2070,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		let mut sc = exec::take_scratch(vp);
 		let name = sc.exec.as_ref().map_or_default(|e| e.argv[0].clone());
 		if sc.io.as_ref().is_none_or(|io| io.search.is_none()) {
-			let hashed = if preferred || std_path || temp_path || vp.program_bindings.is_some() {
+			let hashed = if preferred || std_path || temp_path {
 				None
 			} else {
 				match state::record(cx.store, vp, Key::CmdHash(BStr::new(&name))) {
@@ -2075,8 +2095,6 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				hashed => {
 					let path = if std_path {
 						BString::from(probe::standard_path(k.engine.config().platform))
-					} else if let Some(bindings) = &vp.program_bindings {
-						bindings.path.clone()
 					} else {
 						state::lookup(&k.root, cx.store, vp, b"PATH")
 							.ok()

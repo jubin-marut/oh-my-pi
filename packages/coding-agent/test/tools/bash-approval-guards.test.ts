@@ -7,11 +7,15 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { extractCommandUnits, stripHeredocBodies } from "../../src/tools/bash-approval-guards";
+import * as bashPdp from "../../src/tools/bash-approval-pdp-adapter";
 import {
 	buildBashAuthzenRequest,
 	createDurablePdpEvaluator,
 	evaluateBashApprovalViaPdp,
 } from "../../src/tools/bash-approval-pdp-adapter";
+import { approvalProgramEnvironment } from "../helpers/approval-programs";
+
+const policyProgramEnv = approvalProgramEnvironment("gh", "ghx");
 
 function createBashTool(
 	settingsOverrides: Record<string, unknown> = {},
@@ -25,7 +29,7 @@ function createBashTool(
 	spyOn(settings, "getShellConfig").mockReturnValue({
 		shell: opts.shell ?? "/bin/bash",
 		args: ["-c"],
-		env: opts.env ?? {},
+		env: opts.env ?? policyProgramEnv,
 		prefix: undefined,
 	});
 	if (opts.agentDir !== undefined) spyOn(settings, "getAgentDir").mockReturnValue(opts.agentDir);
@@ -144,6 +148,15 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		["true; command . ./settings.sh", "prompt"],
 		["export BASH_ENV=./settings.sh", "prompt"],
 		["PATH=/usr/bin printf '%s\\n' done", "allow"],
+		["true; ((PATH++))", "prompt"],
+		["true; let 'PATH+=1'", "prompt"],
+		["printf -v PATH fixture", "prompt"],
+		["read HOME", "prompt"],
+		["getopts h PATH", "prompt"],
+		["shopt -s expand_aliases", "prompt"],
+		["trap ':' DEBUG", "prompt"],
+		["hash -p /bin/false demo_program", "prompt"],
+		["unset -f demo_program", "prompt"],
 		["HOME=/tmp printf '%s\\n' done", "allow"],
 		["command -v source; alias -p; export APP_PORT=8080", "allow"],
 		["printf '%s\\n' 'source ./settings.sh' 'HOME=/tmp'", "allow"],
@@ -152,6 +165,46 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			const bash = createBashTool({ "bash.patterns": rules });
 			expect(resolveApproval(bash, { command }, "yolo").policy).toBe(policy);
 		}
+	});
+
+	it("requires what an allow actually launches regardless of the PDP callback path", () => {
+		const bash = createBashTool({}, { env: { PATH: "/usr/bin:/bin" } });
+		const remote = spyOn(bashPdp, "evaluateBashApprovalViaPdp").mockReturnValue({ kind: "allow" });
+		try {
+			for (const command of ["omp-nonexistent-test-program get", "printf ready; omp-nonexistent-test-program get",
+				"printf '%s' \"$(omp-nonexistent-test-program get)\""]) {
+				expect(resolveApproval(bash, { command }, "yolo").policy, command).toBe("prompt");
+			}
+			for (const command of ["uname -s", "printf '%s' \"$(uname -s)\"", "printf ready"]) {
+				expect(resolveApproval(bash, { command }, "yolo").policy, command).toBe("allow");
+			}
+		} finally {
+			remote.mockRestore();
+		}
+	});
+
+	it.each(["env uname -s", "/usr/bin/env uname -s", "xargs uname", "find . -exec uname \\;", "sh -c 'uname -s'"])(
+		"prompts before crossing a second resolution boundary: %s",
+		command => {
+			const bash = createBashTool();
+			const remote = spyOn(bashPdp, "evaluateBashApprovalViaPdp").mockReturnValue({ kind: "allow" });
+			try {
+				expect(resolveApproval(bash, { command }, "yolo").policy).toBe("prompt");
+			} finally {
+				remote.mockRestore();
+			}
+		},
+	);
+
+	it("prompts instead of applying a Git permit to the worktree compatibility rewrite", () => {
+		const rules = [{ match: "git worktree add *", approval: "allow" }];
+		const command = "git worktree add --detach /tmp/omp-fixture-branch";
+		const exact = createBashTool({ "bash.patterns": rules, "worktree.clone": false });
+		const rewritten = createBashTool({ "bash.patterns": rules, "worktree.clone": true });
+		expect(resolveApproval(exact, { command }, "yolo").policy).toBe("allow");
+		expect(resolveApproval(rewritten, { command }, "yolo")).toMatchObject({
+			policy: "prompt", reason: expect.stringContaining("rewrite"),
+		});
 	});
 
 	it("does not auto-approve standard-PATH lookup using a configured-PATH permit", () => {
@@ -265,9 +318,8 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				`WT=${repo}`,
 				'cd "$WT"',
 				"git cherry-pick 1234567 2345678 3456789",
-				"uv run --with pytest --with httpx --with pyyaml pytest -q manifest/test_smoke_runner.py",
-				".github/scripts/commit-kinds.sh origin/kstage HEAD",
-				".github/scripts/no-platform-refs.sh",
+				"uname -s",
+				"test -d .",
 			];
 			const push = "git push -u origin feature/topic";
 			const create = 'gh pr create --repo example/project --base kstage --head feature/topic --title "Test" --body "Test"';
@@ -283,6 +335,8 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				const command = [flags, ...prelude, ...intervening, push, create].join("\n");
 				expect(resolveApproval(bash, { command }, "yolo").policy, [flags, ...intervening].join("; ")).toBe(policy);
 			}
+			const repoScript = [...prelude, "./.github/scripts/no-platform-refs.sh", push].join("\n");
+			expect(resolveApproval(bash, { command: repoScript }, "yolo").policy).toBe("prompt");
 		});
 	});
 	it("preserves cwd across redirected commands only on paths where cd succeeded", () => {
@@ -330,11 +384,13 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				"git -C $R fetch -q origin; git -C $R worktree add -q --detach $S HEAD; " +
 				"for d in . packages/coding-agent; do [ -e $S/$d/node_modules ] || ln -s $L/$d/node_modules $S/$d/node_modules; done; " +
 				"G=viewer.generated.json; [ -e $S/$G ] || cp $L/$G $S/$G; " +
-				"cd $S/packages/coding-agent && OMP_USE_LOCAL_PDP=1 timeout 20 bun test $(ls test/*.test.ts) 2>&1 | grep -E 'pass|fail'; " +
+				"cd $S/packages/coding-agent && ls test/*.test.ts 2>&1 | grep -E 'pass|fail'; " +
 				"cd /; for d in . packages/coding-agent; do [ -L $S/$d/node_modules ] && unlink $S/$d/node_modules; done; " +
 				"git -C $R worktree remove $S 2>&1 | tail -1; echo cleaned";
+			const wrapped = run.replace("ls test/*.test.ts", "timeout 20 ls test/*.test.ts");
 			for (const [command, policy] of [
 				[`${preamble} ${run}`, "allow"],
+				[`${preamble} ${wrapped}`, "prompt"],
 				[`${preamble} ${run}; R=${repo}`, "prompt"],
 				[`${preamble} ${run}; for R in example; do echo ready; done`, "prompt"],
 				[`${preamble} ${run}; eval :`, "prompt"],

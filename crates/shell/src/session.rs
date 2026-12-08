@@ -1249,6 +1249,33 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn approved_resolution_requires_a_binding_for_the_effective_path() {
+		let mut owner = session();
+		let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+		let programs = Arc::from([
+			("demo_program".into(), "/bin/echo".into()),
+			("\x1fpath:7:/scopeddemo_program".into(), "/bin/echo".into()),
+		]);
+		for (command, succeeded) in [
+			("PATH=/scoped demo_program recorded", true),
+			("PATH=/different demo_program recorded", false),
+			("demo_program recorded", true),
+			("/bin/echo recorded", false),
+		] {
+			let mut run = RunOptions::new(command);
+			run.approved_resolution = Some(ApprovedResolution { env: env.clone(), programs: Arc::clone(&programs) });
+			let result = capture(&mut owner, run).await;
+			if succeeded {
+				assert_eq!(result.outcome.status, 0, "{command}: {}", result.stderr);
+				assert_eq!(result.stdout, "recorded\n");
+			} else {
+				assert_ne!(result.outcome.status, 0, "{command}");
+				assert!(result.stdout.is_empty(), "{command}: {}", result.stdout);
+			}
+		}
+	}
+
+	#[tokio::test]
 	async fn approved_resolution_uses_the_bound_program_after_fork_adoption() {
 		let mut owner = session();
 		let base = owner.latest_image().get();

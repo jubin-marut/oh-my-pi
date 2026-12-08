@@ -77,8 +77,11 @@ impl Git {
 						self.stage = Some(match next {
 							Next::Exit(code) => Stage::Exit(code),
 							Next::Git { args, to_stderr } => {
-								let git = api.approved_program(bstr::BStr::new(b"git")).map(BString::from)
-									.or_else(|| git_path(&self.call, api.approved_path()));
+								let git = if api.approved_path().is_some() {
+									api.approved_program(bstr::BStr::new(b"git")).map(BString::from)
+								} else {
+									git_path(&self.call)
+								};
 								if let Some(git) = git {
 									let argv = std::iter::once(git).chain(args).collect();
 									let redirect = if to_stderr { " >&2" } else { "" };
@@ -220,8 +223,8 @@ fn args_of(args: &[String]) -> Vec<BString> {
 
 /// The git binary on the command's `PATH` (as an absolute path, so running
 /// it never resolves to the tool again).
-fn git_path(call: &ToolCall, approved_path: Option<&bstr::BStr>) -> Option<BString> {
-	let path = approved_path.or_else(|| call.env.get(b"PATH"))?;
+fn git_path(call: &ToolCall) -> Option<BString> {
+	let path = call.env.get(b"PATH")?;
 	let cwd = call.cwd.to_path_lossy();
 	let rules = if cfg!(windows) {
 		let pathext = call.env.get(b"PATHEXT").map(|v| v.to_os_str_lossy());

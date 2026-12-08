@@ -102,6 +102,8 @@ export interface BashExecutorOptions {
 	env?: Record<string, string>;
 	/** A command resolution bound by the approval pass, for the embedded shell only. */
 	approvedResolution?: ShellResolution;
+	/** The shell configuration captured with the approved launch, not a second settings lookup. */
+	approvedShellConfig?: ShellConfig;
 	/** Run through the configured user shell instead of the embedded shell parsing directly. */
 	useUserShell?: boolean;
 	/** Run supported user shells (zsh/fish) on a headless PTY; requires `useUserShell`. */
@@ -814,7 +816,7 @@ async function executeUserShellPty(run: {
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
 	const settings = await Settings.init();
-	const baseShellConfig = settings.getShellConfig();
+	const baseShellConfig = options?.approvedShellConfig ?? settings.getShellConfig();
 	const shellConfig =
 		options?.useUserShell === true ? resolveUserShellConfig(settings, baseShellConfig) : baseShellConfig;
 	const { shell, args, env: shellEnv, prefix } = shellConfig;
@@ -855,7 +857,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
 			callerTimeoutMs: options?.timeout,
 			direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
-			commandPrefix: prefix,
+			commandPrefix: options?.approvedResolution === undefined ? prefix : undefined,
 			approvedResolution: options?.approvedResolution !== undefined,
 		}),
 	]);
