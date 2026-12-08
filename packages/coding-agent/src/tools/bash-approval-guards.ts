@@ -114,6 +114,78 @@ function detectUnknownFromText(text: string, argvLength: number): number[] {
 	return unknown;
 }
 
+function gitGlobalOption(arg: string) {
+	if (arg === "-C") return "directory";
+	if (arg === "-c" || arg === "--config-env") return "config-operand";
+	if (arg.startsWith("--config-env=")) return "config-env";
+	if (/^--(?:git-dir|work-tree|namespace|super-prefix|attr-source|shallow-file)$/u.test(arg)) return "repo-operand";
+	if (/^--(?:git-dir|work-tree|namespace|super-prefix|attr-source)=/u.test(arg) || arg === "--bare") return "repo";
+	if (arg.startsWith("--exec-path=")) return "exec-path";
+	if (
+		/^(?:-[hv]|--help|--version|--exec-path|--html-path|--man-path|--info-path)$/u.test(arg) ||
+		arg.startsWith("--list-cmds=")
+	) return "terminal";
+	if (
+		/^(?:-[pP]|--no-pager|--paginate|--no-optional-locks|--no-advice|--no-lazy-fetch|--literal-pathspecs|--no-literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-replace-objects)$/u.test(arg)
+	) return "flag";
+	return arg.startsWith("-") ? "unknown" : "subcommand";
+}
+
+/** The first literal command word after Git's global options; unknown prefixes aren't proof. */
+export function gitApprovalSubcommand(argv: readonly string[], simple?: ApprovalSimpleCommand): string | undefined {
+	if (path.basename(argv[0] ?? "") !== "git") return undefined;
+	const unknown = simple ? (simple.unknownWordIndices ?? detectUnknownArgvIndices(simple)) : [];
+	if (unknown.includes(0)) return undefined;
+	for (let i = 1; i < argv.length; i++) {
+		if (unknown.includes(i)) return undefined;
+		const arg = argv[i]!;
+		switch (gitGlobalOption(arg)) {
+			case "directory":
+			case "config-operand":
+			case "repo-operand":
+				if (++i >= argv.length || unknown.includes(i)) return undefined;
+				break;
+			case "terminal":
+				return "";
+			case "subcommand":
+				return arg;
+			case "unknown":
+				return undefined;
+		}
+	}
+	return "";
+}
+
+/** Literal subcommand selected by a glob; global-only and free-text patterns have no selector. */
+export function gitApprovalPatternSubcommand(pattern: string): string | undefined {
+	const tokens = lexShellCommand(pattern);
+	// An explicit compound glob is deliberately keyed to shell text, not one argv.
+	if (tokens.some(token => token.kind === "separator" && token.raw !== " ")) return undefined;
+	const words = tokens.flatMap(token => token.kind === "word" ? [token.value] : []);
+	let i = 0;
+	while (isShellEnvironmentAssignment(words[i] ?? "")) i++;
+	if (path.basename(words[i] ?? "") !== "git") return undefined;
+	for (i++; i < words.length; i++) {
+		const arg = words[i]!;
+		if (arg === "-*" || arg === "*") continue;
+		switch (gitGlobalOption(arg)) {
+			case "directory":
+			case "config-operand":
+			case "repo-operand":
+				if (++i >= words.length) return undefined;
+				break;
+			case "subcommand": {
+				const sub = arg.split("*", 1)[0]!;
+				return /^[a-z][a-z0-9-]*$/u.test(sub) ? sub : undefined;
+			}
+			case "terminal":
+			case "unknown":
+				return undefined;
+		}
+	}
+	return undefined;
+}
+
 function normalizeGitApprovalArgv(
 	argv: readonly string[],
 	unknown: readonly number[],
@@ -155,53 +227,49 @@ function normalizeGitApprovalArgv(
 	let i = start + 1;
 	for (; i < argv.length; i++) {
 		const arg = argv[i]!;
-		if (
-			/^(?:-[hv]|--help|--version|--exec-path|--html-path|--man-path|--info-path)$/u.test(arg) ||
-			arg.startsWith("--list-cmds=")
-		) {
-			if (i + 1 < argv.length) return undefined;
-			return result(argv.slice(i));
-		}
-		if (arg === "-C") {
-			const value = argv[++i];
-			if (value === undefined) return undefined;
-			location = unknown.includes(i)
-				? { ...location, directory: undefined, uncertain: true }
-				: advanceApprovalDirectory(
-						path.isAbsolute(value) ? { directory: undefined, sawSymlink: false, uncertain: false } : location,
-						value,
-					);
-		} else if (arg === "-c" || arg === "--config-env" || arg.startsWith("--config-env=")) {
-			if (arg === "-c" || arg === "--config-env") {
+		switch (gitGlobalOption(arg)) {
+			case "terminal":
+				return i + 1 < argv.length ? undefined : result(argv.slice(i));
+			case "directory": {
 				const value = argv[++i];
 				if (value === undefined) return undefined;
-				if (!(arg === "-c" && value === "core.fsmonitor=false" && !unknown.includes(i))) {
-					configOverride = true;
-				}
+				location = unknown.includes(i)
+					? { ...location, directory: undefined, uncertain: true }
+					: advanceApprovalDirectory(
+							path.isAbsolute(value) ? { directory: undefined, sawSymlink: false, uncertain: false } : location,
+							value,
+						);
+				continue;
+			}
+			case "config-operand": {
+				const value = argv[++i];
+				if (value === undefined) return undefined;
+				if (!(arg === "-c" && value === "core.fsmonitor=false" && !unknown.includes(i))) configOverride = true;
 				configArgv.push(arg, value);
-			} else {
+				continue;
+			}
+			case "config-env":
 				configOverride = true;
 				configArgv.push("--config-env", arg.slice(13));
-			}
-		} else if (/^--(?:git-dir|work-tree|namespace|super-prefix|attr-source|shallow-file)$/u.test(arg)) {
-			if (argv[++i] === undefined) return undefined;
-			repositoryOverride = true;
-		} else if (/^--(?:git-dir|work-tree|namespace|super-prefix|attr-source)=/u.test(arg)) {
-			repositoryOverride = true;
-		} else if (arg.startsWith("--exec-path=")) {
-			configOverride = true;
-			repositoryOverride = true;
-			configArgv.push(arg);
-		} else if (arg === "--bare") {
-			repositoryOverride = true;
-		} else if (
-			/^(?:-[pP]|--no-pager|--paginate|--no-optional-locks|--no-advice|--no-lazy-fetch|--literal-pathspecs|--no-literal-pathspecs|--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|--no-replace-objects)$/u.test(
-				arg,
-			)
-		) {
-			continue;
-		} else if (arg.startsWith("-")) return undefined;
-		else break;
+				continue;
+			case "repo-operand":
+				if (argv[++i] === undefined) return undefined;
+				repositoryOverride = true;
+				continue;
+			case "repo":
+				repositoryOverride = true;
+				continue;
+			case "exec-path":
+				configOverride = true;
+				repositoryOverride = true;
+				configArgv.push(arg);
+				continue;
+			case "flag":
+				continue;
+			case "unknown":
+				return undefined;
+		}
+		break;
 	}
 	if (unknown.includes(i)) return undefined;
 	return result(argv.slice(i));

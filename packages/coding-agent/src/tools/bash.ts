@@ -99,7 +99,12 @@ import {
 	shellCommandPayload,
 	unwrapLauncherIndex,
 } from "./bash-approval-policy";
-import { extractCommandUnits, stripHeredocBodies } from "./bash-approval-guards";
+import {
+	extractCommandUnits,
+	gitApprovalPatternSubcommand,
+	gitApprovalSubcommand,
+	stripHeredocBodies,
+} from "./bash-approval-guards";
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
@@ -446,6 +451,100 @@ function commandMatchesBashApprovalPattern(command: string, pattern: string): bo
 	return bashApprovalPatternMatches(pattern, normalizedCommand);
 }
 
+type ApprovalPatternMatcher = (command: string, pattern: string) => boolean;
+
+function scopedBashApprovalPatternMatcher(
+	command: string,
+	analysis: BashApprovalAnalysis | null,
+	dialect: "bash" | "zsh" | null,
+): ApprovalPatternMatcher {
+	if (!analysis?.valid || analysis.restrictionIncomplete) return commandMatchesBashApprovalPattern;
+	let subcommands: Map<string, string | undefined> | undefined;
+	let selectors: Map<string, string | undefined> | undefined;
+	return (text, pattern) => {
+		const normalized = normalizeBashApprovalPattern(text);
+		if (!normalized || !bashApprovalPatternMatches(pattern, normalized)) return false;
+		selectors ??= new Map();
+		if (!selectors.has(pattern)) selectors.set(pattern, gitApprovalPatternSubcommand(pattern));
+		const selector = selectors.get(pattern);
+		if (!selector) return true;
+		if (!subcommands) {
+			subcommands = new Map();
+			const add = (text: string, subcommand: string | undefined) => {
+				const key = normalizeBashApprovalPattern(text);
+				if (!subcommands!.has(key)) subcommands!.set(key, subcommand);
+				else if (subcommands!.get(key) !== subcommand) subcommands!.set(key, undefined);
+			};
+			const addSimple = (simple: ApprovalSimpleCommand, text: string) => {
+				const subcommand = gitApprovalSubcommand(simple.argv, simple);
+				add(text, subcommand);
+				add(simple.text, subcommand);
+				add(simple.withoutAssignsText, subcommand);
+				// The native restriction projection decodes words and drops empty ones.
+				add(simple.argv.filter(Boolean).join(" "), subcommand);
+			};
+			const addAnalysis = (text: string, parsed: BashApprovalAnalysis): boolean => {
+				if (parsed.single) {
+					addSimple(parsed.single, text);
+					return true;
+				}
+				// Native exposes static argv for pipeline stages and redirected commands as
+				// AND clauses. A no-op suffix puts a standalone pipeline in that view.
+				const clauses =
+					parsed.andChain ??
+					(!parsed.hasComment
+						? analyzeBashApproval(`${text} && :`, dialect ?? undefined).andChain?.slice(0, -1)
+						: undefined);
+				if (!clauses?.length) return false;
+				for (const clause of clauses) {
+					if (clause.simple) {
+						addSimple(clause.simple, clause.text);
+						continue;
+					}
+					for (const argv of clause.stageCommands) {
+						const subcommand = gitApprovalSubcommand(argv);
+						add(argv.filter(Boolean).join(" "), subcommand);
+						if (clause.stageCommands.length === 1 && clause.restrictionSegments[0] === clause.text) {
+							add(clause.text, subcommand);
+						}
+					}
+					if (clause.stageCommands.length > 1) add(clause.text, "");
+				}
+				if (clauses.length > 1) add(text, "");
+				return clauses.every(clause => clause.simple || clause.stageCommands.length > 0);
+			};
+			if (!addAnalysis(command, analysis) && dialect) {
+				const parts: { text: string; analysis: BashApprovalAnalysis }[] = [];
+				let part = "";
+				const flush = () => {
+					if (part.trim()) parts.push({ text: part, analysis: analyzeBashApproval(part, dialect) });
+					part = "";
+				};
+				for (const token of lexShellCommand(command)) {
+					if (token.kind === "separator" && /^[\s;]+$/u.test(token.raw) && /[;\n]/u.test(token.raw)) flush();
+					else part += token.raw;
+				}
+				flush();
+				const projected = parts.flatMap(part => part.analysis.restrictionSegments);
+				// A lexical split is only a hint. The native parses must account for the
+				// original command's full restriction projection in order.
+				if (
+					parts.length > 1 &&
+					parts.every(part => part.analysis.valid && !part.analysis.restrictionIncomplete) &&
+					projected.length === analysis.restrictionSegments.length &&
+					projected.every((segment, i) => segment === analysis.restrictionSegments[i])
+				) {
+					if (parts.map(part => addAnalysis(part.text, part.analysis)).every(Boolean)) add(command, "");
+				}
+			}
+		}
+		const subcommand = subcommands.get(normalized);
+		// Unresolved argv is not evidence that an existing restriction can be discarded.
+		return subcommand === undefined || subcommand === selector ||
+			(selector.endsWith("-") && subcommand.startsWith(selector));
+	};
+}
+
 // Names match exactly: a wildcard such as `CARGO_*` would also admit
 // execution-redirecting variables (`CARGO_BUILD_RUSTC_WRAPPER`, `*_RUNNER`).
 function stripAllowedLeadingEnvAssignments(command: string, allowedEnvNames: readonly string[]): string | undefined {
@@ -478,11 +577,9 @@ function commandSegmentMatchesBashApprovalPattern(
 	command: string,
 	pattern: string,
 	restrictionSegments: readonly string[],
+	matches: ApprovalPatternMatcher = commandMatchesBashApprovalPattern,
 ): boolean {
-	const normalizedCommand = normalizeBashApprovalPattern(command);
-	if (normalizedCommand.length === 0) return false;
-	if (bashApprovalPatternMatches(pattern, normalizedCommand)) return true;
-	return restrictionSegments.some(segment => bashApprovalPatternMatches(pattern, segment));
+	return matches(command, pattern) || restrictionSegments.some(segment => matches(segment, pattern));
 }
 
 function isSimpleAllowEligible(
@@ -514,6 +611,7 @@ function simpleCommandAllowsRule(
 	simple: ApprovalSimpleCommand | undefined,
 	rule: BashApprovalPatternRule,
 	allowedEnvVars: readonly string[],
+	matches: ApprovalPatternMatcher = commandMatchesBashApprovalPattern,
 ): boolean {
 	if (!simple) {
 		const trimmedCommand = command.trimStart();
@@ -521,40 +619,41 @@ function simpleCommandAllowsRule(
 			withoutLeadingEnvironmentAssignments(trimmedCommand) !== null || isShellEnvironmentAssignment(trimmedCommand);
 		if (
 			(!hasLeadingEnv || isShellEnvironmentAssignment(rule.match)) &&
-			commandMatchesBashApprovalPattern(command, rule.match)
+			matches(command, rule.match)
 		) {
 			return true;
 		}
 		if (!hasLeadingEnv) return false;
 		const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
 		const stripped = stripAllowedLeadingEnvAssignments(trimmedCommand, effectiveEnv);
-		return stripped !== undefined && commandMatchesBashApprovalPattern(stripped, rule.match);
+		return stripped !== undefined && matches(stripped, rule.match);
 	}
 	const hasLeadingEnv = simple.assignNames.length > 0;
 	if (
 		(!hasLeadingEnv || isShellEnvironmentAssignment(rule.match)) &&
-		commandMatchesBashApprovalPattern(simple.text, rule.match)
+		matches(simple.text, rule.match)
 	) {
 		return true;
 	}
 	if (!hasLeadingEnv) return false;
 	const effectiveEnv = rule.env ? [...rule.env, ...allowedEnvVars] : allowedEnvVars;
 	const allAssignsAllowed = simple.assignNames.every(name => effectiveEnv.includes(name));
-	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule.match);
+	return allAssignsAllowed && matches(simple.withoutAssignsText, rule.match);
 }
 
 function findNonCompoundBashRestrictionRule(
 	command: string,
 	rules: readonly BashApprovalPatternRule[],
 	segments: readonly string[],
+	matches: ApprovalPatternMatcher,
 ): BashApprovalPatternRule | undefined {
 	let promptRule: BashApprovalPatternRule | undefined;
 	for (const rule of rules) {
 		if (
 			rule.approval !== "allow" &&
 			(rule.approval === "deny" || segments.length <= 1 || /&&|\|\||;|\|/u.test(rule.match)) &&
-			commandMatchesBashApprovalPattern(command, rule.match) &&
-			!segments.some(segment => commandMatchesBashApprovalPattern(segment, rule.match))
+			matches(command, rule.match) &&
+			!segments.some(segment => matches(segment, rule.match))
 		) {
 			if (rule.approval === "deny") return rule;
 			promptRule ??= rule;
@@ -562,7 +661,7 @@ function findNonCompoundBashRestrictionRule(
 	}
 	for (const segment of segments) {
 		const segmentRule = rules.find(
-			rule => rule.approval !== "allow" && commandMatchesBashApprovalPattern(segment, rule.match),
+			rule => rule.approval !== "allow" && matches(segment, rule.match),
 		);
 		if (segmentRule?.approval === "deny") return segmentRule;
 		if (segmentRule?.approval === "prompt") promptRule ??= segmentRule;
@@ -660,11 +759,12 @@ function matchAllowOrRestrictionRule(
 	restrictionSegments: readonly string[],
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
+	matches: ApprovalPatternMatcher,
 ): MatchedBashRule | undefined {
 	const match = rules.find(rule =>
 		rule.approval === "allow"
-			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars)
-			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments),
+			? simpleCommandAllowsRule(command, simple, rule, allowedEnvVars, matches)
+			: commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments, matches),
 	);
 	if (match?.approval !== "allow") return match;
 	const executable = simple
@@ -684,6 +784,7 @@ function resolveClauseRule(
 	literalEligible: boolean,
 	restrictionSegments: readonly string[],
 	policy: BashPatternPolicy,
+	matches: ApprovalPatternMatcher,
 ): MatchedBashRule | undefined {
 	return literalEligible
 		? matchAllowOrRestrictionRule(
@@ -692,8 +793,9 @@ function resolveClauseRule(
 				restrictionSegments,
 				policy.rules,
 				policy.allowedEnvVars,
+				matches,
 			)
-		: findNonCompoundBashRestrictionRule(clause.text, policy.rules, restrictionSegments);
+		: findNonCompoundBashRestrictionRule(clause.text, policy.rules, restrictionSegments, matches);
 }
 
 function findBashApprovalPatternRule(
@@ -702,6 +804,7 @@ function findBashApprovalPatternRule(
 	extraRestrictionSegments: readonly string[],
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
+	matches: ApprovalPatternMatcher,
 ): MatchedBashRule | undefined {
 	const baseSegments = analysis?.valid
 		? restrictionSegmentsFor(command, analysis.restrictionSegments, analysis.restrictionIncomplete)
@@ -713,7 +816,7 @@ function findBashApprovalPatternRule(
 		extraRestrictionSegments.length === 0 &&
 		(analysis ? isSimpleAllowEligible(simple, analysis.hasComment) : isNonPosixAllowEligible(command));
 	if (!allowEligible) {
-		const restriction = findNonCompoundBashRestrictionRule(command, rules, restrictionSegments);
+		const restriction = findNonCompoundBashRestrictionRule(command, rules, restrictionSegments, matches);
 		if (
 			!restriction &&
 			extraRestrictionSegments.length === 0 &&
@@ -722,11 +825,11 @@ function findBashApprovalPatternRule(
 			!simple.expansionFree &&
 			REMOVAL_COMMAND.test(simple.argv[0] ?? "")
 		) {
-			return matchAllowOrRestrictionRule(command, simple, restrictionSegments, rules, allowedEnvVars);
+			return matchAllowOrRestrictionRule(command, simple, restrictionSegments, rules, allowedEnvVars, matches);
 		}
 		return restriction;
 	}
-	return matchAllowOrRestrictionRule(command, simple, restrictionSegments, rules, allowedEnvVars);
+	return matchAllowOrRestrictionRule(command, simple, restrictionSegments, rules, allowedEnvVars, matches);
 }
 
 type BashPatternDecision =
@@ -748,15 +851,16 @@ function resolveBashPatternDecision(
 	compoundClauses: readonly (ApprovalAndClause & { simple: ApprovalSimpleCommand })[] | null,
 	patternRules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
+	matches: ApprovalPatternMatcher,
 ): BashPatternDecision {
 	if (compoundClauses) {
 		let promptRule: MatchedBashRule | undefined;
 		for (const rule of patternRules) {
 			if (
 				rule.approval !== "allow" &&
-				commandMatchesBashApprovalPattern(command, rule.match) &&
+				matches(command, rule.match) &&
 				!compoundClauses.some(clause =>
-					commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clause.restrictionSegments),
+					commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clause.restrictionSegments, matches),
 				)
 			) {
 				if (rule.approval === "deny") return { kind: "deny", rule };
@@ -771,6 +875,7 @@ function resolveBashPatternDecision(
 				clause.restrictionSegments,
 				patternRules,
 				allowedEnvVars,
+				matches,
 			);
 			if (segmentRule?.approval === "deny") return { kind: "deny", rule: segmentRule };
 			if (segmentRule?.approval === "prompt" && (!promptRule || segmentRule.operandPrompt)) promptRule = segmentRule;
@@ -785,6 +890,7 @@ function resolveBashPatternDecision(
 		extraRestrictionSegments,
 		patternRules,
 		allowedEnvVars,
+		matches,
 	);
 	if (patternRule?.approval === "deny") return { kind: "deny", rule: patternRule };
 	if (patternRule?.approval === "prompt") return { kind: "prompt", rule: patternRule };
@@ -1231,6 +1337,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			compoundSegments && analysis?.andChain
 				? (analysis.andChain as (ApprovalAndClause & { simple: ApprovalSimpleCommand })[])
 				: null;
+		const matches = scopedBashApprovalPatternMatcher(command, analysis, dialect);
 		const decision = resolveBashPatternDecision(
 			command,
 			analysis,
@@ -1238,6 +1345,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			compoundClauses,
 			policy.rules,
 			policy.allowedEnvVars,
+			matches,
 		);
 		// Project layers may tighten the operator's `bash.patterns`, never loosen
 		// them: an operator deny or prompt still applies under a project allow.
@@ -1251,6 +1359,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						compoundClauses,
 						authority.rules,
 						authority.allowedEnvVars,
+						matches,
 					);
 		const denied =
 			authorityDecision.kind === "deny" ? authorityDecision : decision.kind === "deny" ? decision : undefined;
@@ -1306,7 +1415,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const matchedDeny = allRules.find(
 				rule =>
 					rule.approval === "deny" &&
-					commandSegmentMatchesBashApprovalPattern(command, rule.match, allRestrictionSegments),
+					commandSegmentMatchesBashApprovalPattern(command, rule.match, allRestrictionSegments, matches),
 			);
 			if (matchedDeny) {
 				return {
@@ -1372,6 +1481,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const analysis = analyzeBashApproval(command, dialect);
 		if (!analysis.valid || analysis.hasControlChars || analysis.hasComment || !analysis.andChain) return null;
 		const clauses = analysis.andChain;
+		const matches = scopedBashApprovalPatternMatcher(command, analysis, dialect);
 		const { session: policy, authority } = this.#patternPolicies();
 		const clauseRestrictions = clauses.map(clause =>
 			restrictionSegmentsFor(clause.text, clause.restrictionSegments, analysis.restrictionIncomplete),
@@ -1381,9 +1491,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			for (const rule of rules) {
 				if (
 					rule.approval !== "allow" &&
-					commandMatchesBashApprovalPattern(command, rule.match) &&
+					matches(command, rule.match) &&
 					!clauses.some((clause, idx) =>
-						commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clauseRestrictions[idx]!),
+						commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clauseRestrictions[idx]!, matches),
 					)
 				) {
 					return null;
@@ -1398,11 +1508,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const clause = clauses[i]!;
 			const literalEligible = clauseEligibility[i]!;
 			const mutatesShellState = clauseMutatesShellState(clause, literalEligible);
-			const segmentRule = resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, policy);
+			const segmentRule = resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, policy, matches);
 			const authorityRule =
 				authority === policy
 					? segmentRule
-					: resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, authority);
+					: resolveClauseRule(clause, literalEligible, clauseRestrictions[i]!, authority, matches);
 			const promptRule =
 				authorityRule?.approval === "prompt"
 					? authorityRule

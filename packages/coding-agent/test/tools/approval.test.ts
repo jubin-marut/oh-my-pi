@@ -640,6 +640,55 @@ describe("bash.patterns", () => {
 		expect(bashApproval("git status", patterns(["*", "allow"], ["git *", "deny"]))).toEqual(ALLOW);
 	});
 
+	it("matches Git globs against the parsed subcommand before choosing a verdict", () => {
+		const bash = createBashTool(
+			compound(
+				["git -c *", "prompt"],
+				["git -* push *", "prompt"],
+				["git -C * config", "prompt"],
+				["git -C * config *", "prompt"],
+				["git -* fetch*--force*", "deny"],
+				["git -C * stash *", "allow"],
+				["git -* ls-tree *", "allow"],
+				["git -* log *", "allow"],
+				["true", "allow"],
+			),
+		);
+		const resolve = (command: string) => resolveApproval(bash, { command }, "yolo");
+
+		for (const command of [
+			"git -C r stash push -m m -- f",
+			"git -C r ls-tree HEAD nix config",
+			"git -C r log --grep push --all",
+			"git --git-dir r/.git --no-pager log --grep 'fetch --force'",
+			'git -C "path with spaces" stash push -m m -- f && true',
+		]) {
+			expect(resolve(command), command).toMatchObject({ policy: "allow", source: "tool" });
+		}
+		for (const command of [
+			"git -C r stash push -m m -- f | cat",
+			"true; git -C r stash push -m m -- f",
+			"git -C r stash push -m m -- f > output",
+		]) {
+			expect(resolve(command), command).toMatchObject({ policy: "allow" });
+		}
+		expect(resolve("git -C r push origin main").reason).toContain("git -* push *");
+		expect(resolve("git -C r config user.name x").reason).toContain("git -C * config *");
+		expect(resolve("git -c core.editor=true push origin feat").reason).toContain("git -c *");
+		expect(resolve("git --no-pager fetch --force").policy).toBe("deny");
+		expect(resolve("git -C r \"$subcommand\" push -m m").reason).toContain("git -* push *");
+		expect(resolve("true && git -C r push origin main").reason).toContain("git -* push *");
+		expect(resolve('git -C r log --grep "$(git -C r push origin main)"').reason).toContain("git -* push *");
+	});
+
+	it("does not let a Git glob for a different subcommand shadow a later restriction", () => {
+		const bash = createBashTool(patterns(["git -C * worktree remove *", "allow"], ["git -C * stash *", "prompt"]));
+		expect(resolveApproval(bash, { command: "git -C r stash drop worktree remove x" }, "yolo")).toMatchObject({
+			policy: "prompt",
+			reason: expect.stringContaining("git -C * stash *"),
+		});
+	});
+
 	it("honors bash pattern rules in yolo mode, but denies critical patterns over prompts", () => {
 		const bash = createBashTool(patterns(["echo *", "prompt"], ["git *", "allow"], ["*git*push*", "prompt"]));
 		expect(resolveApproval(bash, { command: "echo hello" }, "yolo")).toMatchObject({
