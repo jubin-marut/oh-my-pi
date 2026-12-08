@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
 import { createSurface, type Surface, type SurfaceTemplate, settle } from "@oh-my-pi/pi-tui/surface";
 import { TermBackend, type TermBackendOptions } from "@oh-my-pi/pi-tui/term/backend";
 import { defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
@@ -37,6 +38,35 @@ function mount(template: () => SurfaceTemplate, { rows, ...options }: MountOptio
 	};
 	return { driver, surface, backend, render };
 }
+
+it("drops a bracketed paste while the focused editor is detached", () => {
+	const visible = signal(true);
+	const text = signal("draft");
+	const caret = signal(5);
+	const { driver, surface, render } = mount(() => {
+		const editor = (
+			<editor
+				text={text}
+				cursor={caret}
+				onEdit={edit => {
+					text.update(value => value.slice(0, edit.from) + edit.text + value.slice(edit.to));
+					caret.set(edit.cursor);
+				}}
+			/>
+		);
+		return { dock: () => (visible() ? editor : null) };
+	});
+	surface.focus(surface.dock()[0]!);
+	render();
+
+	visible.set(false);
+	for (const event of decodeInput("\x1b[200~discard this\x1b[201~")) driver.input!(event);
+	expect(text()).toBe("draft");
+
+	visible.set(true);
+	for (const event of decodeInput("\x1b[200~\nkeep this\x1b[201~")) driver.input!(event);
+	expect(text()).toBe("draft\nkeep this");
+});
 
 const IMAGE = anchoredRows("\x1b]1337;File=inline=1;width=2;height=3:AA==\x07", 3);
 const R = RESERVED_ROW;

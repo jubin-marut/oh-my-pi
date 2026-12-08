@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Pasting during an editor-area transition, including while `/live` hides the editor, no longer crashes the terminal UI or changes the hidden draft.
+
 ## [19.4.2] - 2026-12-03
 
 ### Breaking Changes
