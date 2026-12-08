@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
 import {
+	evaluateGithubPrBashGuard,
 	evaluateSemanticBashGuards,
 	extractCommandUnits,
 	type SemanticBashGuardInput,
@@ -30,7 +31,6 @@ export interface AuthzenAction {
 		argv?: readonly string[];
 		baseKind: SemanticBashGuardInput["baseKind"];
 		basePromptMatch?: string;
-		baseAllowMatch?: string;
 	};
 }
 
@@ -85,7 +85,6 @@ export function buildBashAuthzenRequest(input: SemanticBashGuardInput): AuthzenR
 				argv: input.analysis?.valid && input.analysis.single ? input.analysis.single.argv : undefined,
 				baseKind: input.baseKind,
 				basePromptMatch: input.basePromptMatch,
-				baseAllowMatch: input.baseAllowMatch,
 			},
 		},
 		context: {
@@ -103,8 +102,12 @@ export function localSemanticBashPdpEvaluator(
 	request: AuthzenRequest,
 	runtime: SemanticBashGuardInput,
 ): AuthzenResponse {
+	const role = request.subject.type === "durable_role" ? request.subject.id : undefined;
+	return semanticResponse(request, evaluateSemanticBashGuards(runtime, role));
+}
+
+function semanticResponse(request: AuthzenRequest, result: SemanticBashGuardResult): AuthzenResponse {
 	const inputDigest = canonicalDigest(request);
-	const result = evaluateSemanticBashGuards(runtime);
 	if (result.kind === "deny") {
 		return {
 			decision: false,
@@ -306,27 +309,34 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 			{ directory: runtime.cwd, sawSymlink: false, uncertain: false },
 			runtime,
 		);
-		if (units.length <= 1) return evaluateRequest(request);
-		let strictest: AuthzenResponse | undefined;
-		const rank = (response: AuthzenResponse): number =>
-			response.context.disposition === "deny" ? 2 :
-			response.decision && response.context.disposition === "allow" ? 0 : 1;
-		for (const unit of units) {
-			const response = evaluateRequest({
-				...request,
-				action: {
-					...request.action,
-					properties: {
-						...request.action.properties,
-						command: unit.text,
-						cwd: unit.directory.directory,
-						argv: unit.unknown.length === 0 ? unit.argv : undefined,
+		let response = units.length <= 1 ? evaluateRequest(request) : undefined;
+		if (units.length > 1) {
+			const rank = (result: AuthzenResponse): number =>
+				result.context.disposition === "deny" ? 2 :
+				result.decision && result.context.disposition === "allow" ? 0 : 1;
+			for (const unit of units) {
+				const result = evaluateRequest({
+					...request,
+					action: {
+						...request.action,
+						properties: {
+							...request.action.properties,
+							command: unit.text,
+							cwd: unit.directory.directory,
+							argv: unit.unknown.length === 0 ? unit.argv : undefined,
+						},
 					},
-				},
-			});
-			if (!strictest || rank(response) > rank(strictest)) strictest = response;
-			if (rank(response) === 2) break;
+				});
+				if (!response || rank(result) > rank(response)) response = result;
+				if (rank(result) === 2) break;
+			}
 		}
-		return strictest!;
+		const cedar = response!;
+		if (cedar.context.disposition === "deny") return cedar;
+		const role = cedar.decision && cedar.context.disposition === "allow" && request.subject.type === "durable_role"
+			? request.subject.id
+			: undefined;
+		const localPr = evaluateGithubPrBashGuard(runtime, role, units);
+		return localPr.kind === "prompt" || localPr.kind === "deny" ? semanticResponse(request, localPr) : cedar;
 	};
 }

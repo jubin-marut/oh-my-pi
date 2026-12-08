@@ -1,4 +1,8 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import type { BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
+import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 
 const MUTATION_REASON = "GitHub mutation requires approval";
 const AMBIGUOUS_REASON = "Ambiguous GitHub mutation options require approval";
@@ -37,14 +41,18 @@ const API_SHORT_OPTIONS: Record<string, string> = {
 };
 
 /** Defensive only: undefined means no additional restriction, never permission. */
-export function githubMutationApproval(argv: readonly string[], unknown: readonly number[]): string | undefined {
+export function githubMutationApproval(
+	argv: readonly string[],
+	unknown: readonly number[],
+	prOnly = false,
+): string | undefined {
 	const dynamic = unknown.length ? new Set(unknown) : NO_DYNAMIC_ARGS;
 	let start = 0;
 	// Only unwrap grammars whose literal payload boundary is known. Unmodeled
 	// wrappers remain subject to the caller's existing wrapper policy.
 	while (start < argv.length && !dynamic.has(start)) {
 		const executable = path.basename(argv[start]!);
-		if (executable === "gh") return inspectGh(argv, dynamic, start + 1);
+		if (executable === "gh") return inspectGh(argv, dynamic, start + 1, prOnly);
 		if (executable === "ghx") {
 			if (
 				argv[start + 1] !== "run" ||
@@ -55,7 +63,7 @@ export function githubMutationApproval(argv: readonly string[], unknown: readonl
 			)
 				return undefined;
 			// ghx prepends gh; the word after -- is a gh subcommand.
-			return inspectGh(argv, dynamic, start + 4);
+			return inspectGh(argv, dynamic, start + 4, prOnly);
 		}
 		let next = start + 1;
 		if (executable === "command") {
@@ -82,7 +90,12 @@ export function githubMutationApproval(argv: readonly string[], unknown: readonl
 	return undefined;
 }
 
-function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start: number): string | undefined {
+function inspectGh(
+	argv: readonly string[],
+	dynamic: ReadonlySet<number>,
+	start: number,
+	prOnly: boolean,
+): string | undefined {
 	let index = start;
 	// gh's persistent repository flag may precede the subcommand. Do not scan
 	// arbitrary words for "api" or "merge": flag values and read siblings are data.
@@ -99,7 +112,7 @@ function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start:
 		else break;
 	}
 	if (dynamic.has(index)) return undefined;
-	if (argv[index] === "api") return inspectApi(argv, dynamic, index + 1);
+	if (!prOnly && argv[index] === "api") return inspectApi(argv, dynamic, index + 1);
 	if (argv[index] !== "pr") return undefined;
 	index++;
 	while (index < argv.length && !dynamic.has(index)) {
@@ -116,13 +129,175 @@ function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start:
 	}
 	if (dynamic.has(index)) return AMBIGUOUS_REASON;
 	if (argv[index]?.startsWith("-") && argv[index] !== "--help" && argv[index] !== "-h") return AMBIGUOUS_REASON;
-	if (argv[index] !== "merge") return undefined;
-	for (let j = index + 1; j < argv.length; j++) {
-		if (dynamic.has(j)) continue;
-		if (argv[j] === "--") break;
-		if (argv[j] === "--help" || argv[j] === "-h") return undefined;
+	if (argv[index] !== "merge" && argv[index] !== "ready") return undefined;
+	const next = argv[index + 1];
+	if (argv.length === index + 2 && !dynamic.has(index + 1) && (next === "--help" || next === "-h")) {
+		return undefined;
 	}
 	return MUTATION_REASON;
+}
+
+const GITHUB_SHA = /^[a-f0-9]{40}$/iu;
+const WORK_REPO = /^jubin-marut\/([\w.-]+)$/u;
+const PROD_BASE = /^(?:prod(?:uction)?|release)(?:\/|$)/iu;
+const PROTECTED_PATH = /(?:^|\/)(?:deploy(?:ment)?s?|terraform|[^/]*prod[^/]*|\.github\/(?:workflows|actions))(?:\/|$)/iu;
+const MAX_PR_FILES = 100;
+
+interface PullRef {
+	sha: string;
+	ref: string;
+	repo: string;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+}
+
+function pullRef(value: unknown): PullRef | undefined {
+	const ref = record(value);
+	const repo = record(ref?.repo)?.full_name;
+	if (typeof ref?.sha !== "string" || !GITHUB_SHA.test(ref.sha) || typeof ref.ref !== "string" || !ref.ref) {
+		return undefined;
+	}
+	if (typeof repo !== "string") return undefined;
+	return { sha: ref.sha.toLowerCase(), ref: ref.ref, repo: repo.toLowerCase() };
+}
+
+function changedPaths(files: unknown, expected: number): Set<string> | undefined {
+	if (!Array.isArray(files) || files.length !== expected) return undefined;
+	const paths = new Set<string>();
+	for (const file of files) {
+		const item = record(file);
+		const name = item?.filename;
+		const oldName = item?.previous_filename;
+		if (typeof name !== "string" || !name || PROTECTED_PATH.test(name)) return undefined;
+		if (oldName !== undefined || item?.status === "renamed") {
+			if (typeof oldName !== "string" || !oldName || PROTECTED_PATH.test(oldName)) return undefined;
+		}
+		paths.add(JSON.stringify([name, oldName]));
+	}
+	return paths.size === expected ? paths : undefined;
+}
+
+function lookupLauncher(executable: string, searchPath: string | undefined, cwd: string | undefined): string | undefined {
+	const candidate = Bun.which(executable, { PATH: searchPath, cwd });
+	if (!candidate) return undefined;
+	const resolved = fs.realpathSync(candidate);
+	// The work account launcher is installed beside the durable PDP, outside PATH's system anchors.
+	if (executable === "ghx" && resolved === path.join(os.homedir(), ".local/share/agent-runtime/work/bin/ghx")) {
+		return resolved;
+	}
+	// The work CLI is also installed as ~/.local/bin/gh -> the Nix profile.
+	if (candidate === path.join(os.homedir(), ".local/bin/gh")) {
+		return resolveTrustedApprovalExecutable(resolved);
+	}
+	return resolveTrustedApprovalExecutable(candidate) && resolveTrustedApprovalExecutable(resolved);
+}
+
+/** Only the exact, head-pinned command can turn a PR mutation prompt into an allow. */
+export function isVerifiedInboxMerge(
+	role: string | undefined,
+	analysis: BashApprovalAnalysis | null,
+	options: { cwd?: string; searchPath?: string; githubHost?: string },
+): boolean {
+	const simple = analysis?.single;
+	if (
+		role !== "inbox" ||
+		!analysis?.valid ||
+		analysis.hasComment ||
+		analysis.hasControlChars ||
+		analysis.restrictionIncomplete ||
+		!simple?.strictlyLiteral ||
+		simple.assignNames.length !== 0 ||
+		(options.githubHost && options.githubHost !== "github.com")
+	) return false;
+
+	const argv = simple.argv;
+	const work = argv[0] === "ghx" && argv[1] === "run" && argv[2] === "work" && argv[3] === "--";
+	if (!work && argv[0] !== "gh") return false;
+	const offset = work ? 4 : 1;
+	if (
+		argv.length !== offset + 8 ||
+		argv[offset] !== "pr" ||
+		argv[offset + 1] !== "merge" ||
+		!/^[1-9][0-9]*$/u.test(argv[offset + 2]!) ||
+		(argv[offset + 3] !== "--repo" && argv[offset + 3] !== "-R") ||
+		argv[offset + 5] !== "--merge" ||
+		argv[offset + 6] !== "--match-head-commit" ||
+		!GITHUB_SHA.test(argv[offset + 7]!)
+	) return false;
+
+	const repo = argv[offset + 4]!;
+	const name = WORK_REPO.exec(repo)?.[1]?.toLowerCase();
+	if (!name || !/\w/u.test(name) || name.includes("prod")) return false;
+	// Comma-separated repository names (bare or owner/name), case-insensitive.
+	const additionalProdRepos = process.env.OMP_GITHUB_PROD_REPOS;
+	if (additionalProdRepos?.split(",").some(entry => {
+		const normalized = entry.trim().toLowerCase();
+		return normalized === name || normalized === `jubin-marut/${name}`;
+	})) return false;
+
+	try {
+		const executable = lookupLauncher(argv[0]!, options.searchPath, options.cwd);
+		if (!executable || (work && !lookupLauncher("gh", options.searchPath, options.cwd))) return false;
+		const prefix = work ? [executable, "run", "work", "--"] : [executable];
+		const deadline = performance.now() + 3000;
+		const env = { ...process.env, PATH: options.searchPath ?? process.env.PATH, GH_PROMPT_DISABLED: "1" };
+		const get = (endpoint: string, jq: string): unknown => {
+			const timeout = Math.floor(deadline - performance.now());
+			if (timeout < 1) return undefined;
+			const result = Bun.spawnSync([...prefix, "api", "--hostname", "github.com", "--method", "GET", endpoint, "--jq", jq], {
+				cwd: options.cwd,
+				env,
+				stdin: "ignore",
+				stderr: "ignore",
+				stdout: "pipe",
+				timeout,
+				maxBuffer: 256 * 1024,
+			});
+			return result.exitCode === 0 ? JSON.parse(result.stdout.toString()) : undefined;
+		};
+		const endpoint = `repos/${repo}/pulls/${argv[offset + 2]}`;
+		const facts = "{head: {sha: .head.sha, ref: .head.ref, repo: {full_name: .head.repo.full_name}}, base: {sha: .base.sha, ref: .base.ref, repo: {full_name: .base.repo.full_name}}, changed_files}";
+		const pull = record(get(endpoint, facts));
+		const head = pullRef(pull?.head);
+		const base = pullRef(pull?.base);
+		const count = pull?.changed_files;
+		if (
+			head?.sha !== argv[offset + 7]!.toLowerCase() ||
+			!base || PROD_BASE.test(base.ref) ||
+			head.repo !== repo.toLowerCase() || base.repo !== head.repo ||
+			typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > MAX_PR_FILES
+		) return false;
+
+		const fileFields = "{filename, status} + (if has(\"previous_filename\") then {previous_filename} else {} end)";
+		const paths = changedPaths(get(`${endpoint}/files?per_page=${MAX_PR_FILES}`, `map(${fileFields})`), count);
+		if (!paths) return false;
+		// The PR files endpoint cannot pin a head. Corroborate it with the immutable
+		// SHA comparison, and re-read the PR to catch a move/retarget during inspection.
+		const pinned = changedPaths(
+			get(`repos/${repo}/compare/${base.sha}...${head.sha}?per_page=1`, `.files | map(${fileFields})`),
+			count,
+		);
+		if (!pinned) return false;
+		for (const file of pinned) {
+			if (!paths.has(file)) return false;
+		}
+		const current = record(get(endpoint, facts));
+		const currentHead = pullRef(current?.head);
+		const currentBase = pullRef(current?.base);
+		return (
+			currentHead?.sha === head.sha &&
+			currentHead.repo === head.repo &&
+			currentBase?.sha === base.sha &&
+			currentBase.ref === base.ref &&
+			currentBase.repo === base.repo &&
+			current?.changed_files === count
+		);
+	} catch {
+		// Unavailable, timed-out or malformed GitHub evidence cannot authorize a merge.
+		return false;
+	}
 }
 
 /** Returns true only when `doc` is a syntactically read-only GraphQL query document (no top-level mutation/subscription). */

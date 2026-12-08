@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
-import { githubMutationApproval } from "./bash-approval-github-guard";
+import { githubMutationApproval, isVerifiedInboxMerge } from "./bash-approval-github-guard";
 import type { BashCliPolicies } from "../exec/settings";
 import { evaluateBashCliPolicies } from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
@@ -34,10 +34,10 @@ export interface SemanticBashGuardInput {
 	allowedEnvVars: readonly string[];
 	cwd?: string;
 	searchPath?: string;
+	githubHost?: string;
 	extensionRoot: string;
 	baseKind: "deny" | "prompt" | "allow" | "unmatched";
 	basePromptMatch?: string;
-	baseAllowMatch?: string;
 	matchesPattern: (text: string, pattern: string) => boolean;
 	cliPolicies?: BashCliPolicies;
 }
@@ -1343,6 +1343,28 @@ function isBroadGitPromptRule(
 	return /^git worktree remove(?: .*)?$/u.test(match);
 }
 
+/** Keep the PR mutation floor even when Cedar's generic work-tooling rule permits it. */
+export function evaluateGithubPrBashGuard(
+	input: SemanticBashGuardInput,
+	role: string | undefined,
+	units: readonly CommandUnit[],
+): SemanticBashGuardResult {
+	for (const { argv, unknown } of units) {
+		const reason = githubMutationApproval(argv, unknown, true);
+		if (reason) {
+			// Only the generic merge prompt is superseded, never a more specific operator rule.
+			const broadPrompt = /^(?:gh|ghx run (?:work|\*) --) pr merge(?: ?\*)?$/u;
+			if (input.baseKind === "prompt" && !broadPrompt.test(input.basePromptMatch ?? "")) {
+				return { kind: "prompt", reason };
+			}
+			const cliVerdict = evaluateBashCliPolicies(units, input.cliPolicies);
+			if (cliVerdict.kind === "deny" || cliVerdict.kind === "prompt") return cliVerdict;
+			return isVerifiedInboxMerge(role, input.analysis, input) ? { kind: "allow" } : { kind: "prompt", reason };
+		}
+	}
+	return { kind: "none" };
+}
+
 /**
  * Evaluates semantic approval guards (protected Git/GitHub mutations, extension-tree writes,
  * and proven-safe Git feature-push/config-read/scratch-worktree exceptions) on top of the
@@ -1350,7 +1372,7 @@ function isBroadGitPromptRule(
  *
  * Never overrides a `deny` verdict.
  */
-export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): SemanticBashGuardResult {
+export function evaluateSemanticBashGuards(input: SemanticBashGuardInput, role?: string): SemanticBashGuardResult {
 	if (input.baseKind === "deny") return { kind: "none" };
 	const { command, analysis, allowedEnvVars, cwd, searchPath } = input;
 	if (!command.trim()) return { kind: "none" };
@@ -1364,6 +1386,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		return cliVerdict;
 	}
 
+	const githubPr = evaluateGithubPrBashGuard(input, role, units);
+	if (githubPr.kind !== "none") return githubPr;
 
 	const safeKinds = new Set<"config" | "push" | "worktree" | "readonly">();
 	const readOnlyGitSpellings: string[] = [];
@@ -1382,14 +1406,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		if (argv.length === 0) continue;
 
 		const ghReason = githubMutationApproval(argv, unknown);
-		const isExplicitPrMergeAllow =
-			input.baseKind === "allow" &&
-			/\bpr merge\b/u.test(input.baseAllowMatch ?? "") &&
-			units.length === 1 &&
-			unknown.length === 0 &&
-			argv.includes("pr") &&
-			argv.includes("merge");
-		if (ghReason && !isExplicitPrMergeAllow) return { kind: "prompt", reason: ghReason };
+		if (ghReason) return { kind: "prompt", reason: ghReason };
 
 		if (argv[0] === "cd") continue;
 		nonCdUnits++;
