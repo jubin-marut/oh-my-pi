@@ -1529,25 +1529,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// These tool-side rewrites are useful after manual review, but an
 			// allow of the original script cannot approve an alternate launch.
 			const commandChanges = script.command !== command;
-			// Always certify the embedded parser's launch sites; the policy
-			// dialect may differ from the native execution dialect.
-			const executionAnalysis = dialect === "bash" ? analysis! : analyzeBashApproval(command, "bash");
-			if (
-				requiresSeparateShell || standardPath || conflictingResolution || shellConfig.prefix || commandChanges ||
-				executionAnalysis.resolutionStateChange ||
-				!bindApprovalInvocations(executionAnalysis, programs, env, cwd ?? process.cwd(), toolCommands)
-			) {
-				return {
-					tier: "exec",
-					override: true,
-					policy: "prompt",
-					reason: requiresSeparateShell
-						? "This terminal or service cannot use the approved shell resolution"
-						: commandChanges
-							? "The command runs through a rewrite that requires explicit approval"
-							: "The command cannot use one approved shell resolution",
-				};
+			let reason: string | undefined;
+			if (requiresSeparateShell) {
+				reason = "This terminal or service cannot use the approved shell resolution";
+			} else if (commandChanges || shellConfig.prefix) {
+				reason = "The command runs through a rewrite or shell prefix that requires explicit approval";
+			} else if (standardPath) {
+				reason = "Standard PATH lookup requires explicit approval";
+			} else if (conflictingResolution) {
+				reason = "Approval did not resolve the same executable for every use of a command name";
+			} else {
+				// The policy dialect may differ from the embedded Bash dialect.
+				const executionAnalysis = dialect === "bash" ? analysis! : analyzeBashApproval(command, "bash");
+				if (executionAnalysis.resolutionStateChange) return resolutionPrompt;
+				if (!bindApprovalInvocations(executionAnalysis, programs, env, cwd ?? process.cwd(), toolCommands)) {
+					reason = "The shell could not bind every invocation to a trusted executable";
+				}
 			}
+			if (reason) return { tier: "exec", override: true, policy: "prompt", reason };
 			this.#approvedRuns.set(input, Object.freeze({
 				identity,
 				cwd: cwd ?? process.cwd(),
