@@ -234,7 +234,7 @@ describe("AskTool timeout", () => {
 		vi.advanceTimersByTime(10);
 		const result = await pending;
 		expect(result.details).toEqual({ answers: [], timedOut: true });
-		expect(result.content[0]).toMatchObject({ text: expect.stringContaining("preselected: Draft") });
+		expect(result.content[0]).toMatchObject({ text: expect.stringContaining('preselected: "Draft"') });
 		expect(session.steer).toHaveBeenCalledTimes(1);
 	});
 
@@ -256,6 +256,48 @@ describe("AskTool timeout", () => {
 			text: expect.stringContaining("Ready? (ship) — Options: Ship / Hold / Skip; preselected: none."),
 		});
 		expect(session.steer).toHaveBeenCalledTimes(1);
+	});
+
+	it("preserves field constraints and checkbox defaults without exposing secret values", async () => {
+		const session = recoverySession();
+		const tool = createAskTool({ routeToInbox: true, session });
+		const html = `<form>
+			<label>Replicas <input type="number" name="replicas" placeholder="2 to 5" required min="2" max="5" value="3"></label>
+			<label>Region <input name="region" pattern="[a-z]+" minlength="2" maxlength="8"></label>
+			<p>Which checks?</p>
+			<label><input type="checkbox" name="checks" required checked> Smoke</label>
+			<label><input type="checkbox" name="checks" checked> Rollback</label>
+			<p>Notify whom?</p>
+			<label><input type="checkbox" name="notify"> Ops</label>
+			<label><input type="checkbox" name="notify"> Support</label>
+			<label>Password <input type="password" name="pass" required value="password-sample"></label>
+			<label>API Key <input name="apiKey" value="credential-sample"></label>
+			<input type="hidden" name="config" value="hidden-sample">
+		</form>`;
+		const { context } = selectContext(vi.fn(), {
+			formDialog: async () => ({ data: { pass: "user-typed-sample" }, timedOut: true }),
+		});
+		const result = await tool.execute("ask-constrained", { html }, undefined, undefined, context);
+		const block = result.content[0];
+		if (block?.type !== "text") throw new Error("Expected a decision summary");
+		const { text } = block;
+		expect(text).toContain('Replicas (replicas, required) — type: number; placeholder: "2 to 5"; min: 2; max: 5; preselected: 3.');
+		expect(text).toContain('Region (region, optional) — type: text; minlength: 2; maxlength: 8; pattern: "[a-z]+"');
+		expect(text).toContain('checks, required) — Options (choose any that apply): Smoke / Rollback / Other; preselected: ["Smoke","Rollback"]');
+		expect(text).toContain("preselected: []");
+		expect(text).toContain("Password (pass, required) — type: password; preselected: redacted");
+		expect(text).not.toContain("-sample");
+	});
+
+	it("cannot auto-answer with Inbox routing enabled when there is no UI", async () => {
+		const session = recoverySession();
+		const tool = createAskTool({ routeToInbox: true, session });
+		const abort = vi.fn();
+		await expect(
+			tool.execute("ask-headless", { html: DB_FORM }, undefined, undefined, { hasUI: false, abort } as AgentToolContext),
+		).rejects.toThrow("Ask tool requires interactive mode");
+		expect(abort).toHaveBeenCalledTimes(1);
+		expect(session.steer).not.toHaveBeenCalled();
 	});
 
 	it("notifies callers when the selector countdown starts and resets", () => {

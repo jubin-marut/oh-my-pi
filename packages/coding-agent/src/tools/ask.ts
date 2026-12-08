@@ -56,7 +56,7 @@ import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with 
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
 import askSplitRadioGroupsTemplate from "../prompts/tools/ask-split-radio-groups.md" with { type: "text" };
 import askBooldeckInvalidTemplate from "../prompts/tools/ask-booldeck-invalid.md" with { type: "text" };
-import { PromptTimeoutRecovery } from "../session/prompt-timeout-recovery";
+import { promptTimeoutRecovery } from "../session/prompt-timeout-recovery";
 import { renderAttachmentSourceNotice } from "../session/attachment-source-notice";
 import { cfgSpeechEnabled } from "../tts/settings";
 import { vocalizer } from "../tts/vocalizer";
@@ -213,7 +213,7 @@ function selectHelpText(): string {
  * aborts the prompt at the deadline.
  */
 async function promptWithTimeout<T>(
-	ui: FallbackUI | undefined,
+	ui: FallbackUI,
 	timeout: number | undefined,
 	signal: AbortSignal,
 	show: (dialogOptions: ExtensionUIDialogOptions) => Promise<T | undefined>,
@@ -222,8 +222,9 @@ async function promptWithTimeout<T>(
 	const timeoutController = timeout === undefined ? undefined : new AbortController();
 	const dialogSignal = timeoutController ? AbortSignal.any([signal, timeoutController.signal]) : signal;
 	let timeoutId: NodeJS.Timeout | undefined;
-	let timeoutStartedMs = Date.now();
+	let timeoutStartedMs: number | undefined;
 	const armFallbackTimeout = (durationMs: number) => {
+		if (dialogSignal.aborted) return;
 		clearTimeout(timeoutId);
 		timeoutStartedMs = Date.now();
 		timeoutId = setTimeout(() => {
@@ -243,10 +244,10 @@ async function promptWithTimeout<T>(
 	try {
 		const value = await untilAborted(dialogSignal, () => {
 			const shown = show(dialogOptions);
-			if (timeout !== undefined && !ui?.timeoutStartsOnPresentation) armFallbackTimeout(timeout);
+			if (timeout !== undefined && !ui.timeoutStartsOnPresentation) armFallbackTimeout(timeout);
 			return shown;
 		});
-		if (!timedOut && value === undefined && timeout !== undefined) {
+		if (!timedOut && value === undefined && timeout !== undefined && timeoutStartedMs !== undefined) {
 			// Fallback for surfaces that enforce `timeout` without invoking
 			// `onTimeout`: their auto-cancel resolves right at the deadline. A
 			// cancel arriving well past it is a deliberate user Esc.
@@ -399,7 +400,7 @@ async function askText(
 		if (useEditor) {
 			// The fallback editor has no idle countdown; only bound it when escalating to Inbox.
 			const prefill = current;
-			outcome = await promptWithTimeout(undefined, editorTimeout, signal, dialogOptions =>
+			outcome = await promptWithTimeout(ui, editorTimeout, signal, dialogOptions =>
 				ui.editor(title, prefill, dialogOptions, field.multiline ? undefined : { promptStyle: true }),
 			);
 		} else {
@@ -416,26 +417,46 @@ async function askText(
 
 const ASK_TIMEOUT_INBOX_STEER =
 	"Not answered in time. Do not pick an answer yourself or work around it. Send Inbox ONE decision-ready durable ask with the exact questions, options and recommendation from the ask tool result, then continue other work.";
-const askTimeoutRecovery = new PromptTimeoutRecovery();
 
 function unansweredFormText(form: HtmlForm): string {
 	const lines = ["Not answered in time. No form values were submitted."];
 	const context = formContext(form);
 	if (context.length) lines.push(context.join("\n"));
-	const defaults = formAnswers(form, defaultFormData(form));
-	let index = 0;
+	const questions = fieldQuestions(form);
 	for (const field of form.fields) {
 		if (!field.name) continue;
-		const { question, answer } = defaults[index++]!;
-		const options =
-			field.kind === "choice"
-				? field.options.flatMap(option =>
-						option.disabled ? [] : [spansText(option.label).replace(/\s+/g, " ").trim() || option.value],
-					)
-				: ["Free text"];
-		if (field.kind === "choice" && field.other) options.push(OTHER_LABEL);
-		const selection = field.kind === "choice" && field.multi ? " (choose any that apply)" : "";
-		lines.push(`- ${question} (${field.name}) — Options${selection}: ${options.join(" / ")}; preselected: ${answer || "none"}.`);
+		const question = questions.get(field) ?? field.name;
+		const requirement = field.required ? "required" : "optional";
+		const heading = `- ${question} (${field.name}, ${requirement})`;
+		if (field.kind === "choice") {
+			const options: string[] = [];
+			const selected: string[] = [];
+			for (const option of field.options) {
+				if (option.disabled) continue;
+				const label = spansText(option.label).replace(/\s+/g, " ").trim() || option.value;
+				options.push(label);
+				if (option.checked && (field.multi || selected.length === 0)) selected.push(label);
+			}
+			if (field.other) options.push(OTHER_LABEL);
+			const selection = field.multi ? " (choose any that apply)" : "";
+			const recommendation = field.multi ? JSON.stringify(selected) : selected[0] ?? "none";
+			lines.push(`${heading} — Options${selection}: ${options.join(" / ")}; preselected: ${recommendation}.`);
+			continue;
+		}
+		const sensitive = field.type === "password" || /password|passphrase|secret|token|api[_-]?key|credential/i.test(field.name);
+		const constraints = [`type: ${field.type}`];
+		if (!sensitive && field.placeholder) constraints.push(`placeholder: ${JSON.stringify(field.placeholder)}`);
+		if (field.min !== undefined) constraints.push(`min: ${field.min}`);
+		if (field.max !== undefined) constraints.push(`max: ${field.max}`);
+		if (field.minLength !== undefined) constraints.push(`minlength: ${field.minLength}`);
+		if (field.maxLength !== undefined) constraints.push(`maxlength: ${field.maxLength}`);
+		if (!sensitive && field.pattern !== undefined) constraints.push(`pattern: ${JSON.stringify(field.pattern)}`);
+		const recommendation = sensitive
+			? "redacted"
+			: field.value === ""
+				? "none"
+				: JSON.stringify(textValue(field, field.value));
+		lines.push(`${heading} — ${constraints.join("; ")}; preselected: ${recommendation}.`);
 	}
 	for (const card of form.cards) {
 		if (!card.name) continue;
@@ -729,7 +750,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		if (routeToInbox && answered.timedOut) {
 			const session = this.session.getAgentSession?.();
 			if (session) {
-				askTimeoutRecovery.queue(session, ASK_TIMEOUT_INBOX_STEER, error => {
+				promptTimeoutRecovery.queue(session, ASK_TIMEOUT_INBOX_STEER, error => {
 					logger.warn("Ask timeout recovery could not be queued.", { error });
 				});
 			}
@@ -741,7 +762,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		}
 		if (!answered.timedOut) {
 			const session = this.session.getAgentSession?.();
-			if (session) askTimeoutRecovery.reset(session);
+			if (session) promptTimeoutRecovery.reset(session);
 		}
 		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
 		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {

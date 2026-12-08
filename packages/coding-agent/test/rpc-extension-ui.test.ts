@@ -809,6 +809,20 @@ describe("RPC form dialog", () => {
 		);
 		expect(await result).toEqual({ data: {}, timedOut: true });
 	});
+
+	it("does not submit an RPC answer that arrives after the host deadline", async () => {
+		const dialog = dialogHarness();
+		const result = requestRpcFormDialog(dialog.pendingRequests, dialog.output, FRAME_LIMIT, DEPLOY_FORM, {
+			timeout: 5,
+			discardFormOnTimeout: true,
+		});
+		const id = dialog.frame().id as string;
+		const respond = dialog.pendingRequests.get(id)!.resolve;
+		expect(await result).toEqual({ data: {}, timedOut: true });
+		respond({ type: "extension_ui_response", id, data: { target: "staging" } });
+		expect(dialog.pendingRequests.has(id)).toBe(false);
+		expect(await result).toEqual({ data: {}, timedOut: true });
+	});
 });
 
 describe("RPC ask dialog", () => {

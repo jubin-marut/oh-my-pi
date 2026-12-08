@@ -38,7 +38,7 @@ import type { ExtensionUiHost } from "../../extensibility/extensions/render-type
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
-import { PromptTimeoutRecovery } from "../../session/prompt-timeout-recovery";
+import { promptTimeoutRecovery } from "../../session/prompt-timeout-recovery";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import {
 	APPROVAL_TIMEOUT_INBOX_STEER,
@@ -212,7 +212,6 @@ export class ExtensionUiController {
 	 * and does not answer it.
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
-	readonly #timeoutRecovery = new PromptTimeoutRecovery();
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -595,7 +594,7 @@ export class ExtensionUiController {
 			if (event.steering.length > steeringBaseline) {
 				const added = current.filter(message => !knownSteering.has(message));
 				const userAdded = added.filter(
-					message => message.role === "user" && !message.synthetic && message.attribution !== "agent",
+					message => message.role === "user" && !message.synthetic && !message.parentIrc && message.attribution !== "agent",
 				);
 				if (userAdded.length === 0) {
 					steeringBaseline = event.steering.length;
@@ -603,7 +602,7 @@ export class ExtensionUiController {
 					return;
 				}
 				// Only genuine user-attributed input restarts the timeout recovery episode.
-				this.#timeoutRecovery.reset(session);
+				promptTimeoutRecovery.reset(session);
 				this.#denyingSteering = userAdded;
 				// One-at-a-time delivery takes the oldest steer at the batch boundary; the
 				// message that denied this call must be the one that lands after the denial.
@@ -711,7 +710,7 @@ export class ExtensionUiController {
 			);
 			if (timedOut && !dialogOptions?.signal?.aborted && !steered.signal.aborted) {
 				const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
-				this.#timeoutRecovery.queue(
+				promptTimeoutRecovery.queue(
 					session,
 					routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER,
 					() => this.ctx.showWarning("Tool approval timeout recovery could not be queued."),
@@ -719,7 +718,7 @@ export class ExtensionUiController {
 				throw new ToolApprovalTimeoutError();
 			}
 			if (choice !== undefined) {
-				this.#timeoutRecovery.reset(session);
+				promptTimeoutRecovery.reset(session);
 			}
 			return approvalAnswerForChoice(prompt, choice);
 		} finally {
@@ -1617,6 +1616,7 @@ export class ExtensionUiController {
 					}),
 				focusKind("editor"),
 			);
+			if (dialogOptions?.timeout !== undefined) dialogOptions.onTimeoutStart?.();
 			return () => this.hideHookEditor();
 		});
 	}

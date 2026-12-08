@@ -4,7 +4,7 @@ import type { AgentSessionHandle } from "./agent-session-handle";
 type RecoverySession = Pick<AgentSessionHandle, "messages" | "steer">;
 
 /** Queue at most one recovery steer per genuine user turn, until the user answers a prompt. */
-export class PromptTimeoutRecovery {
+class PromptTimeoutRecovery {
 	readonly #last = new WeakMap<RecoverySession, AgentMessage | null>();
 
 	reset(session: RecoverySession): void {
@@ -13,7 +13,7 @@ export class PromptTimeoutRecovery {
 
 	queue(session: RecoverySession, text: string, onError: (error: unknown) => void): void {
 		const latest = session.messages.findLast(
-			message => message.role === "user" && !message.synthetic && message.attribution !== "agent",
+			message => message.role === "user" && !message.synthetic && !message.parentIrc && message.attribution !== "agent",
 		) ?? null;
 		if (this.#last.get(session) === latest) return;
 		this.#last.set(session, latest);
@@ -23,3 +23,5 @@ export class PromptTimeoutRecovery {
 			.catch(onError);
 	}
 }
+
+export const promptTimeoutRecovery = new PromptTimeoutRecovery();

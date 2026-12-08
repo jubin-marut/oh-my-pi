@@ -71,7 +71,7 @@ A `<booldeck>` deck asks rapid-fire yes/no questions, one `<card name>` each. A 
 
 - Unknown parameters are rejected because `AskTool.strict=true`.
 - `ask.timeout` defaults to `0` seconds (disabled). Plan mode always disables it.
-- With `ask.timeoutRouteToInbox: true`, a timed-out form or swipe deck returns the questions, options and preselected recommendations without submitting answers. The agent gets one recovery steer to send Inbox a durable ask and continue other work. The setting defaults to `false`, which keeps timeout submission of current values.
+- With `ask.timeoutRouteToInbox: true`, a timed-out form or swipe deck returns the questions, field constraints, options and preselected recommendations without submitting answers. Sensitive defaults are omitted. Ask and tool approval prompts share one recovery steer per genuine user turn, until the user answers a prompt. The setting defaults to `false`, which keeps timeout submission of current values.
 - In the fallback, `select` and `input` prompts time out; editor prompts (textareas, prefilled inputs) time out only when routing to Inbox. Surfaces that report presentation/reset events start or re-arm the deadline at those events; otherwise the timer starts when the prompt is requested.
 - `execute` first waits for every earlier call of its batch (`ctx.toolCall.earlierSettled`), an earlier `ask` included, because the dialog surface is shared.
 - A `<booldeck>` form holds only cards (hidden inputs aside); a deck beside other named controls, a card without a `name`, or two cards sharing one returns an error text result naming each problem, before anything is shown.
