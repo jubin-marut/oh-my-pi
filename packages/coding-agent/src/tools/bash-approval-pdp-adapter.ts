@@ -250,7 +250,137 @@ function pdpFailure(payload: string, code: string, reason: string): AuthzenRespo
 			reason,
 		},
 	};
-	return (request, runtime) => {
+}
+
+interface SocketResponse extends AuthzenResponse {
+	context: AuthzenResponse["context"] & {
+		request_id: string;
+		pdp_socket_protocol: number;
+		pdp_generation: string;
+		pdp_revision: number;
+	};
+}
+
+function parsePdpResponse(line: Buffer, requestId: string): SocketResponse | undefined {
+	try {
+		const response = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(line)) as SocketResponse;
+		const context = response?.context;
+		if (
+			context?.request_id === requestId &&
+			context.pdp_socket_protocol === SOCKET_PROTOCOL &&
+			typeof context.pdp_generation === "string" && /^[0-9a-f]{32}$/u.test(context.pdp_generation) &&
+			Number.isSafeInteger(context.pdp_revision) && context.pdp_revision >= 1 &&
+			(context.disposition === "allow" ||
+				context.disposition === "prompt" ||
+				context.disposition === "deny") &&
+			response.decision === (context.disposition === "allow") &&
+			Array.isArray(context.reason_codes) &&
+			context.reason_codes.every(code => typeof code === "string" && code !== "no_semantic_override") &&
+			Array.isArray(context.obligations) &&
+			context.obligations.every(obligation => typeof obligation === "string") &&
+			typeof context.catalog_digest === "string" && SHA256.test(context.catalog_digest) &&
+			typeof context.input_digest === "string" && SHA256.test(context.input_digest) &&
+			(context.reason === undefined || typeof context.reason === "string")
+		) {
+			return response;
+		}
+	} catch {
+		// Malformed responses cannot authorize a command.
+	}
+	return undefined;
+}
+
+function startPdpServer(socketPath: string, binPath: string, cedarArgs: string[]): void {
+	const now = performance.now();
+	if (now - (serverStartAttempts.get(socketPath) ?? -Infinity) < START_RETRY_MS) return;
+	serverStartAttempts.set(socketPath, now);
+	try {
+		Bun.spawn([binPath, "serve", "--socket", socketPath, ...cedarArgs], {
+			detached: true,
+			stdio: ["ignore", "ignore", "ignore"],
+		}).unref();
+	} catch {
+		// Missing or older servers leave this call at the approval prompt.
+	}
+}
+
+function queryPdpSocket(
+	socketPath: string,
+	payload: string,
+	signal: AbortSignal,
+	start: () => void,
+): Promise<Buffer | undefined> {
+	const { promise, resolve } = Promise.withResolvers<Buffer | undefined>();
+	const socket = createConnection(socketPath);
+	const chunks: Buffer[] = [];
+	let bytes = 0;
+	const finish = (line?: Buffer) => {
+		signal.removeEventListener("abort", abort);
+		socket.destroy();
+		resolve(line);
+	};
+	const abort = () => finish();
+	signal.addEventListener("abort", abort, { once: true });
+	socket.once("connect", () => socket.write(payload));
+	socket.once("close", abort);
+	socket.once("error", (error: NodeJS.ErrnoException) => {
+		if (!signal.aborted && (error.code === "ECONNREFUSED" || error.code === "ENOENT")) start();
+		finish();
+	});
+	socket.on("data", (chunk: Buffer) => {
+		bytes += chunk.length;
+		if (bytes > RESPONSE_LIMIT) return finish();
+		const newline = chunk.indexOf(0x0a);
+		if (newline < 0) {
+			chunks.push(chunk);
+			return;
+		}
+		if (newline !== chunk.length - 1) return finish();
+		const tail = chunk.subarray(0, newline);
+		if (chunks.length === 0) return finish(tail);
+		chunks.push(tail);
+		finish(Buffer.concat(chunks, bytes - 1));
+	});
+	return promise;
+}
+
+/** One deadline for the entire command. An unavailable server can warm up for a future call. */
+export function createDurablePdpEvaluator(options: DurablePdpClientOptions): BashApprovalPdpEvaluator {
+	const binPath = options.binPath;
+	const cedarDir = path.resolve(options.cedarDir);
+	const configuredPath = options.cedarConfig || process.env.DURABLE_PDP_CEDAR_CONFIG?.trim();
+	const cedarConfig = path.resolve(configuredPath || path.join(os.homedir(), ".config/durable/cedar-runtime.json"));
+	const cedarArgs = ["--cedar-dir", cedarDir, "--cedar-config", cedarConfig];
+	const key = canonicalDigest([SOCKET_PROTOCOL, path.resolve(binPath), cedarDir, cedarConfig]);
+	const socketPath = options.socketPath ?? path.join(os.homedir(), ".local/state/durable/pdp", `${key.slice(7, 23)}.sock`);
+	const socketDir = path.dirname(socketPath);
+	const timeout = options.timeoutMs ?? SERVER_TIMEOUT_MS;
+	const start = () => startPdpServer(socketPath, binPath, cedarArgs);
+
+	const evaluateRequest = async (request: AuthzenRequest, signal: AbortSignal): Promise<SocketResponse | undefined> => {
+		if (!process.getuid || (process.platform !== "darwin" && process.platform !== "linux")) return undefined;
+		const uid = process.getuid();
+		try {
+			const parent = await fs.lstat(socketDir);
+			if (signal.aborted) return undefined;
+			if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077) !== 0) return undefined;
+			const socket = await fs.lstat(socketPath);
+			if (!socket.isSocket() || socket.uid !== uid || (socket.mode & 0o777) !== 0o600 || signal.aborted) {
+				return undefined;
+			}
+			const requestId = crypto.randomUUID();
+			const payload = JSON.stringify({ ...request, context: { ...request.context, request_id: requestId } }) + "\n";
+			const line = await queryPdpSocket(socketPath, payload, signal, start);
+			if (!line || signal.aborted) return undefined;
+			const response = parsePdpResponse(line, requestId);
+			if (response) serverStartAttempts.delete(socketPath);
+			return response;
+		} catch (error) {
+			if (!signal.aborted && (error as NodeJS.ErrnoException).code === "ENOENT") start();
+			return undefined;
+		}
+	};
+	const evaluateUnits = async (request: AuthzenRequest, runtime: SemanticBashGuardInput, signal: AbortSignal) => {
 		const { units } = extractCommandUnits(
 			runtime.command,
 			runtime.analysis,
@@ -265,16 +395,15 @@ function pdpFailure(payload: string, code: string, reason: string): AuthzenRespo
 				? "unproven_pipeline"
 				: request.action.properties.baseKind;
 		if (units.length <= 1) {
-			if (baseKind === request.action.properties.baseKind) return evaluateRequest(request);
+			if (baseKind === request.action.properties.baseKind) return evaluateRequest(request, signal);
 			return evaluateRequest({
 				...request,
 				action: { ...request.action, properties: { ...request.action.properties, baseKind } },
-			});
+			}, signal);
 		}
-		let strictest: AuthzenResponse | undefined;
-		const rank = (response: AuthzenResponse): number =>
-			response.context.disposition === "deny" ? 2 :
-			response.decision && response.context.disposition === "allow" ? 0 : 1;
+		let strictest: SocketResponse | undefined;
+		const rank = (response: SocketResponse): number =>
+			response.context.disposition === "deny" ? 2 : response.decision ? 0 : 1;
 		for (const unit of units) {
 			const response = await evaluateRequest({
 				...request,

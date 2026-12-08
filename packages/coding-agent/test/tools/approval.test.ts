@@ -61,8 +61,8 @@ function dynamicApproval(bash: BashTool) {
 	return approval;
 }
 
-function bashApproval(command: string, settingsOverrides: Overrides = {}, resolvedShell?: string) {
-	return dynamicApproval(createBashTool(settingsOverrides, resolvedShell))({ command });
+async function bashApproval(command: string, settingsOverrides: Overrides = {}, resolvedShell?: string) {
+	return await dynamicApproval(createBashTool(settingsOverrides, resolvedShell))({ command });
 }
 
 /** Bash tool whose session patterns are overridden by operator (grantAuthority) settings. */
@@ -410,9 +410,9 @@ describe("bash critical patterns", () => {
 		"bash -c -e \"echo 'rm -rf /'\"",
 		"bash -c -- 'printf \"%s\\n\" \"$1\"' bash 'rm -rf /'",
 		"bash -c - -e 'rm -rf /'",
-	])("does not deny command-shaped data in %j", command => {
+	])("does not deny command-shaped data in %j", async command => {
 		for (const overrides of [{}, patterns(["*", "allow"])]) {
-			expect(resolveApproval(createBashTool(overrides), { command }, "yolo").policy).not.toBe("deny");
+			expect((await resolveApproval(createBashTool(overrides), { command }, "yolo")).policy).not.toBe("deny");
 		}
 	});
 
@@ -446,12 +446,12 @@ describe("bash critical patterns", () => {
 		'echo "$(rm -rf /)"',
 		"xargs rm -rf /",
 		"rm -rf /; echo '",
-	])("keeps the critical floor for %j", command => {
-		expect(bashApproval(command)).toMatchObject({ ...CRITICAL, reason: ROOT_REASON });
-		expect(resolveApproval(createBashTool(), { command }, "yolo")).toMatchObject(CRITICAL);
+	])("keeps the critical floor for %j", async command => {
+		expect(await bashApproval(command)).toMatchObject({ ...CRITICAL, reason: ROOT_REASON });
+		expect(await resolveApproval(createBashTool(), { command }, "yolo")).toMatchObject(CRITICAL);
 	});
 
-	it("denies compound critical commands and leaves noncritical neighbors mode-controlled", () => {
+	it("denies compound critical commands and leaves noncritical neighbors mode-controlled", async () => {
 		const bash = createBashTool(compound(["*", "allow"]));
 		for (const mode of ["yolo", "write", "always-ask"] as const) {
 			expect(await resolveApproval(bash, { command: "git status && rm -rf /" }, mode)).toMatchObject(CRITICAL);
@@ -513,7 +513,7 @@ describe("bash.patterns", () => {
 		expect(await bashApproval("echo hello", overrides)).toEqual(prompted("*"));
 	});
 
-	it("requires pattern coverage for every removal operand", () => {
+	it("requires pattern coverage for every removal operand", async () => {
 		const overrides = compound(
 			["ls", "allow"],
 			["rm -f /tmp/oath-*", "allow"],
@@ -535,7 +535,7 @@ describe("bash.patterns", () => {
 			"unlink /tmp/oath-x ../../other",
 			"ls && rm -rf /tmp/oath-x /nix/store/abc",
 		]) {
-			expect(bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
+			expect(await bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
 		}
 		for (const command of [
 			"rm -rf /tmp/oath-a /tmp/oath-b",
@@ -544,49 +544,49 @@ describe("bash.patterns", () => {
 			"rm -rf /tmp/oath-a /tmp/oath-b\\ with\\ spaces",
 			"ls && rm -rf /tmp/oath-a /tmp/oath-b",
 		]) {
-			expect(bashApproval(command, overrides)).toEqual(ALLOW);
+			expect(await bashApproval(command, overrides)).toEqual(ALLOW);
 		}
-		expect(bashApproval("rm -rf /tmp/oath-x /", overrides)).toEqual(CRITICAL);
+		expect(await bashApproval("rm -rf /tmp/oath-x /", overrides)).toEqual(CRITICAL);
 	});
 
-	it("prefers a removal operand's deny to another operand's prompt", () => {
+	it("prefers a removal operand's deny to another operand's prompt", async () => {
 		const overrides = patterns(
 			["rm -f /opt/blocked", "deny"],
 			["rm -f /Volumes/Data", "prompt"],
 			["rm -f /tmp/*", "allow"],
 		);
-		expect(bashApproval("rm -f /tmp/oath-x /Volumes/Data", overrides)).toEqual(prompted("rm -f /Volumes/Data"));
-		expect(bashApproval("rm -f /tmp/oath-x /Volumes/Data /opt/blocked", overrides)).toEqual(
+		expect(await bashApproval("rm -f /tmp/oath-x /Volumes/Data", overrides)).toEqual(prompted("rm -f /Volumes/Data"));
+		expect(await bashApproval("rm -f /tmp/oath-x /Volumes/Data /opt/blocked", overrides)).toEqual(
 			denied("rm -f /opt/blocked"),
 		);
-		expect(bashApproval("rm -f /tmp/oath-x /tmp/oath-* /opt/blocked", overrides)).toEqual(
+		expect(await bashApproval("rm -f /tmp/oath-x /tmp/oath-* /opt/blocked", overrides)).toEqual(
 			denied("rm -f /opt/blocked"),
 		);
 	});
 
-	it("does not allow an unquoted tilde operand by its source spelling", () => {
+	it("does not allow an unquoted tilde operand by its source spelling", async () => {
 		const overrides = patterns(["rm -rf ~/scratch*", "allow"], ["rm -rf '~/scratch*'", "allow"]);
-		expect(bashApproval("rm -rf ~/scratch-x", overrides)).toMatchObject({ policy: "prompt" });
-		expect(bashApproval("rm -rf '~/scratch-x'", overrides)).toEqual(ALLOW);
+		expect(await bashApproval("rm -rf ~/scratch-x", overrides)).toMatchObject({ policy: "prompt" });
+		expect(await bashApproval("rm -rf '~/scratch-x'", overrides)).toEqual(ALLOW);
 	});
 
-	it("still denies literal operands alongside an expansion", () => {
+	it("still denies literal operands alongside an expansion", async () => {
 		const overrides = patterns(["rm -rf /", "deny"], ["rm -rf /opt/blocked", "deny"], ["rm -rf *", "allow"]);
-		expect(bashApproval("rm -rf $X /", overrides)).toEqual(denied("rm -rf /"));
-		expect(bashApproval('rm -rf "$X" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
-		expect(bashApproval('rm -rf "$(printf other)" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
-		expect(bashApproval("rm -rf $X /tmp/oath-a", overrides)).toMatchObject({ policy: "prompt" });
+		expect(await bashApproval("rm -rf $X /", overrides)).toEqual(denied("rm -rf /"));
+		expect(await bashApproval('rm -rf "$X" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(await bashApproval('rm -rf "$(printf other)" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(await bashApproval("rm -rf $X /tmp/oath-a", overrides)).toMatchObject({ policy: "prompt" });
 	});
 
 	it.skipIf(!natives.analyzeBashApproval("echo literal", "bash").single?.rawWords)(
 		"uses native word boundaries to check literal operands after an unquoted substitution",
-		() => {
+		async () => {
 			const overrides = patterns(["rm -rf /", "deny"], ["rm -rf *", "allow"]);
-			expect(bashApproval("rm -rf $(echo a b) /", overrides)).toEqual(denied("rm -rf /"));
+			expect(await bashApproval("rm -rf $(echo a b) /", overrides)).toEqual(denied("rm -rf /"));
 		},
 	);
 
-	it("keeps per-operand approval decisions with legacy native analysis", () => {
+	it("keeps per-operand approval decisions with legacy native analysis", async () => {
 		const analyze = natives.analyzeBashApproval;
 		const legacy = (simple: natives.ApprovalSimpleCommand | undefined) => {
 			if (!simple) return undefined;
@@ -602,15 +602,15 @@ describe("bash.patterns", () => {
 			};
 		});
 		const overrides = compound(["ls", "allow"], ["rm -rf /opt/blocked", "deny"], ["rm -rf /tmp/*", "allow"]);
-		expect(bashApproval("rm -rf /tmp/oath-a /tmp/oath-b", overrides)).toEqual(ALLOW);
-		expect(bashApproval("rm -rf /tmp/oath-a /opt/blocked", overrides)).toEqual(denied("rm -rf /opt/blocked"));
-		expect(bashApproval("rm -rf /tmp/oath-a /other", overrides)).toMatchObject({ policy: "prompt" });
-		expect(bashApproval("ls && rm -rf /tmp/oath-a /tmp/oath-b", overrides)).toEqual(ALLOW);
-		expect(bashApproval("ls && rm -rf /tmp/oath-a /opt/blocked", overrides)).toEqual(denied("rm -rf /opt/blocked"));
-		expect(bashApproval("rm -rf /tmp/oath-a $(pwd)", overrides)).toMatchObject({ policy: "prompt" });
+		expect(await bashApproval("rm -rf /tmp/oath-a /tmp/oath-b", overrides)).toEqual(ALLOW);
+		expect(await bashApproval("rm -rf /tmp/oath-a /opt/blocked", overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(await bashApproval("rm -rf /tmp/oath-a /other", overrides)).toMatchObject({ policy: "prompt" });
+		expect(await bashApproval("ls && rm -rf /tmp/oath-a /tmp/oath-b", overrides)).toEqual(ALLOW);
+		expect(await bashApproval("ls && rm -rf /tmp/oath-a /opt/blocked", overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(await bashApproval("rm -rf /tmp/oath-a $(pwd)", overrides)).toMatchObject({ policy: "prompt" });
 	});
 
-	it("matches multi-wildcard bash patterns in linear time on long commands", () => {
+	it("matches multi-wildcard bash patterns in linear time on long commands", async () => {
 		const overrides = patterns(["*git* *push* *:main", "deny"]);
 		const body = Array.from({ length: 120 }, (_, i) => `git push origin feature-${i}`).join("\n");
 		const command = `cat > pushes.txt <<'EOF'\n${body}\nEOF\necho done`;
