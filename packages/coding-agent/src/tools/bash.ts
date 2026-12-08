@@ -1268,7 +1268,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const sessionPrompt = decision.kind === "prompt" ? decision : undefined;
 		const authorityPrompt = authorityDecision.kind === "prompt" ? authorityDecision : undefined;
 		const prompted = sessionPrompt?.rule.operandPrompt ? sessionPrompt : authorityPrompt ?? sessionPrompt;
-		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
+		const shellEnv = this.session.settings.getShellConfig().env;
+		const searchPath = shellEnv?.PATH ?? process.env.PATH;
 		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
 		const effectiveEnvVars = authority === policy ? policy.allowedEnvVars : authority.allowedEnvVars;
 		const semantic = evaluateBashApprovalViaPdp({
@@ -1278,6 +1279,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			allowedEnvVars: effectiveEnvVars,
 			cwd: this.session.cwd,
 			searchPath,
+			githubHost: shellEnv?.GH_HOST ?? process.env.GH_HOST,
 			extensionRoot,
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,

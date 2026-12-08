@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
-import { githubMutationApproval } from "./bash-approval-github-guard";
+import { githubMutationApproval, isVerifiedInboxMerge, parseInboxMerge } from "./bash-approval-github-guard";
 import type { BashCliPolicies } from "../exec/settings";
 import { evaluateBashCliPolicies } from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
@@ -34,6 +34,7 @@ export interface SemanticBashGuardInput {
 	allowedEnvVars: readonly string[];
 	cwd?: string;
 	searchPath?: string;
+	githubHost?: string;
 	extensionRoot: string;
 	baseKind: "deny" | "prompt" | "allow" | "unmatched";
 	basePromptMatch?: string;
@@ -1343,6 +1344,35 @@ function isBroadGitPromptRule(
 	return /^git worktree remove(?: .*)?$/u.test(match);
 }
 
+export function evaluateInboxPrGuard(
+	input: SemanticBashGuardInput,
+	role: string | undefined,
+	units: readonly CommandUnit[],
+	mayAdmit: boolean,
+): SemanticBashGuardResult | undefined {
+	if (role !== "inbox" || input.baseKind === "deny") return undefined;
+	const isPrWrite = ({ argv, unknown }: CommandUnit) => githubMutationApproval(argv, unknown, true) !== undefined;
+	const hasPrWrite = units.some(isPrWrite) || (
+		input.analysis?.valid &&
+		!input.analysis.single?.strictlyLiteral &&
+		input.analysis.restrictionSegments.some(segment =>
+			extractCommandUnits(segment, null, { directory: input.cwd, sawSymlink: false, uncertain: false }, input)
+				.units.some(isPrWrite),
+		)
+	);
+	if (!hasPrWrite) return undefined;
+	const cliVerdict = evaluateBashCliPolicies(units, input.cliPolicies);
+	if (cliVerdict.kind === "deny" || cliVerdict.kind === "prompt") return cliVerdict;
+	const prompt = { kind: "prompt", reason: "Inbox pull request mutations require approval outside a verified pinned merge" } as const;
+	if (!mayAdmit) return prompt;
+	const merge = parseInboxMerge(role, input.analysis);
+	if (!merge) return prompt;
+	// Only the generic merge prompt is superseded, never a more specific operator rule.
+	const broadPrompt = /^(?:gh|ghx run (?:work|\*) --) pr merge(?: ?\*)?$/u;
+	if (input.baseKind === "prompt" && !broadPrompt.test(input.basePromptMatch ?? "")) return prompt;
+	return isVerifiedInboxMerge(merge, input) ? { kind: "allow" } : prompt;
+}
+
 /**
  * Evaluates semantic approval guards (protected Git/GitHub mutations, extension-tree writes,
  * and proven-safe Git feature-push/config-read/scratch-worktree exceptions) on top of the
@@ -1350,7 +1380,7 @@ function isBroadGitPromptRule(
  *
  * Never overrides a `deny` verdict.
  */
-export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): SemanticBashGuardResult {
+export function evaluateSemanticBashGuards(input: SemanticBashGuardInput, role?: string): SemanticBashGuardResult {
 	if (input.baseKind === "deny") return { kind: "none" };
 	const { command, analysis, allowedEnvVars, cwd, searchPath } = input;
 	if (!command.trim()) return { kind: "none" };
@@ -1364,6 +1394,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		return cliVerdict;
 	}
 
+	const inboxPr = evaluateInboxPrGuard(input, role, units, true);
+	if (inboxPr) return inboxPr;
 
 	const safeKinds = new Set<"config" | "push" | "worktree" | "readonly">();
 	const readOnlyGitSpellings: string[] = [];

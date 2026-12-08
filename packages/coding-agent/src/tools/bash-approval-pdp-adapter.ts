@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
 import {
+	evaluateInboxPrGuard,
 	evaluateSemanticBashGuards,
 	extractCommandUnits,
 	type SemanticBashGuardInput,
@@ -103,8 +104,12 @@ export function localSemanticBashPdpEvaluator(
 	request: AuthzenRequest,
 	runtime: SemanticBashGuardInput,
 ): AuthzenResponse {
+	const role = request.subject.type === "durable_role" ? request.subject.id : undefined;
+	return semanticResponse(request, evaluateSemanticBashGuards(runtime, role));
+}
+
+function semanticResponse(request: AuthzenRequest, result: SemanticBashGuardResult): AuthzenResponse {
 	const inputDigest = canonicalDigest(request);
-	const result = evaluateSemanticBashGuards(runtime);
 	if (result.kind === "deny") {
 		return {
 			decision: false,
@@ -306,7 +311,13 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 			{ directory: runtime.cwd, sawSymlink: false, uncertain: false },
 			runtime,
 		);
-		if (units.length <= 1) return evaluateRequest(request);
+		const role = request.subject.type === "durable_role" ? request.subject.id : undefined;
+		const withInboxFloor = (cedar: AuthzenResponse): AuthzenResponse => {
+			if (cedar.context.disposition === "deny") return cedar;
+			const local = evaluateInboxPrGuard(runtime, role, units, cedar.decision && cedar.context.disposition === "allow");
+			return local?.kind === "prompt" || local?.kind === "deny" ? semanticResponse(request, local) : cedar;
+		};
+		if (units.length <= 1) return withInboxFloor(evaluateRequest(request));
 		let strictest: AuthzenResponse | undefined;
 		const rank = (response: AuthzenResponse): number =>
 			response.context.disposition === "deny" ? 2 :
@@ -327,6 +338,6 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 			if (!strictest || rank(response) > rank(strictest)) strictest = response;
 			if (rank(response) === 2) break;
 		}
-		return strictest!;
+		return withInboxFloor(strictest!);
 	};
 }

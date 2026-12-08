@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,6 +7,11 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { extractCommandUnits, stripHeredocBodies } from "../../src/tools/bash-approval-guards";
+import {
+	buildBashAuthzenRequest,
+	createDurablePdpEvaluator,
+	evaluateBashApprovalViaPdp,
+} from "../../src/tools/bash-approval-pdp-adapter";
 
 function createBashTool(
 	settingsOverrides: Record<string, unknown> = {},
@@ -467,27 +472,398 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("allow");
 		});
 	});
-	it("respects explicit operator allow rules for ghx pr merge (e.g. inbox.yml), while still prompting without allow", () => {
-		const allowInbox = createBashTool(
-			{
-				"bash.patterns": [{ match: "ghx run work -- pr merge * --repo jubin-marut/*", approval: "allow" }],
+	describe("Inbox head-pinned merges", () => {
+		const repo = "jubin-marut/tooling";
+		const headSha = "a".repeat(40);
+		const baseSha = "b".repeat(40);
+		const merge = `gh pr merge 15 --repo ${repo} --merge --match-head-commit ${headSha}`;
+		const pull = {
+			head: { sha: headSha, ref: "topic", repo: { full_name: repo } },
+			base: { sha: baseSha, ref: "main", repo: { full_name: repo } },
+			changed_files: 1,
+		};
+		const rulesetId = 1729;
+		const ruleset = {
+			id: rulesetId,
+			source: repo,
+			source_type: "Repository",
+			target: "branch",
+			enforcement: "active",
+			bypass_actors: [],
+			conditions: { ref_name: { include: ["~ALL"], exclude: ["refs/heads/main"] } },
+			rules: [{ type: "update", parameters: { update_allows_fetch_and_merge: false } }],
+		};
+		const files = [{ filename: "src/index.ts", status: "modified" }];
+		const trustedBinary = "/usr/bin/true";
+		const pullPath = `repos/${repo}/pulls/15`;
+		const rulesetPath = `repos/${repo}/rulesets/${rulesetId}?includes_parents=false`;
+		const filesPath = `${pullPath}/files?per_page=100`;
+		const comparePath = `repos/${repo}/compare/${baseSha}...${headSha}?per_page=1`;
+		const realSpawnSync = Bun.spawnSync;
+		const workCedarDir = process.env.OMP_TEST_WORK_CEDAR_DIR;
+		const workPdpBin = process.env.OMP_TEST_DURABLE_PDP_BIN;
+		const workPdpPython = process.env.OMP_TEST_DURABLE_PDP_PYTHON ?? "python3";
+		const inputFor = (command: string, baseKind: "unmatched" | "prompt" | "deny" = "unmatched") => ({
+			command,
+			analysis: analyzeBashApproval(command, "bash"),
+			allowedEnvVars: [],
+			extensionRoot: "/tmp/extensions",
+			baseKind,
+			basePromptMatch: baseKind === "prompt" ? "gh pr merge *" : undefined,
+			matchesPattern: () => false,
+		});
+		let api: Map<string, unknown[]>;
+		let requests: string[];
+		let cedar: "allow" | "prompt" | "deny";
+		let initialRole: string | undefined;
+		let initialProdRepos: string | undefined;
+		let initialTargets: string | undefined;
+
+		beforeEach(() => {
+			initialRole = process.env.OMP_ROLE;
+			initialProdRepos = process.env.OMP_GITHUB_PROD_REPOS;
+			initialTargets = process.env.OMP_GITHUB_INBOX_MERGE_TARGETS;
+			process.env.OMP_ROLE = "inbox";
+			delete process.env.OMP_GITHUB_PROD_REPOS;
+			process.env.OMP_GITHUB_INBOX_MERGE_TARGETS = JSON.stringify([{ repo, base: "main", rulesetId }]);
+			api = new Map<string, unknown[]>([
+				[pullPath, [pull, pull]], [rulesetPath, [ruleset]], [filesPath, [files]], [comparePath, [files]],
+			]);
+			requests = [];
+			cedar = "allow";
+			spyOn(Bun, "which").mockReturnValue(trustedBinary);
+			spyOn(Bun, "spawnSync").mockImplementation((argv, options) => {
+				if (!Array.isArray(argv)) throw new Error("Expected an argument vector");
+				if (workPdpBin && argv[0] === workPdpBin) return realSpawnSync([workPdpPython, ...argv], options);
+				if (argv[0] === "/fixture/durable-pdp") {
+					return realSpawnSync(["/usr/bin/printf", "%s", JSON.stringify({
+						decision: cedar === "allow",
+						context: {
+							disposition: cedar,
+							reason_codes: cedar === "prompt" ? ["no_matching_allow"] : ["fixture-policy"],
+							obligations: [],
+						},
+					})]);
+				}
+				const apiIndex = argv.indexOf("api");
+				if (argv[0] !== trustedBinary || apiIndex === -1 ||
+					argv.slice(apiIndex + 1, apiIndex + 5).join(" ") !== "--hostname github.com --method GET") {
+					throw new Error("Expected an explicit GitHub GET");
+				}
+				const endpoint = argv[apiIndex + 5]!;
+				requests.push(endpoint);
+				const data = api.get(endpoint)?.shift();
+				return data === undefined
+					? realSpawnSync(["/usr/bin/false"])
+					: realSpawnSync(["/usr/bin/printf", "%s", JSON.stringify(data)]);
+			});
+		});
+
+		afterEach(() => {
+			spyOn(Bun, "which").mockRestore();
+			spyOn(Bun, "spawnSync").mockRestore();
+			if (initialRole === undefined) delete process.env.OMP_ROLE;
+			else process.env.OMP_ROLE = initialRole;
+			if (initialProdRepos === undefined) delete process.env.OMP_GITHUB_PROD_REPOS;
+			else process.env.OMP_GITHUB_PROD_REPOS = initialProdRepos;
+			if (initialTargets === undefined) delete process.env.OMP_GITHUB_INBOX_MERGE_TARGETS;
+			else process.env.OMP_GITHUB_INBOX_MERGE_TARGETS = initialTargets;
+		});
+
+		const policy = (command: string) => resolveApproval(
+			createBashTool({}, { cwd: "/tmp/inbox" }), { command }, "yolo",
+		).policy;
+
+		it.each([
+			merge,
+			merge.replace("--repo", "-R"),
+			merge.replace("gh ", "ghx run work -- "),
+			merge.replace("gh ", "ghx run work -- ").replace("--repo", "-R"),
+		])("allows verified %s", command => {
+			expect(policy(command)).toBe("allow");
+			expect(requests).toEqual([pullPath, rulesetPath, filesPath, comparePath, pullPath]);
+		});
+
+		it("only supersedes a broad merge prompt, not a repo-specific one", () => {
+			const generic = createBashTool({ "bash.patterns": [{ match: "gh pr merge *", approval: "prompt" }] });
+			const specific = createBashTool({
+				"bash.patterns": [{ match: `gh pr merge * --repo ${repo} *`, approval: "prompt" }],
+			});
+			expect(resolveApproval(generic, { command: merge }, "yolo").policy).toBe("allow");
+			expect(resolveApproval(specific, { command: merge }, "yolo").policy).toBe("prompt");
+			expect(requests).toEqual([pullPath, rulesetPath, filesPath, comparePath, pullPath]);
+		});
+
+		it("does not use evidence from github.com to approve another GitHub host", () => {
+			const bash = createBashTool({}, { cwd: "/tmp", env: { GH_HOST: "github.example" } });
+			expect(resolveApproval(bash, { command: merge }, "yolo").policy).toBe("prompt");
+			expect(requests).toEqual([]);
+		});
+
+		it.each([
+			`gh pr ready 15 --repo ${repo}`,
+			`gh pr close 15 --repo ${repo}`,
+			`gh pr reopen 15 --repo ${repo}`,
+			`gh pr edit 15 --repo ${repo} --base production`,
+			`gh pr review 15 --repo ${repo} --approve`,
+			`gh pr comment 15 --repo ${repo} --body hi`,
+			`gh pr create --repo ${repo} --title topic`,
+			`gh pr merge 15 --repo ${repo} --body --help`,
+			`true && ${merge} --admin`,
+			`${merge}; gh pr ready 15 --repo ${repo}`,
+			'true && gh pr "$operation" 15',
+			'true && "$gh" pr merge 15',
+			'true && gh "$group" merge 15',
+			'echo "$(gh pr close 15)"',
+			merge.replace(repo, "Marut-AI/tooling"),
+			merge.replace(repo, "jubin-marut/tooling-PROD"),
+			merge.replace(repo, "github.example/jubin-marut/tooling"),
+			merge.replace("gh ", "ghx run personal -- "),
+			merge.replace("gh ", "command gh "),
+			`OMP_ROLE=inbox ${merge}`,
+			merge.replace(" --merge", " --squash"),
+			merge.replace(" --merge", " --rebase"),
+			`${merge} --admin`,
+			`${merge} --auto`,
+			`${merge} --delete-branch`,
+			`${merge} --body "not part of approval"`,
+			merge.split(" --match-head-commit")[0]!,
+			merge.replace(headSha, "abc123"),
+			merge.replace(headSha, "g".repeat(40)),
+			merge.replace(headSha, '"$HEAD_SHA"'),
+			merge.replace("15", "feature/topic"),
+			`gh pr ready 15 --repo ${repo} && ${merge}`,
+			`ghx run work -- pr ready 15 --repo ${repo} && ${merge.replace("gh ", "ghx run work -- ")}`,
+			`${merge} | head -1`,
+			`${merge} >/tmp/merge-log`,
+			`echo preface; ${merge}`,
+		])("prompts without lookup for %s", command => {
+			expect(policy(command)).toBe("prompt");
+			expect(requests).toEqual([]);
+		});
+
+		it("does not grant by cwd, by command assignment, or to another role", () => {
+			delete process.env.OMP_ROLE;
+			expect(policy(merge)).toBe("prompt");
+			process.env.OMP_ROLE = "omp";
+			expect(policy(merge)).toBe("prompt");
+			expect(policy(`OMP_ROLE=inbox ${merge}`)).toBe("prompt");
+			expect(requests).toEqual([]);
+		});
+
+		it.each([
+			["allow", "allow"],
+			["prompt", "prompt"],
+			["deny", "deny"],
+		] as const)("preserves a non-Inbox operator %s rule", (approval, expected) => {
+			process.env.OMP_ROLE = "omp";
+			for (const command of [merge, merge.replace("gh ", "ghx run work -- "), `${merge} --delete-branch`]) {
+				const bash = createBashTool({ "bash.patterns": [{ match: command, approval }] });
+				expect(resolveApproval(bash, { command }, "yolo").policy).toBe(expected);
+			}
+			expect(requests).toEqual([]);
+		});
+
+		it.each([`${merge} --delete-branch`, "gh pr ready 15", "ghx run work -- pr edit 15 --title topic"])(
+			"turns a glob allow into a prompt for an Inbox mutation: %s", command => {
+				const bash = createBashTool({ "bash.patterns": [{ match: command, approval: "allow" }] });
+				expect(resolveApproval(bash, { command }, "yolo").policy).toBe("prompt");
+				expect(requests).toEqual([]);
 			},
-			{ cwd: "/tmp" },
 		);
-		expect(
-			resolveApproval(
-				allowInbox,
-				{ command: "ghx run work -- pr merge 15 --repo jubin-marut/agent-skills --merge --delete-branch" },
-				"yolo",
-			).policy,
-		).toBe("allow");
-		expect(
-			resolveApproval(
-				allowInbox,
-				{ command: "ghx run work -- pr merge 15 --repo Marut-AI/platform --merge" },
-				"yolo",
-			).policy,
-		).toBe("prompt");
+
+		it.each(["gh pr view 15", "gh pr close --help", 'true && echo "gh pr close 15"'])(
+			"does not prompt for a read or data containing a PR verb: %s", command => {
+				expect(policy(command)).toBe("allow");
+				expect(requests).toEqual([]);
+			},
+		);
+
+		it.each([
+			undefined,
+			"[]",
+			"{broken",
+			JSON.stringify([{ repo: "jubin-marut/other", base: "main", rulesetId }]),
+			JSON.stringify([{ repo, base: "*", rulesetId }]),
+			JSON.stringify([{ repo, base: "main", rulesetId }, { repo, base: "main", rulesetId }]),
+		])("prompts without a usable configured target: %s", value => {
+			if (value === undefined) delete process.env.OMP_GITHUB_INBOX_MERGE_TARGETS;
+			else process.env.OMP_GITHUB_INBOX_MERGE_TARGETS = value;
+			expect(policy(merge)).toBe("prompt");
+			expect(requests).toEqual([]);
+		});
+
+		it("prompts on an allowlist miss even for a normally non-production branch", () => {
+			api.set(pullPath, [{ ...pull, base: { ...pull.base, ref: "staging" } }]);
+			expect(policy(merge)).toBe("prompt");
+			expect(requests).toEqual([pullPath]);
+		});
+
+		it.each([
+			["a disabled ruleset", { ...ruleset, enforcement: "disabled" }],
+			["an evaluation-only ruleset", { ...ruleset, enforcement: "evaluate" }],
+			["a tag ruleset", { ...ruleset, target: "tag" }],
+			["a different ruleset ID", { ...ruleset, id: rulesetId + 1 }],
+			["a ruleset from another repo", { ...ruleset, source: "jubin-marut/other" }],
+			["an inherited ruleset", { ...ruleset, source_type: "Organization" }],
+			["an undisclosed bypass list", { ...ruleset, bypass_actors: undefined }],
+			["a configured bypass", { ...ruleset, bypass_actors: [{ actor_id: 17 }] }],
+			["a bypass for the current actor", { ...ruleset, current_user_can_bypass: "always" }],
+			["a ruleset that doesn't protect newly created branches", {
+				...ruleset, conditions: { ref_name: { include: ["refs/heads/production"], exclude: ["refs/heads/main"] } },
+			}],
+			["a ruleset excluding another branch", {
+				...ruleset, conditions: { ref_name: { include: ["~ALL"], exclude: ["refs/heads/main", "refs/heads/prod"] } },
+			}],
+			["a ruleset with a wildcard exclusion", {
+				...ruleset, conditions: { ref_name: { include: ["~ALL"], exclude: ["refs/heads/main*"] } },
+			}],
+			["a ruleset without a branch update restriction", { ...ruleset, rules: [{ type: "creation" }] }],
+			["a ruleset whose update behavior is undisclosed", { ...ruleset, rules: [{ type: "update" }] }],
+			["a ruleset allowing upstream fetch and merge", {
+				...ruleset, rules: [{ type: "update", parameters: { update_allows_fetch_and_merge: true } }],
+			}],
+		])("prompts for %s even at the allowlisted current base", (_label, result) => {
+			api.set(rulesetPath, [result]);
+			expect(policy(merge)).toBe("prompt");
+		});
+
+		it("blocks the configured production repository without lookup", () => {
+			process.env.OMP_GITHUB_PROD_REPOS = "another, JUBIN-MARUT/Tooling";
+			expect(policy(merge)).toBe("prompt");
+			expect(requests).toEqual([]);
+		});
+
+		it.each(["prod", "production", "release/current"])("prompts for a %s base", ref => {
+			process.env.OMP_GITHUB_INBOX_MERGE_TARGETS = JSON.stringify([{ repo, base: ref, rulesetId }]);
+			api.set(pullPath, [{ ...pull, base: { ...pull.base, ref } }]);
+			expect(policy(merge)).toBe("prompt");
+		});
+
+		it.each(["staging", "kstage"])("allows a verified non-production %s base", ref => {
+			process.env.OMP_GITHUB_INBOX_MERGE_TARGETS = JSON.stringify([{ repo, base: ref, rulesetId }]);
+			api.set(rulesetPath, [{
+				...ruleset, conditions: { ref_name: { include: ["~ALL"], exclude: [`refs/heads/${ref}`] } },
+			}]);
+			const pr = { ...pull, base: { ...pull.base, ref } };
+			api.set(pullPath, [pr, pr]);
+			expect(policy(merge)).toBe("allow");
+		});
+
+		it.each([
+			["a different head", { ...pull, head: { ...pull.head, sha: "c".repeat(40) } }],
+			["a fork head", { ...pull, head: { ...pull.head, repo: { full_name: "fork/tooling" } } }],
+			["a different base repository", { ...pull, base: { ...pull.base, repo: { full_name: "other/tooling" } } }],
+			["an ambiguous PR response", { head: { sha: headSha } }],
+			["more files than the bounded lookup can verify", { ...pull, changed_files: 101 }],
+		])("prompts for %s", (_label, result) => {
+			api.set(pullPath, [result]);
+			expect(policy(merge)).toBe("prompt");
+		});
+
+		it.each([
+			"deploy/app.yml", ".github/workflows/release.yml", "infra/terraform/main.tf", "manifests/prod/app.yml",
+			"policies/cedar/bash/policies.cedar", "omp/bash-approval-overrides.work.json", "nix/flake.nix",
+			"bin/perms-work", "fixtures/secrets.json", ".config/nested/work-credential.json",
+			"certs/server.pem", "certs/signing.key", "auth/access-token.json",
+		])("prompts for a change under %s", filename => {
+			api.set(filesPath, [[{ filename, status: "modified" }]]);
+			expect(policy(merge)).toBe("prompt");
+		});
+
+		it("prompts for a rename out of a protected directory", () => {
+			api.set(filesPath, [[{ filename: "src/new.ts", previous_filename: "deploy/old.ts", status: "renamed" }]]);
+			expect(policy(merge)).toBe("prompt");
+		});
+
+		it.each([pullPath, rulesetPath, filesPath, comparePath])("prompts if a GitHub GET fails: %s", endpoint => {
+			api.delete(endpoint);
+			expect(policy(merge)).toBe("prompt");
+		});
+
+		it("prompts on incomplete or uncorroborated file evidence", () => {
+			api.set(filesPath, [[]]);
+			expect(policy(merge)).toBe("prompt");
+			api.set(pullPath, [pull]);
+			api.set(rulesetPath, [ruleset]);
+			api.set(filesPath, [files]);
+			api.set(comparePath, [[{ filename: "elsewhere/index.ts", status: "modified" }]]);
+			expect(policy(merge)).toBe("prompt");
+		});
+
+		it("prompts when the PR is retargeted during verification", () => {
+			api.set(pullPath, [pull, { ...pull, base: { ...pull.base, ref: "production" } }]);
+			expect(policy(merge)).toBe("prompt");
+		});
+
+		it.each([
+			["allow", merge, "allow"],
+			// A Cedar permit cannot authorize wrong-shaped or chained Inbox PR mutations.
+			["allow", `${merge} --admin`, "prompt"],
+			["allow", `gh pr ready 15 --repo ${repo} && ${merge}`, "prompt"],
+			["prompt", merge, "prompt"],
+			["deny", merge, "deny"],
+		] as const)("intersects Cedar %s with the local floor for %s", (disposition, command, expected) => {
+			cedar = disposition;
+			const evaluator = createDurablePdpEvaluator({ binPath: "/fixture/durable-pdp", cedarDir: "/fixture/cedar" });
+			expect(evaluateBashApprovalViaPdp(inputFor(command), evaluator, () => ({
+				verdict: "allow", reason: "fuzzy fixture",
+			})).kind).toBe(expected);
+		});
+
+		describe.skipIf(!workCedarDir || !workPdpBin)("real Work Cedar policy", () => {
+			const evaluator = createDurablePdpEvaluator({
+				binPath: workPdpBin!, cedarDir: workCedarDir!, timeoutMs: 5_000,
+			});
+
+			it("changes the real Work Cedar --admin allow into an Inbox prompt", () => {
+				const input = inputFor(`${merge} --admin`);
+				const raw = realSpawnSync([workPdpPython, workPdpBin!, "evaluate", "--cedar-dir", workCedarDir!], {
+					stdin: Buffer.from(JSON.stringify(buildBashAuthzenRequest(input))),
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				expect(raw.exitCode).toBe(0);
+				const cedarResponse = JSON.parse(raw.stdout.toString());
+				expect(cedarResponse.context.disposition).toBe("allow");
+				expect(cedarResponse.context.reason_codes).toContain("allow-inbox-work-tooling-merge");
+				expect(evaluateBashApprovalViaPdp(input, evaluator).kind).toBe("prompt");
+			});
+
+			it.each([
+				[merge, "unmatched", "allow"],
+				[`true && ${merge}`, "unmatched", "allow"],
+				[`true && ${merge}`, "prompt", "prompt"],
+				[`true && ${merge} --admin`, "unmatched", "prompt"],
+				[`x; ${merge} --admin`, "unmatched", "prompt"],
+				[`gh pr ready 15 --repo ${repo} && ${merge}`, "unmatched", "prompt"],
+				[`${merge}; gh pr ready 15 --repo ${repo}`, "unmatched", "prompt"],
+				[merge.replace(" --merge", " --squash"), "unmatched", "prompt"],
+				['true && gh pr "$operation" 15', "unmatched", "prompt"],
+				['true && echo "gh pr close 15"', "unmatched", "allow"],
+			] as const)("evaluates %s with base %s as %s", (command, baseKind, expected) => {
+				expect(evaluateBashApprovalViaPdp(inputFor(command, baseKind), evaluator).kind).toBe(expected);
+			});
+
+			it.each(["[]", JSON.stringify([{ repo, base: "*", rulesetId }])])(
+				"keeps prompting with no exact target admission: %s", targets => {
+					process.env.OMP_GITHUB_INBOX_MERGE_TARGETS = targets;
+					expect(evaluateBashApprovalViaPdp(inputFor(merge), evaluator).kind).toBe("prompt");
+					expect(requests).toEqual([]);
+				},
+			);
+
+			it.each([
+				[merge, "unmatched", "prompt"],
+				["gh pr ready 15", "unmatched", "allow"],
+				["gh pr edit 15 --title topic", "unmatched", "allow"],
+				["gh pr view 15", "deny", "deny"],
+			] as const)("preserves non-Inbox Cedar outcomes for %s (base %s)", (command, baseKind, expected) => {
+				process.env.OMP_ROLE = "firstmate";
+				expect(evaluateBashApprovalViaPdp(inputFor(command, baseKind), evaluator).kind).toBe(expected);
+				expect(requests).toEqual([]);
+			});
+		});
 	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
