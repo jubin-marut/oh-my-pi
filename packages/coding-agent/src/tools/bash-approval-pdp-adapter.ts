@@ -132,6 +132,20 @@ export function localSemanticBashPdpEvaluator(
 			},
 		};
 	}
+	if (result.kind === "clear-git-config-prompt") {
+		return {
+			decision: false,
+			context: {
+				disposition: "unknown",
+				reason_codes: result.coversAllUnits
+					? ["git_config_prompt_exemption", "all_units_covered"]
+					: ["git_config_prompt_exemption"],
+				obligations: [],
+				catalog_digest: LOCAL_CATALOG_DIGEST,
+				input_digest: inputDigest,
+			},
+		};
+	}
 	if (result.kind === "allow") {
 		return {
 			decision: true,
@@ -225,6 +239,9 @@ export function evaluateBashApprovalViaPdp(
 	}
 	if (response.decision && disposition === "allow") {
 		return { kind: "allow" };
+	}
+	if (disposition === "unknown" && reason_codes.includes("git_config_prompt_exemption")) {
+		return { kind: "clear-git-config-prompt", coversAllUnits: reason_codes.includes("all_units_covered") };
 	}
 	if (disposition === "unknown" && reason_codes.includes("no_semantic_override")) {
 		return { kind: "none" };

@@ -46,7 +46,7 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
-import { isBroadGitConfigPrompt } from "./bash-cli-policy";
+import { BROAD_GIT_CONFIG_PROMPTS, isBroadGitConfigPrompt } from "./bash-cli-policy";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
@@ -749,6 +749,7 @@ function resolveBashPatternDecision(
 	compoundClauses: readonly (ApprovalAndClause & { simple: ApprovalSimpleCommand })[] | null,
 	patternRules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
+	allowProvenConfigClauses = false,
 ): BashPatternDecision {
 	if (compoundClauses) {
 		let promptRule: MatchedBashRule | undefined;
@@ -775,7 +776,17 @@ function resolveBashPatternDecision(
 			);
 			if (segmentRule?.approval === "deny") return { kind: "deny", rule: segmentRule };
 			if (segmentRule?.approval === "prompt" && (!promptRule || segmentRule.operandPrompt)) promptRule = segmentRule;
-			if (!segmentRule) hasUnmatchedSegment = true;
+			if (
+				!segmentRule &&
+				!(
+					allowProvenConfigClauses &&
+					clause.restrictionSegments.some(segment =>
+						BROAD_GIT_CONFIG_PROMPTS.some(match => commandMatchesBashApprovalPattern(segment, match)),
+					)
+				)
+			) {
+				hasUnmatchedSegment = true;
+			}
 		}
 		if (promptRule) return { kind: "prompt", rule: promptRule };
 		return hasUnmatchedSegment ? { kind: "unmatched" } : { kind: "allow" };
@@ -1244,6 +1255,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					? view.rules.filter(rule => rule.approval !== "prompt" || !isBroadGitConfigPrompt(rule.match))
 					: view.rules,
 				view.allowedEnvVars,
+				skipGitConfigPrompts,
 			);
 		const decision = patternDecision(policy);
 		// Project layers may tighten the operator's `bash.patterns`, never loosen
@@ -1327,10 +1339,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			};
 		}
 		if (
-			semantic.kind === "allow" &&
+			semantic.kind === "clear-git-config-prompt" &&
 			prompted &&
 			!prompted.rule.operandPrompt &&
-			gitConfigWriteEnabled &&
 			isBroadGitConfigPrompt(prompted.rule.match)
 		) {
 			// Exempt the broad Git config prompts, not another restriction in the
@@ -1356,6 +1367,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					reason: `Prompt required by bash pattern: ${otherPrompt.rule.match}`,
 				};
 			}
+			return semantic.coversAllUnits || sessionRemainder.kind === "allow"
+				? { tier: "write", policy: "allow" }
+				: "exec";
 		}
 		if (prompted && (prompted.rule.operandPrompt || semantic.kind !== "allow")) {
 			return {

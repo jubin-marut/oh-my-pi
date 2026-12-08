@@ -78,10 +78,12 @@ function makeBash(
 	cliPolicies: BashCliPolicies = CLI_POLICIES,
 	cwd = "/tmp",
 	patterns: BashApprovalPatternRule[] = [],
+	allowCompound = false,
 ) {
 	const settings = Settings.isolated({
 		"bash.cliPolicies": cliPolicies,
 		"bash.patterns": patterns,
+		"bash.allowCompoundCommands": allowCompound,
 	});
 	const session = {
 		cwd,
@@ -165,6 +167,63 @@ describe("opt-in Git identity writes", () => {
 		const withoutGlobs = makeBash(policies, "/private/tmp");
 		expect(resolveApproval(withoutGlobs, { command: "git config user.email x" }, "always-ask"))
 			.toMatchObject({ policy: "allow", source: "tool" });
+	});
+
+	it.each([
+		["git config user.email t@t", "whoami", "prompt"],
+		["git config user.email t@t", "touch /tmp/x", "prompt"],
+		["git config user.email t@t", "rm /tmp/x", "deny"],
+		["git config user.email t@t", "curl https://example.invalid", "prompt"],
+		["git config user.email t@t", "git config credential.helper example", "prompt"],
+		["git config core.sparseCheckout", "whoami", "prompt"],
+		["git config core.sparseCheckout", "touch /tmp/x", "prompt"],
+		["git config core.sparseCheckout", "rm /tmp/x", "deny"],
+		["git config core.sparseCheckout", "curl https://example.invalid", "prompt"],
+		["git config core.sparseCheckout", "git config credential.helper example", "prompt"],
+	])("preserves the standalone verdict when %s is combined with %s", (config, other, expected) => {
+		const tool = makeBash(policies, "/private/tmp", [
+			{ match: "git config *", approval: "prompt" },
+			{ match: "rm *", approval: "deny" },
+			{ match: "curl *", approval: "prompt" },
+		]);
+		const approval = (command: string) => resolveApproval(tool, { command }, "always-ask").policy;
+		expect(approval(config)).toBe("allow");
+		expect(approval(other)).toBe(expected);
+		for (const separator of ["\n", "; ", " && ", " || ", " | "]) {
+			const command = `${config}${separator}${other}`;
+			expect(approval(command), command).toBe(expected);
+		}
+	});
+
+	it("uses the mode's fallback for an unmatched remainder and explicitly approves config-only lists", () => {
+		expect(resolve("git config user.email t@t; whoami")).toMatchObject({ policy: "allow", source: "mode" });
+		expect(
+			resolveApproval(bash, { command: "git config user.email t@t; git config core.sparseCheckout" }, "always-ask"),
+		).toMatchObject({ policy: "allow", source: "tool" });
+	});
+
+	it("combines a config proof with a normal compound allow, not a literal-only fallback", () => {
+		const tool = makeBash(
+			policies,
+			"/private/tmp",
+			[
+				{ match: "git config *", approval: "prompt" },
+				{ match: "whoami", approval: "allow" },
+			],
+			true,
+		);
+		for (const [command, expected] of [
+			["git config user.email t@t && whoami", "allow"],
+			["git config user.email t@t; whoami", "prompt"],
+		] as const) {
+			expect(resolveApproval(tool, { command }, "always-ask").policy, command).toBe(expected);
+		}
+	});
+
+	it("does not exempt an unproven config write inside a substitution", () => {
+		expect(
+			resolve(`git config user.email t@t; printf '%s' "$(git config credential.helper example)"`).policy,
+		).toBe("prompt");
 	});
 });
 

@@ -3,7 +3,12 @@ import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
 import { githubMutationApproval } from "./bash-approval-github-guard";
 import type { BashCliPolicies } from "../exec/settings";
-import { evaluateBashCliPolicies, isBroadGitConfigPrompt, matchesKeyRead } from "./bash-cli-policy";
+import {
+	BROAD_GIT_CONFIG_PROMPTS,
+	evaluateBashCliPolicies,
+	isBroadGitConfigPrompt,
+	matchesKeyRead,
+} from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
@@ -47,7 +52,8 @@ export type SemanticBashGuardResult =
 	| { kind: "none" }
 	| { kind: "deny"; reason: string }
 	| { kind: "prompt"; reason: string }
-	| { kind: "allow" };
+	| { kind: "allow" }
+	| { kind: "clear-git-config-prompt"; coversAllUnits: boolean };
 
 /**
  * Inspect raw prefixes before normalization can erase a symlink followed by `..`.
@@ -1473,9 +1479,8 @@ export function extractCommandUnits(
 
 function isBroadGitPromptRule(
 	match: string,
-	safeKind: "config" | "push" | "worktree" | "worktree-discard" | "worktree-force-remove",
+	safeKind: "push" | "worktree" | "worktree-discard" | "worktree-force-remove",
 ): boolean {
-	if (safeKind === "config") return /^git config(?: \*)?$/u.test(match);
 	if (safeKind === "push") {
 		return /^(?:git (?:-\* )?push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
 	}
@@ -1549,8 +1554,12 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	}
 
 	const configPolicy = input.cliPolicies?.git?.subcommands?.config;
+	const configSegments =
+		input.baseKind === "prompt" && input.basePromptMatch && isBroadGitConfigPrompt(input.basePromptMatch)
+			? new Map<string, number>()
+			: undefined;
 
-	const safeKinds = new Set<"config" | "push" | "worktree" | "readonly">();
+	const safeKinds = new Set<"push" | "worktree" | "readonly">();
 	const readOnlyGitSpellings: string[] = [];
 	let nonCdUnits = 0;
 	let allUnitsSafe = true;
@@ -1692,7 +1701,11 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		if (sub === "config") {
 			gitConfigCount++;
 			if (isReadOnlyConfig || approvedConfigWrite) {
-				safeKinds.add("config");
+				if (configSegments) {
+					// Match the native restriction projection, which joins decoded nonempty words.
+					const segment = argv.filter(Boolean).join(" ");
+					configSegments.set(segment, (configSegments.get(segment) ?? 0) + 1);
+				}
 				continue;
 			}
 			allGitConfigsAllowed = false;
@@ -1752,11 +1765,25 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			return { kind: "allow" };
 		}
 		if (
-			gitConfigCount > 0 &&
+			configSegments?.size &&
 			allGitConfigsAllowed &&
-			(approvedConfigWrites ? isBroadGitConfigPrompt(promptMatch) : isBroadGitPromptRule(promptMatch, "config"))
+			analysis?.valid &&
+			!analysis.restrictionIncomplete
 		) {
-			return { kind: "allow" };
+			let coversAllUnits = gitConfigCount === units.length;
+			for (const segment of analysis.restrictionSegments) {
+				const covered = configSegments.get(segment) ?? 0;
+				if (covered > 0) {
+					configSegments.set(segment, covered - 1);
+				} else if (BROAD_GIT_CONFIG_PROMPTS.some(rule => input.matchesPattern(segment, rule))) {
+					// An unproven config invocation can live in a substitution or another
+					// restriction segment not represented in the semantic unit list.
+					return { kind: "none" };
+				} else {
+					coversAllUnits = false;
+				}
+			}
+			return { kind: "clear-git-config-prompt", coversAllUnits };
 		}
 		if (
 			gitWorktreeRemoveCount > 0 &&
@@ -1767,7 +1794,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		}
 		if (allUnitsSafe && safeKinds.size === 1) {
 			const [only] = safeKinds;
-			if (only === "config" || only === "push" || only === "worktree") {
+			if (only === "push" || only === "worktree") {
 				if (isBroadGitPromptRule(promptMatch, only)) return { kind: "allow" };
 			}
 			if (only === "readonly" && readOnlyGitSpellings.every(s => !input.matchesPattern(s, promptMatch))) {

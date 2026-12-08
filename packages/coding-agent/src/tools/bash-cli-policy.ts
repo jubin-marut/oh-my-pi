@@ -87,9 +87,16 @@ function matchesKeyWrite(
 	return value === "-" || !value.startsWith("-");
 }
 
+export const BROAD_GIT_CONFIG_PROMPTS: readonly string[] = [
+	"git config",
+	"git config *",
+	"git -C * config",
+	"git -C * config *",
+];
+
 /** The generic patterns this policy may supersede; narrower Git rules remain binding. */
 export function isBroadGitConfigPrompt(pattern: string): boolean {
-	return /^git (?:-C \* )?config(?: \*)?$/u.test(pattern);
+	return BROAD_GIT_CONFIG_PROMPTS.includes(pattern);
 }
 
 type AuthorizeKeyWrite<Unit> = (unit: Unit, cli: string, subcommand: string) => boolean;
