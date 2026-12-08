@@ -499,6 +499,106 @@ function isGitConfigRead(args: readonly string[]): boolean {
 	return read ? operands.length <= 2 : operands.length === 1 || (show && operands.length === 0);
 }
 
+const REVIEW_SCRATCH_PATH = /^(?:\/private)?\/tmp\/(?:agent-review(?:\/|$)|review|pr[0-9])/u;
+const PR_REVIEW_REF = /^refs\/remotes\/pr\/[0-9]+$/u;
+
+/** Prove the operand itself is a direct, non-symlink child of a reserved scratch directory. */
+function reviewWorktreeTarget(directory: string, operand: string): string | undefined {
+	if (!operand || operand.startsWith("-") || operand.split("/").includes("..")) return undefined;
+	const target = path.resolve(directory, operand);
+	const parent = path.dirname(target);
+	const name = path.basename(target);
+	try {
+		const temp = fs.realpathSync("/tmp");
+		const review = path.join(temp, "agent-review");
+		const inReviewRoot = parent === "/tmp/agent-review" || parent === review;
+		if (inReviewRoot) {
+			if (!fs.lstatSync(review).isDirectory()) return undefined;
+		} else if (
+			(parent !== "/tmp" && parent !== temp) ||
+			(!name.startsWith("review") && !/^pr[0-9]+$/u.test(name))
+		) {
+			return undefined;
+		}
+		if (!fs.lstatSync(target).isDirectory()) return undefined;
+		const resolved = fs.realpathSync(target);
+		return resolved === path.join(inReviewRoot ? review : temp, name) ? resolved : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function isRegisteredReviewWorktree(git: GitApprovalCommand, target: string): boolean {
+	// NUL termination keeps whitespace in a directory or lock reason from changing record boundaries.
+	const records = approvalGitOutput(git, ["worktree", "list", "--porcelain", "-z"], true)?.split("\0\0");
+	if (!records) return false;
+	for (let i = 1; i < records.length; i++) {
+		// Git always lists the main worktree first, including for a bare repository.
+		const [entry, ...attrs] = records[i]!.split("\0");
+		if (!entry?.startsWith("worktree ") || attrs.some(attr => attr === "locked" || attr.startsWith("locked "))) continue;
+		try {
+			if (fs.realpathSync(entry.slice("worktree ".length)) !== target) continue;
+			const head = attrs.find(attr => attr.startsWith("HEAD "))?.slice("HEAD ".length);
+			const branch = attrs.find(attr => attr.startsWith("branch "))?.slice("branch ".length);
+			return head !== undefined && isWorktreeHeadReachable(git, head, branch);
+		} catch {
+			// Ignore stale registrations; the target itself must exist.
+		}
+	}
+	return false;
+}
+
+type ReviewCleanup = "remove" | "prune" | "ref";
+
+function reviewCleanupKind(git: GitApprovalCommand, argv: readonly string[]): ReviewCleanup | undefined {
+	if (argv[0] !== "git" || argv[1] !== "-C") return undefined;
+	if (git.argv[1] === "update-ref" && git.argv.includes("-d", 2)) return "ref";
+	if (git.argv[1] !== "worktree") return undefined;
+	if (git.argv[2] === "prune") return "prune";
+	if (
+		git.argv[2] === "remove" &&
+		git.argv.slice(3).some(operand =>
+			REVIEW_SCRATCH_PATH.test(operand) ||
+			(git.directory !== undefined && REVIEW_SCRATCH_PATH.test(path.resolve(git.directory, operand))),
+		)
+	) return "remove";
+	return undefined;
+}
+
+function canAllowReviewCleanup(kind: ReviewCleanup, git: GitApprovalCommand, argv: readonly string[]): boolean {
+	// The raw argv may have extra global flags that the normalized argv has already stripped.
+	if (!argv[2] || argv.length !== git.argv.length + 2 || !git.directory || git.unknown || git.pathUncertain) {
+		return false;
+	}
+	const args = git.argv;
+	if (kind === "ref") {
+		return args.length === 5 && args[2] === "--no-deref" && args[3] === "-d" && PR_REVIEW_REF.test(args[4]!);
+	}
+	if (kind === "prune") {
+		const flags = args.slice(3);
+		return (
+			flags.length <= 2 &&
+			new Set(flags).size === flags.length &&
+			flags.every(flag => flag === "-v" || flag === "--dry-run")
+		);
+	}
+	const operand = args.length === 4 ? args[3] : args.length === 5 && args[3] === "--force" ? args[4] : undefined;
+	const target = operand && reviewWorktreeTarget(git.directory, operand);
+	return !!target && isRegisteredReviewWorktree(git, target);
+}
+
+function isGenericReviewCleanupPrompt(kind: ReviewCleanup, match: string): boolean {
+	if (kind === "remove") {
+		return match === "git -C * worktree remove *" ||
+			isBroadGitPromptRule(match, "worktree-force-remove") ||
+			match === "git -C * worktree remove --force*";
+	}
+	if (kind === "ref") {
+		return match === "git -C * update-ref *" || match === "git -C * update-ref --no-deref -d *";
+	}
+	return match === "git -C * worktree prune" || match === "git -C * worktree prune*";
+}
+
 function isSafeWorktreeRemoval(git: GitApprovalCommand): boolean {
 	if (git.configOverride || git.repositoryOverride || git.unknown || !git.directory || git.argv[2] !== "remove") {
 		return false;
@@ -524,7 +624,11 @@ function isSafeWorktreeRemoval(git: GitApprovalCommand): boolean {
 	});
 	const head = entry && /^HEAD ([0-9a-f]+)$/mu.exec(entry)?.[1];
 	const branch = entry && /^branch (.+)$/mu.exec(entry)?.[1];
-	if (!head) return false;
+	return head !== undefined && isWorktreeHeadReachable(git, head, branch);
+}
+
+function isWorktreeHeadReachable(git: GitApprovalCommand, head: string, branch?: string): boolean {
+	if (!/^[0-9a-f]{40,64}$/u.test(head)) return false;
 	const args = ["rev-list", "--max-count=1", head, "--not", "--single-worktree"];
 	if (branch) args.push(`--exclude=${branch}`);
 	args.push("--all");
@@ -1052,6 +1156,29 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		const hasProtectedEnv = assignNames.some(name => /^(?:GIT_|MARUT_)/u.test(name));
 		const cleanEnv = !hasProtectedEnv && assignNames.every(name => allowedEnvVars.includes(name));
 		const semanticEligible = strictlyLiteral && !sawNonLiteralChain && cleanEnv;
+
+		const cleanup = reviewCleanupKind(git, argv);
+		if (cleanup) {
+			const eligible =
+				analysis?.single &&
+				!analysis.hasComment &&
+				semanticEligible &&
+				assignNames.length === 0 &&
+				canAllowReviewCleanup(cleanup, git, argv);
+			if (
+				eligible &&
+				(input.baseKind !== "prompt" ||
+					(input.basePromptMatch && isGenericReviewCleanupPrompt(cleanup, input.basePromptMatch)))
+			) {
+				return { kind: "allow" };
+			}
+			if (!eligible && cleanup !== "prune") {
+				return { kind: "prompt", reason: `git review cleanup (${cleanup} not proven safe)` };
+			}
+			// Preserve stronger prompts; do not let the legacy worktree exception reclassify this candidate.
+			allUnitsSafe = false;
+			continue;
+		}
 
 		if (sub === "push") {
 			gitPushCount++;
