@@ -464,6 +464,7 @@ export class HostLink implements MCPTransport {
 				previous?.host.tunnel.close();
 				previous?.host.release();
 			}
+			if (this.#generation !== generation) return;
 			this.#retaking = undefined;
 			// Compared after the attach: its era probe may have refreshed the credentials too.
 			const identityChanged =
@@ -545,6 +546,9 @@ export class HostLink implements MCPTransport {
 	}
 
 	#receive(attached: Attached, line: string): void {
+		// A retired tunnel can still deliver buffered frames. Only the current attachment
+		// can resolve its owner's requests or publish child/catalog notifications.
+		if (this.#attached !== attached) return;
 		try {
 			const message: unknown = JSON.parse(line);
 			if (!isRecord(message)) return;

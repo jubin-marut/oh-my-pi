@@ -2235,7 +2235,7 @@ export class MCPManager implements MCPManagerApi {
 			access: this.hostAccess,
 			roots: () => projectRoots(this.cwd),
 			onNotification: (method, params) => {
-				this.#handleServerNotification(name, method, params);
+				if (this.#serverScopes.get(name) === scope) this.#handleServerNotification(name, method, params);
 			},
 			// A connect given up on may still attach and report; only the registered one speaks for the server.
 			onStatus: status => {
@@ -2251,7 +2251,8 @@ export class MCPManager implements MCPManagerApi {
 					);
 				}
 			},
-			onReattach: change => this.#linkReattached(name, change),
+			onReattach: change =>
+				this.#serverScopes.get(name) === scope ? this.#linkReattached(name, change) : undefined,
 			// From the first attach on: the era probe is where a stale token is refused first.
 			onAuthError: this.#authRefreshHook(config),
 		});
@@ -2429,9 +2430,10 @@ export class MCPManager implements MCPManagerApi {
 		try {
 			serverTools = await listTools(connection);
 		} catch (error) {
-			if (callProvoked) this.#callProvokedToolRefreshes.add(name);
+			if (callProvoked && this.#connections.get(name) === connection) this.#callProvokedToolRefreshes.add(name);
 			throw error;
 		}
+		if (this.#connections.get(name) !== connection) return;
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
 		const customTools = MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name));
 		if (callProvoked) this.#scopeAddedTools(name, customTools);

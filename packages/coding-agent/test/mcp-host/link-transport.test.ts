@@ -178,6 +178,29 @@ describe("HostLink", () => {
 		});
 	});
 
+	it("accepts a completion only on the prepared attachment, not its cloned or retired tunnel", async () => {
+		const original = await connected();
+		const retired = host.tunnel;
+		await original.retarget(REMOTE_SPEC);
+		const prepared = host.tunnel;
+		const clone = await connected();
+		const cloneTunnel = host.tunnel;
+
+		const completion = original.request("tools/list");
+		const cloneCompletion = clone.request("tools/list");
+		const request = await prepared.next("tools/list");
+		const cloneRequest = await cloneTunnel.next("tools/list");
+		expect(cloneRequest.id).toBe(request.id);
+
+		cloneTunnel.push({ id: cloneRequest.id, result: { tools: [{ name: "clone" }] } });
+		expect(await cloneCompletion).toEqual({ tools: [{ name: "clone" }] });
+		retired.push({ id: request.id, result: { tools: [{ name: "retired" }] } });
+		retired.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "running", pid: 41, links: 1 } });
+		prepared.push({ id: request.id, result: { tools: [{ name: "prepared" }] } });
+		expect(await completion).toEqual({ tools: [{ name: "prepared" }] });
+		expect(original.status).toBeUndefined();
+	});
+
 	it("refreshes credentials on a 401, retargets to them and retries the request once", async () => {
 		const link = await connected();
 		let refreshes = 0;
