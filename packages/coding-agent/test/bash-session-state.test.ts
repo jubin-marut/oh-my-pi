@@ -240,6 +240,34 @@ posixIt("runs the bound executable after a PATH shim is retargeted", async () =>
 	expect(result.content.find(block => block.type === "text")?.text.trim()).toBe("bound-output");
 });
 
+posixIt("binds a literal force removal allowed by mode after the blanket prompt is lifted", async () => {
+	const shim = path.join(cwd, "rm");
+	const untrusted = path.join(cwd, "local-rm");
+	const operand = path.join(cwd, "scratch~");
+	await Bun.write(operand, "disposable fixture");
+	await Bun.write(untrusted, "#!/bin/sh\nprintf 'untrusted rm\\n'\n");
+	await fs.chmod(untrusted, 0o700);
+	await fs.symlink("/bin/rm", shim);
+	const settings = Settings.isolated({
+		"bash.autoBackground.enabled": false,
+		"bash.patterns": [{ match: "rm -*f* *~", approval: "prompt" }],
+	});
+	using _shell = spyOn(settings, "getShellConfig").mockReturnValue({
+		shell: "/bin/bash",
+		args: ["-c"],
+		env: { PATH: `${cwd}:/usr/bin:/bin` },
+		prefix: undefined,
+	});
+	const tool = bashTool({}, { settings });
+	const input = { command: "rm -f scratch~" };
+	expect((await resolveApproval(tool, input, "yolo")).policy).toBe("allow");
+	await fs.unlink(shim);
+	await fs.symlink(untrusted, shim);
+	expect((await resolveApproval(tool, { ...input }, "yolo")).policy).toBe("prompt");
+	await tool.execute("bound-force-removal", input);
+	expect(await Bun.file(operand).exists()).toBe(false);
+});
+
 posixIt("isolates out-of-order approval results for native, service, and interpreter launches", async () => {
 	const native = { command: "printf bound-output" };
 	const service = { command: "printf service-output", name: "never-started" };

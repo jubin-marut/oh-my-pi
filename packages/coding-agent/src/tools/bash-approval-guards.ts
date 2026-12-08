@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
 import { githubMutationApproval } from "./bash-approval-github-guard";
@@ -1558,6 +1559,47 @@ export function extractCommandUnits(
 function strictlySequentialSegment(segment: { start: number; before: string; after: string }): boolean {
 	return (segment.start === 0 || isSequentialSeparator(segment.before)) &&
 		(segment.after === "" || isSequentialSeparator(segment.after));
+}
+
+/** Project a literal rm with a standalone -f, optionally followed by --. */
+export function stripLiteralRmForce(
+	simple: ApprovalSimpleCommand,
+	rawWords: readonly string[],
+	endOfOptions: number,
+): (ApprovalSimpleCommand & { rawWords: string[] }) | undefined {
+	const { argv, assignNames } = simple;
+	if (!simple.strictlyLiteral || argv[0] !== "rm" || argv[1] !== "-f" || endOfOptions >= argv.length) {
+		return undefined;
+	}
+	const terminated = argv[endOfOptions - 1] === "--";
+	if (endOfOptions !== (terminated ? 3 : 2)) return undefined;
+	// BSD stops at the first operand; GNU may still interpret later options.
+	if (!terminated) {
+		for (let i = endOfOptions; i < argv.length; i++) {
+			const word = argv[i]!;
+			if (word.startsWith("-") && word !== "-") return undefined;
+		}
+	}
+
+	const start = assignNames.length;
+	const strippedArgv = argv.slice();
+	strippedArgv.splice(1, 1);
+	const strippedWords = rawWords.slice();
+	strippedWords.splice(start + 1, 1);
+	return {
+		...simple,
+		argv: strippedArgv,
+		rawWords: strippedWords,
+		text: strippedWords.join(" "),
+		withoutAssignsText: strippedWords.slice(start).join(" "),
+	};
+}
+
+const RM_HOME_FORCE_PROMPT = `rm -*f* ${path.join(os.homedir(), "*")}`;
+
+/** Only the blanket force/home prompts, not a prompt naming a protected subdirectory. */
+export function isBroadRmForcePrompt(match: string): boolean {
+	return match === RM_HOME_FORCE_PROMPT || /^rm -\*f\* (?:\*~(?:\/\*)?|\*\$(?:HOME|\{HOME\})\*)$/u.test(match);
 }
 
 function isBroadGitPromptRule(
