@@ -389,6 +389,8 @@ import {
 	resolveToolCallIntent,
 } from "./job-widgets";
 import { createBrowserPrelude } from "./tools/browser/host-prelude";
+import { approvalRestrictions, resolveApproval, resolveApprovalFromContext } from "./tools/approval";
+import { getApprovalGrants } from "./tools/approval-cache";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "./tools/builtin-names";
 import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
@@ -4126,8 +4128,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									toolName,
 									args,
 									{ leaseId, childPid, custodyRevision },
-									isSessionCurrent,
-									signal,
+									{
+										isSessionCurrent,
+										signal,
+										approval: (tool, wireArgs) => {
+											const context = toolContextStore.getContext();
+											const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
+											return resolveApproval(
+												tool,
+												wireArgs,
+												approvalMode,
+												userPolicies,
+												approvalMode === "always-ask-cached"
+													? getApprovalGrants(settings.getAgentDir(), hostSessionId)
+													: undefined,
+												approvalRestrictions(settings, extensionRunner.cwd),
+												context,
+											).policy;
+										},
+									},
 								);
 								if (!isSessionCurrent()) return { ok: false, refused: "session-changed" };
 								if (!reply.ok) return reply;

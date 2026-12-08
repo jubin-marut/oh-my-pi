@@ -867,9 +867,11 @@ export interface ExtensionMcpAccess {
 	/** Only the named server's live stdio lease held by this session. Never opens a connection. */
 	ownLease(serverName: string): Promise<ExtensionMcpLease | undefined>;
 	/**
-	 * Call an advertised tool on the current, exclusively held stdio child. Pass a fresh {@link ownLease}
-	 * snapshot as `expect`. Never connects, reattaches, starts a child or retries, and withholds the result
-	 * if the lease or session changes before completion. Ordinary MCP request failures reject the promise.
+	 * Call a tool advertised by the current, exclusively held stdio child and listed in that server's
+	 * `extensionCallable` config. The agent tool approval policy must allow it without a prompt.
+	 * Pass a fresh {@link ownLease} snapshot as `expect`. Never connects, reattaches, starts a child,
+	 * retries, or prompts, and withholds the result if the lease or session changes before completion.
+	 * Ordinary MCP request failures reject the promise.
 	 */
 	callOwnTool(
 		serverName: string,

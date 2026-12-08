@@ -4,7 +4,7 @@
 
 ### Added
 
-- Main-session extensions can call an advertised tool on their own exclusively held MCP stdio child without reconnecting or starting another child.
+- Main-session extensions can call opted-in tools on their own exclusively held MCP stdio child when allowed by agent tool policy, without prompting or reconnecting.
 
 ### Fixed
 

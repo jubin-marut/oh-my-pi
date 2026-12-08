@@ -694,8 +694,12 @@ export class UnitTable {
 		const lease = this.#leases.get(leaseId);
 		if (!lease || lease.connection !== connection) return {};
 		const { entry } = lease;
-		if (!entry.mcpTunnels?.values().some(linked => linked === leaseId)) return {};
-		return { lease: this.#mcpLeaseSnapshot(entry, leaseId), guardedCalls: true };
+		if (entry.mcpTunnels) {
+			for (const linked of entry.mcpTunnels.values()) {
+				if (linked === leaseId) return { lease: this.#mcpLeaseSnapshot(entry, leaseId), guardedCalls: true };
+			}
+		}
+		return {};
 	}
 
 	#mcpLeaseSnapshot(entry: UnitEntry, leaseId: string): McpLeaseSnapshot | undefined {

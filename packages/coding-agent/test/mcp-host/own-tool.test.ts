@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionMcpAccess } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import * as mcpConfig from "@oh-my-pi/pi-coding-agent/mcp/config";
 import { createMCPJsonRpcError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
@@ -8,12 +9,15 @@ import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { MCPErrorCode } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import type { MCPToolCallResult } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 import { ScriptedUpstreams, settle, until } from "./scripted";
 
 const SERVER = "fixture";
 const TOOL = "raw.tool";
-const PONG = { content: [{ type: "text", text: "from the mounted child" }] };
+const AGENT_TOOL = createMCPToolName(SERVER, TOOL);
+const PONG = { content: [{ type: "text", text: "from the mounted child" }] } satisfies MCPToolCallResult;
 
 describe("ExtensionContext.mcp.callOwnTool", () => {
 	let kit: LeanSessionKit;
@@ -78,16 +82,17 @@ describe("ExtensionContext.mcp.callOwnTool", () => {
 		}
 	});
 
-	async function start(mcpManager?: MCPManager, parentTaskPrefix?: string) {
+	async function start(mcpManager?: MCPManager, parentTaskPrefix?: string, settings?: Settings) {
 		let mcp: ExtensionMcpAccess | undefined;
 		const { session, mcpManager: manager } = await kit.create({
 			enableMCP: true,
 			hasUI: true,
 			deferInteractiveStartupWork: true,
-			toolNames: ["read"],
+			toolNames: ["read", AGENT_TOOL],
 			rules: [],
 			mcpManager,
 			parentTaskPrefix,
+			settings: settings ?? Settings.isolated(),
 			extensions: [
 				pi => pi.on("before_agent_start", (_event, ctx) => {
 					mcp = ctx.mcp;
@@ -98,14 +103,62 @@ describe("ExtensionContext.mcp.callOwnTool", () => {
 		return { session, manager, mcp };
 	}
 
-	async function mounted() {
-		const { mcp, manager, session } = await start();
+	async function mounted(options?: { settings?: Settings; extensionCallable?: string[] | false }) {
+		const { mcp, manager, session } = await start(undefined, undefined, options?.settings);
 		if (!mcp || !manager) throw new Error("main extension did not get an owned MCP manager");
-		await manager.connectServers({ [SERVER]: { type: "stdio", command: "fake-child" } }, {});
+		const extensionCallable = options?.extensionCallable ?? [TOOL];
+		await manager.connectServers(
+			{
+				[SERVER]: {
+					type: "stdio",
+					command: "fake-child",
+					...(extensionCallable === false ? {} : { extensionCallable }),
+				},
+			},
+			{},
+		);
 		const lease = await mcp.ownLease(SERVER);
 		if (!lease?.exclusive) throw new Error("the mounted child has no exclusive lease");
 		return { mcp, manager, session, lease };
 	}
+
+	it("cannot bypass an explicit deny on the agent's mounted MCP tool", async () => {
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.approval": { [AGENT_TOOL]: "deny" } });
+		const { mcp, lease, session } = await mounted({ settings });
+		const agentTool = session.getToolByName(AGENT_TOOL);
+		if (!agentTool) throw new Error("the agent did not mount the test tool");
+		await expect(agentTool.execute("model-denied", {})).rejects.toThrow("blocked by user policy");
+		expect(upstreams.count("tools/call")).toBe(0);
+
+		expect(await mcp.callOwnTool(SERVER, TOOL, {}, lease)).toEqual({ ok: false, refused: "denied" });
+		expect(upstreams.count("tools/call")).toBe(0);
+	});
+
+	it("refuses a listed tool whose approval tier would prompt, without a child request", async () => {
+		const { mcp, lease } = await mounted({ settings: Settings.isolated({ "tools.approvalMode": "always-ask" }) });
+		expect(await mcp.callOwnTool(SERVER, TOOL, {}, lease)).toEqual({ ok: false, refused: "approval-required" });
+		expect(upstreams.count("tools/call")).toBe(0);
+	});
+
+	it("defaults to no extension calls even when the agent can call the advertised tool", async () => {
+		const { mcp, lease, session } = await mounted({ extensionCallable: false });
+		const agentTool = session.getToolByName(AGENT_TOOL);
+		if (!agentTool) throw new Error("the agent did not mount the test tool");
+		await agentTool.execute("model-allowed", {});
+		expect(upstreams.count("tools/call")).toBe(1);
+
+		expect(await mcp.callOwnTool(SERVER, TOOL, {}, lease)).toEqual({ ok: false, refused: "not-extension-callable" });
+		expect(upstreams.count("tools/call")).toBe(1);
+	});
+
+	it("applies folder restrictions to the arguments actually sent on the wire", async () => {
+		const restricted = kit.dir.join("restricted");
+		const settings = Settings.isolated({ "tools.restrictedFolders": [restricted] });
+		const { mcp, lease } = await mounted({ settings });
+		const args = { cwd: kit.dir.path(), toJSON: () => ({ cwd: restricted }) };
+		expect(await mcp.callOwnTool(SERVER, TOOL, args, lease)).toEqual({ ok: false, refused: "approval-required" });
+		expect(upstreams.count("tools/call")).toBe(0);
+	});
 
 	it("uses the mounted child and tunnel, and returns the current lease with its result", async () => {
 		const { mcp, lease } = await mounted();
@@ -142,7 +195,7 @@ describe("ExtensionContext.mcp.callOwnTool", () => {
 	});
 
 	it("does not send unadvertised names or a call cancelled before dispatch", async () => {
-		const { mcp, lease } = await mounted();
+		const { mcp, lease } = await mounted({ extensionCallable: [TOOL, "unadvertised"] });
 		let sent = 0;
 		beforeToolSend = () => {
 			sent++;

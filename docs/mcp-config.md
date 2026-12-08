@@ -147,6 +147,13 @@ Remote servers are shared between sessions that send the same URL and headers; a
 
 ### `stdio` transport
 
+`extensionCallable?: string[]` opts specific tools in to
+[`ctx.mcp.callOwnTool`](extensions.md#calling-a-tool-on-your-own-mcp-child-ctxmcp).
+Use the exact names advertised by the server, for example
+`"extensionCallable": ["durable_claim"]`. The default is an empty list.
+Only user and project MCP configuration can opt in; plugins and imported
+configurations cannot grant access. The agent's tool approval policy still applies.
+
 Direct runtime configs and the config writer default to `stdio` when `type` is omitted. Discovery infers `http` for a URL-only entry and `stdio` for a command entry; use an explicit `type` for portable, schema-valid configuration.
 
 Required:

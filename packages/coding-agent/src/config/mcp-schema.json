@@ -166,6 +166,12 @@
               "enum": ["stdio"],
               "description": "Default transport when omitted."
             },
+            "extensionCallable": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "default": [],
+              "description": "Exact server-advertised tools extensions can call. Defaults to none; the session's agent approval policy must also allow the call."
+            },
             "command": {
               "type": "string",
               "minLength": 1,

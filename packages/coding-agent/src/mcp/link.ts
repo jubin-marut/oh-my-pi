@@ -113,7 +113,8 @@ class OwnToolRefused extends Error {
 interface OwnToolDispatch {
 	attached: Attached;
 	expect: McpLeaseIdentity;
-	check(): McpOwnToolRefusal | undefined;
+	/** At dispatch, check the decoded arguments from the exact request line being sent. */
+	check(params?: { arguments?: unknown }): McpOwnToolRefusal | undefined;
 }
 
 /** One attachment and the lines waiting for its tunnel to drain. */
@@ -828,6 +829,7 @@ export class HostLink implements MCPTransport {
 		if (ran) ran.generation = generation;
 		const progressSink = options?.onProgress;
 		let line: string;
+		let serializedParams: { arguments?: unknown } | undefined;
 		try {
 			const wireParams = withRequestMeta(
 				progressSink ? withProgressToken(params, id) : params,
@@ -845,6 +847,11 @@ export class HostLink implements MCPTransport {
 				method,
 				params: wireParams,
 			});
+			if (owned) {
+				const wire: unknown = JSON.parse(line);
+				if (!isRecord(wire) || !isRecord(wire.params)) throw new Error("Missing guarded MCP request parameters");
+				serializedParams = wire.params;
+			}
 		} catch (error) {
 			// Nothing was sent and sending it again cannot go better.
 			throw new MCPTransportError({
@@ -895,7 +902,7 @@ export class HostLink implements MCPTransport {
 
 		const beforeSend = owned
 			? () => {
-					const refused = owned.check() ?? (this.#attached !== attached ? "lease-changed" : undefined);
+					const refused = owned.check(serializedParams) ?? (this.#attached !== attached ? "lease-changed" : undefined);
 					if (!refused) return true;
 					settle(new OwnToolRefused(refused));
 					return false;

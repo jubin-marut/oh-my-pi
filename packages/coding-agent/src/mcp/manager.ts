@@ -51,6 +51,7 @@ import type { MCPStoredOAuthCredential } from "./oauth-flow";
 import type { McpConnectionStatusEvent } from "./startup-events";
 import { resolveMCPStartupTimeoutMs } from "./timeout";
 
+import type { ApprovalPolicy } from "../tools/approval";
 import type { MCPToolDetails } from "../tools/details/mcp";
 import { type MCPReconnect, type MCPReconnectOptions, MCPTool, type MCPToolCallObserver } from "./tool-bridge";
 import type { MCPDroppedServer, MCPTransformContext } from "./transforms";
@@ -1610,9 +1611,13 @@ export class MCPManager implements MCPManagerApi {
 		toolName: string,
 		args: Record<string, unknown>,
 		expect: McpLeaseIdentity,
-		isSessionCurrent: () => boolean,
-		signal?: AbortSignal,
+		options: {
+			isSessionCurrent(): boolean;
+			approval(tool: CustomTool<TSchema, MCPToolDetails>, args: unknown): ApprovalPolicy;
+			signal?: AbortSignal;
+		},
 	): Promise<McpOwnToolResult> {
+		const { isSessionCurrent, approval, signal } = options;
 		const connection = this.#connections.get(name);
 		if (!connection) {
 			return {
@@ -1620,7 +1625,7 @@ export class MCPManager implements MCPManagerApi {
 				refused: signal?.aborted ? "cancelled" : !isSessionCurrent() ? "session-changed" : "not-ready",
 			};
 		}
-		const check = (): McpOwnToolRefusal | undefined => {
+		const check = (params?: { arguments?: unknown }): McpOwnToolRefusal | undefined => {
 			if (signal?.aborted) return "cancelled";
 			if (!isSessionCurrent()) return "session-changed";
 			if (this.#connections.get(name) !== connection) return "lease-changed";
@@ -1634,7 +1639,22 @@ export class MCPManager implements MCPManagerApi {
 			) {
 				return "not-ready";
 			}
-			if (!connection.tools?.some(tool => tool.name === toolName)) return "unknown-tool";
+			const config = connection.config;
+			if (
+				config.type === "http" ||
+				config.type === "sse" ||
+				!Array.isArray(config.extensionCallable) ||
+				!config.extensionCallable.includes(toolName)
+			) {
+				return "not-extension-callable";
+			}
+			const tool = this.#tools.find(tool => tool.mcpServerName === name && tool.mcpToolName === toolName);
+			if (!tool) return "unknown-tool";
+			if (params) {
+				const policy = approval(tool, params.arguments);
+				if (policy === "deny") return "denied";
+				if (policy === "prompt") return "approval-required";
+			}
 		};
 		const reply = await connection.transport.callOwnTool(toolName, args, expect, check, signal);
 		if (reply.ok && this.#connections.get(name) !== connection) return { ok: false, refused: "lease-changed" };

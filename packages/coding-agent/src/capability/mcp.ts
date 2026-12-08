@@ -27,6 +27,8 @@ export interface MCPServer {
 	stateful?: boolean;
 	/** Command to run (for stdio transport) */
 	command?: string;
+	/** Explicit opt-in from user or project MCP config; not an input to the server connection. */
+	extensionCallable?: string[];
 	/** Command arguments */
 	args?: string[];
 	/** Environment variables */

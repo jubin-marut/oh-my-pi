@@ -474,14 +474,18 @@ Handlers and tool `execute` receive `ctx` with:
 Read the lease using `ctx.mcp.ownLease(serverName)` and pass it to
 `ctx.mcp.callOwnTool(serverName, toolName, args, lease, { signal })`. Use the
 configured server name and the original tool name advertised by that server, not
-its model-facing alias. The call uses only the ready, exclusively held stdio
-tunnel. It never connects, reattaches, starts a child, or retries.
+its model-facing alias. By default no tools are callable. Add the exact names
+to that stdio server's `extensionCallable` list in [MCP configuration](mcp-config.md#stdio-transport).
+The call must also resolve to `allow` under the same tool approval policy as
+the agent's call. It never prompts, connects, reattaches, starts a child, or retries.
 
 Success returns `{ ok: true, result, leaseAfter }`. A refusal returns
 `{ ok: false, refused }` without a tool result. The reasons are `not-ready`,
 `detached`, `reattaching`, `lease-changed`, `session-changed`, `unknown-tool`,
-and `cancelled`. A refusal after dispatch does not undo effects the tool may
-already have performed. Ordinary MCP request failures reject the promise.
+and `cancelled`, plus `not-extension-callable` (missing opt-in), `denied`
+(policy denial), and `approval-required` (the policy would prompt). A refusal
+after dispatch does not undo effects the tool may already have performed.
+Ordinary MCP request failures reject the promise.
 
 ### Ephemeral side turns (`ctx.runEphemeralTurn`)
 

@@ -12,7 +12,7 @@ import { registerProvider } from "../capability";
 import { readFile } from "../capability/fs";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
-import { createSourceMeta, expandEnvVarsDeep, parseRequestIdFormat } from "./helpers";
+import { createSourceMeta, expandEnvVarsDeep, parseMcpExtensionCallable, parseRequestIdFormat } from "./helpers";
 
 const PROVIDER_ID = "mcp-json";
 const DISPLAY_NAME = "MCP Config";
@@ -30,6 +30,7 @@ interface MCPConfigFile {
 			instructions?: boolean;
 			stateful?: boolean;
 			command?: string;
+			extensionCallable?: unknown;
 			args?: string[];
 			env?: Record<string, string>;
 			cwd?: string;
@@ -118,6 +119,7 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 				instructions,
 				stateful,
 				command: serverConfig.command,
+				extensionCallable: parseMcpExtensionCallable(serverConfig.extensionCallable),
 				args: serverConfig.args,
 				env: serverConfig.env,
 				cwd: serverConfig.cwd,
