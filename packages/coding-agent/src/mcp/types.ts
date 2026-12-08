@@ -292,6 +292,16 @@ export interface MCPToolCallResult {
 	_meta?: Record<string, unknown>;
 }
 
+/** Refusals from a call fenced to a session's own mounted stdio child. */
+export type McpOwnToolRefusal =
+	| "not-ready"
+	| "detached"
+	| "reattaching"
+	| "lease-changed"
+	| "session-changed"
+	| "unknown-tool"
+	| "cancelled";
+
 // =============================================================================
 // Transport Types
 // =============================================================================

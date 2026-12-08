@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Main-session extensions can call an advertised tool on their own exclusively held MCP stdio child without reconnecting or starting another child.
+
 ### Fixed
 
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.

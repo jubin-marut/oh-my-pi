@@ -8,6 +8,7 @@ import type { TSchema } from "@oh-my-pi/pi-ai";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
+import type { McpLeaseIdentity } from "../daemon/protocol";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { AuthStorage } from "../session/auth-storage";
 import {
@@ -39,7 +40,7 @@ import {
 } from "./config";
 import { validateServerName } from "./config-writer";
 import { type McpHostAccess, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
-import { type HostLinkReattach, type McpUpstreamIdentity, McpUpstreamChangedError } from "./link";
+import { type HostLinkReattach, type McpOwnToolResult, type McpUpstreamIdentity, McpUpstreamChangedError } from "./link";
 import { setGeneratedHeader } from "./host/header-policy";
 import {
 	lookupMcpOAuthCredential,
@@ -55,6 +56,7 @@ import { type MCPReconnect, type MCPReconnectOptions, MCPTool, type MCPToolCallO
 import type { MCPDroppedServer, MCPTransformContext } from "./transforms";
 import type {
 	MCPAuthChallenge,
+	McpOwnToolRefusal,
 	MCPGetPromptResult,
 	MCPPrompt,
 	MCPInputRequestOptions,
@@ -474,6 +476,8 @@ export class MCPManager implements MCPManagerApi {
 	 * failed) and can keep stale tools without being attached; neither is ready.
 	 */
 	#ready = new Set<string>();
+	/** A new child can appear on the same tunnel before its tool list replaces the old catalog. */
+	#catalogUpstreams = new WeakMap<HostedMCPConnection, McpUpstreamIdentity>();
 	/**
 	 * Per server, the scope of its newest connect: aborting it ends that
 	 * connect and whatever reload runs for the server, and callbacks of a link
@@ -1600,6 +1604,43 @@ export class MCPManager implements MCPManagerApi {
 		return this.#connections.get(name) === connection && this.#ready.has(name) ? lease : undefined;
 	}
 
+	/** Run on the ready connection only, never through the model tool bridge's recovery path. */
+	async callOwnTool(
+		name: string,
+		toolName: string,
+		args: Record<string, unknown>,
+		expect: McpLeaseIdentity,
+		isSessionCurrent: () => boolean,
+		signal?: AbortSignal,
+	): Promise<McpOwnToolResult> {
+		const connection = this.#connections.get(name);
+		if (!connection) {
+			return {
+				ok: false,
+				refused: signal?.aborted ? "cancelled" : !isSessionCurrent() ? "session-changed" : "not-ready",
+			};
+		}
+		const check = (): McpOwnToolRefusal | undefined => {
+			if (signal?.aborted) return "cancelled";
+			if (!isSessionCurrent()) return "session-changed";
+			if (this.#connections.get(name) !== connection) return "lease-changed";
+			const link = connection.transport;
+			if (link.reattaching || this.#pendingReconnections.has(name)) return "reattaching";
+			if (!link.connected) return "detached";
+			if (
+				!this.#ready.has(name) ||
+				this.#pendingReloads.has(name) ||
+				this.#catalogUpstreams.get(connection) !== link.upstreamIdentity
+			) {
+				return "not-ready";
+			}
+			if (!connection.tools?.some(tool => tool.name === toolName)) return "unknown-tool";
+		};
+		const reply = await connection.transport.callOwnTool(toolName, args, expect, check, signal);
+		if (reply.ok && this.#connections.get(name) !== connection) return { ok: false, refused: "lease-changed" };
+		return reply;
+	}
+
 	/**
 	 * Connection status of a server: `connected` only while its link is
 	 * attached to the host and its tools were loaded on that attachment,
@@ -2224,12 +2265,13 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/** Register `serverTools` as what `name` offers on its current attachment; the server is ready from here. */
-	#publishServerTools(name: string, connection: MCPServerConnection, serverTools: MCPToolDefinition[]): void {
+	#publishServerTools(name: string, connection: HostedMCPConnection, serverTools: MCPToolDefinition[]): void {
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
 		this.#replaceServerTools(
 			name,
 			MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name)),
 		);
+		this.#catalogUpstreams.set(connection, connection.transport.upstreamIdentity);
 		this.#ready.add(name);
 	}
 
@@ -2474,6 +2516,7 @@ export class MCPManager implements MCPManagerApi {
 
 		// Replace tools from this server
 		this.#replaceServerTools(name, customTools);
+		this.#catalogUpstreams.set(connection, upstream);
 		this.#ready.add(name);
 		await this.#notifyOwnerToolsChanged();
 	}

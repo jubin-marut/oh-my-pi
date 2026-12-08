@@ -4070,6 +4070,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		}
 
+		const extensionMcpManager = !isSubagentSession ? ownedMcpManager : undefined;
 		// The runner is created unconditionally — even with zero extensions loaded — because the
 		// `ExtensionToolWrapper` installed below is the only place the per-tool approval gate runs.
 		// A conditional runner means the approval system silently disappears for users with no
@@ -4098,15 +4099,43 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				...(options.parentAgentId ? { parentId: options.parentAgentId } : {}),
 			}),
 			createAnnotationsAPI,
-			ownedMcpManager && !isSubagentSession
+			extensionMcpManager
 				? {
 						ownLease: async serverName => {
 							const hostSessionId = sessionManager.getSessionId();
-							const lease = await ownedMcpManager?.ownLease(serverName);
+							const lease = await extensionMcpManager.ownLease(serverName);
 							if (!lease || !hasSession || session.isDisposed || sessionManager.getSessionId() !== hostSessionId) {
 								return;
 							}
 							return { ...lease, serverName, hostSessionId };
+						},
+						callOwnTool: async (serverName, toolName, args, expect, opts) => {
+							const { hostSessionId, leaseId, childPid, custodyRevision } = expect;
+							const signal = opts?.signal;
+							const generation = hasSession ? session.sessionGeneration : undefined;
+							const isSessionCurrent = () =>
+								hasSession &&
+								!session.isDisposed &&
+								sessionManager.getSessionId() === hostSessionId &&
+								session.sessionGeneration === generation;
+							if (signal?.aborted) return { ok: false, refused: "cancelled" };
+							if (!isSessionCurrent()) return { ok: false, refused: "session-changed" };
+							try {
+								const reply = await extensionMcpManager.callOwnTool(
+									serverName,
+									toolName,
+									args,
+									{ leaseId, childPid, custodyRevision },
+									isSessionCurrent,
+									signal,
+								);
+								if (!isSessionCurrent()) return { ok: false, refused: "session-changed" };
+								if (!reply.ok) return reply;
+								return { ...reply, leaseAfter: { ...reply.leaseAfter, serverName, hostSessionId } };
+							} catch (error) {
+								if (!isSessionCurrent()) return { ok: false, refused: "session-changed" };
+								throw error;
+							}
 						},
 					}
 				: undefined,

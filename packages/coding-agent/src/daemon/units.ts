@@ -20,6 +20,7 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
+import type { McpLeasedTunnel } from "../mcp/host/contract";
 import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
@@ -32,6 +33,7 @@ import {
 	type DaemonLogs,
 	type DaemonOp,
 	type DaemonResults,
+	type McpLeaseSnapshot,
 	type DaemonSignal,
 	type OpenRequest,
 	type OpenResult,
@@ -692,19 +694,20 @@ export class UnitTable {
 		const lease = this.#leases.get(leaseId);
 		if (!lease || lease.connection !== connection) return {};
 		const { entry } = lease;
+		if (!entry.mcpTunnels?.values().some(linked => linked === leaseId)) return {};
+		return { lease: this.#mcpLeaseSnapshot(entry, leaseId), guardedCalls: true };
+	}
+
+	#mcpLeaseSnapshot(entry: UnitEntry, leaseId: string): McpLeaseSnapshot | undefined {
 		const { kind, state, pids } = entry.snapshot;
 		const childPid = pids[0];
-		if (kind !== "mcp" || state !== "ready" || childPid === undefined) return {};
-		const tunnels = entry.mcpTunnels;
-		if (!tunnels || !tunnels.values().some(linked => linked === leaseId)) return {};
+		if (kind !== "mcp" || state !== "ready" || childPid === undefined) return;
 		return {
-			lease: {
-				leaseId,
-				childPid,
-				tunnelBound: true,
-				exclusive: entry.leases.size === 1 && tunnels.size === 1,
-				custodyRevision: entry.mcpCustodyRevision ?? 0,
-			},
+			leaseId,
+			childPid,
+			tunnelBound: true,
+			exclusive: entry.leases.size === 1 && entry.mcpTunnels?.size === 1,
+			custodyRevision: entry.mcpCustodyRevision ?? 0,
 		};
 	}
 
@@ -971,7 +974,7 @@ export class UnitTable {
 				};
 				changed();
 				try {
-					await unit.attach({
+					const leasedTunnel: McpLeasedTunnel = {
 						client: tunnel.client,
 						send: data => tunnel.send(data),
 						drained: () => tunnel.drained(),
@@ -981,7 +984,12 @@ export class UnitTable {
 								onClose();
 							}),
 						close: () => tunnel.close(),
-					});
+						ownMcpLease: () =>
+							channel !== undefined && tunnels.get(tunnel) === channel && this.#leases.get(channel)?.entry === entry
+								? this.#mcpLeaseSnapshot(entry, channel)
+								: undefined,
+					};
+					await unit.attach(leasedTunnel, channel);
 				} catch (error) {
 					detached();
 					throw error;

@@ -52,6 +52,8 @@ import type {
 	ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
+import type { McpLeaseIdentity, McpLeaseSnapshot } from "../../daemon/protocol";
+import type { McpOwnToolRefusal, MCPToolCallResult } from "../../mcp/types";
 import type { ContextUsage } from "../../modes/view-model/status-line/types";
 import type { LoopConditionConfig } from "../../modes/view-model/status-line/loop";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
@@ -855,19 +857,29 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+/** Snapshot of the stdio lease bound to this session's MCP tunnel. */
+export interface ExtensionMcpLease extends McpLeaseSnapshot {
+	serverName: string;
+	hostSessionId: string;
+}
+
 export interface ExtensionMcpAccess {
 	/** Only the named server's live stdio lease held by this session. Never opens a connection. */
-	ownLease(serverName: string): Promise<
-		| {
-				serverName: string;
-				hostSessionId: string;
-				leaseId: string;
-				childPid: number;
-				tunnelBound: true;
-				exclusive: boolean;
-				custodyRevision: number;
-		  }
-		| undefined
+	ownLease(serverName: string): Promise<ExtensionMcpLease | undefined>;
+	/**
+	 * Call an advertised tool on the current, exclusively held stdio child. Pass a fresh {@link ownLease}
+	 * snapshot as `expect`. Never connects, reattaches, starts a child or retries, and withholds the result
+	 * if the lease or session changes before completion. Ordinary MCP request failures reject the promise.
+	 */
+	callOwnTool(
+		serverName: string,
+		toolName: string,
+		args: Record<string, unknown>,
+		expect: McpLeaseIdentity & { hostSessionId: string },
+		opts?: { signal?: AbortSignal },
+	): Promise<
+		| { ok: true; result: MCPToolCallResult; leaseAfter: ExtensionMcpLease }
+		| { ok: false; refused: McpOwnToolRefusal }
 	>;
 }
 
@@ -893,7 +905,7 @@ export interface ExtensionContext {
 	cwd: string;
 	/** Session manager (read-only) */
 	sessionManager: ReadonlySessionManager;
-	/** Read-only custody of this session's own MCP links, not inherited tool scopes. */
+	/** Available only to main sessions with their own MCP manager, not inherited tool scopes. */
 	mcp?: ExtensionMcpAccess;
 	/** Model registry for API key resolution */
 	modelRegistry: ModelRegistry;
