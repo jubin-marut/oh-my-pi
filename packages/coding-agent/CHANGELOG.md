@@ -5,6 +5,7 @@
 ### Added
 
 - Main-session extensions can call opted-in tools on their own exclusively held MCP stdio child when allowed by agent tool policy, without prompting or reconnecting.
+- Enable `ask.timeoutRouteToInbox` to leave timed-out forms unanswered and have the agent route the decision to Inbox instead of submitting defaults.
 
 ### Fixed
 

@@ -15,7 +15,7 @@ import { ActionButton } from "../../overlays/panels/common";
 import "../../styles/forms";
 import type { SwipeDeckLook } from "../../styles/forms/swipe-deck";
 import { keyTitle } from "../../styles/panels/common";
-import { idleCountdown } from "./countdown";
+import { idleCountdown, timeoutLabel } from "./countdown";
 import { Block, tspSpans } from "./html-form";
 import { type MediaState, pictureRowLimit } from "./media";
 import type { SwipeDeckModel, Verdict } from "./swipe-model";
@@ -30,8 +30,9 @@ export interface SwipeDeckProps {
 	readonly skipNotice?: () => string | undefined;
 	/** Clock (ms) the countdown reads. */
 	readonly now?: () => number;
-	/** Idle time (ms) after which the verdicts so far are sent. */
+	/** Idle time (ms) before the deck closes. */
 	readonly timeout?: number;
+	readonly discardOnTimeout?: boolean;
 }
 
 /** The action each throw of the top card runs. */
@@ -192,7 +193,11 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 	);
 }
 
-function Actions(props: { readonly model: SwipeDeckModel; readonly remaining?: number }): JSXNode {
+function Actions(props: {
+	readonly model: SwipeDeckModel;
+	readonly remaining?: number;
+	readonly discardOnTimeout?: boolean;
+}): JSXNode {
 	const finished = props.model.finished();
 	return (
 		<row key="actions" role="omp.actions" align="center" gap="sm">
@@ -200,7 +205,7 @@ function Actions(props: { readonly model: SwipeDeckModel; readonly remaining?: n
 				<text
 					role="omp.ask.summary"
 					truncate="end"
-					spans={[{ s: "muted", t: `Submits these answers in ${Math.ceil(props.remaining / 1000)}s` }]}
+					spans={[{ s: "muted", t: timeoutLabel(props.remaining, props.discardOnTimeout) }]}
 				/>
 			) : null}
 			<spacer grow={1} />
@@ -287,7 +292,7 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 					/>
 				) : null;
 			}}
-			{() => Actions({ model, remaining: remaining() })}
+			{() => Actions({ model, remaining: remaining(), discardOnTimeout: props.discardOnTimeout })}
 		</col>
 	);
 }

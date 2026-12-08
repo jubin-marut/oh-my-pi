@@ -38,6 +38,7 @@ import type { ExtensionUiHost } from "../../extensibility/extensions/render-type
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { PromptTimeoutRecovery } from "../../session/prompt-timeout-recovery";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import {
 	APPROVAL_TIMEOUT_INBOX_STEER,
@@ -211,8 +212,7 @@ export class ExtensionUiController {
 	 * and does not answer it.
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
-	#timeoutRecoveryUsed = false;
-	#timeoutRecoveryUserMessage: AgentMessage | undefined;
+	readonly #timeoutRecovery = new PromptTimeoutRecovery();
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -603,7 +603,7 @@ export class ExtensionUiController {
 					return;
 				}
 				// Only genuine user-attributed input restarts the timeout recovery episode.
-				this.#timeoutRecoveryUsed = false;
+				this.#timeoutRecovery.reset(session);
 				this.#denyingSteering = userAdded;
 				// One-at-a-time delivery takes the oldest steer at the batch boundary; the
 				// message that denied this call must be the one that lands after the denial.
@@ -710,24 +710,16 @@ export class ExtensionUiController {
 				}),
 			);
 			if (timedOut && !dialogOptions?.signal?.aborted && !steered.signal.aborted) {
-				// Check delivered turns too: genuine input can arrive while no approval dialog is open.
-				const latestUserMessage = session.messages.findLast(
-					message => message.role === "user" && !message.synthetic && message.attribution !== "agent",
+				const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
+				this.#timeoutRecovery.queue(
+					session,
+					routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER,
+					() => this.ctx.showWarning("Tool approval timeout recovery could not be queued."),
 				);
-				if (!this.#timeoutRecoveryUsed || latestUserMessage !== this.#timeoutRecoveryUserMessage) {
-					this.#timeoutRecoveryUsed = true;
-					this.#timeoutRecoveryUserMessage = latestUserMessage;
-					const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
-					const steerText = routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER;
-					// Decouple settlement from recovery enqueue: denial must settle immediately even if steer stalls.
-					void Promise.resolve()
-						.then(() => session.steer(steerText, undefined, { attribution: "agent" }))
-						.catch(() => this.ctx.showWarning("Tool approval timeout recovery could not be queued."));
-				}
 				throw new ToolApprovalTimeoutError();
 			}
 			if (choice !== undefined) {
-				this.#timeoutRecoveryUsed = false;
+				this.#timeoutRecovery.reset(session);
 			}
 			return approvalAnswerForChoice(prompt, choice);
 		} finally {
@@ -961,7 +953,10 @@ export class ExtensionUiController {
 					onAction: id => settle(id === "decline" ? "decline" : undefined),
 					onTimeout: (data, notes) => {
 						dialogOptions.onTimeout?.();
-						settle({ ...withNotes(data, notes), timedOut: true });
+						settle({
+							...(dialogOptions.discardFormOnTimeout ? { data: {} } : withNotes(data, notes)),
+							timedOut: true,
+						});
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -990,6 +985,7 @@ export class ExtensionUiController {
 						media,
 						now: askClock(timeout),
 						timeout,
+						discardOnTimeout: dialogOptions.discardFormOnTimeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
 						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
@@ -1049,7 +1045,7 @@ export class ExtensionUiController {
 					onCancel: () => settle(undefined),
 					onTimeout: data => {
 						dialogOptions.onTimeout?.();
-						settle({ data, timedOut: true });
+						settle({ data: dialogOptions.discardFormOnTimeout ? {} : data, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -1065,6 +1061,7 @@ export class ExtensionUiController {
 						media,
 						now: askClock(timeout),
 						timeout,
+						discardOnTimeout: dialogOptions.discardFormOnTimeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
 					}),

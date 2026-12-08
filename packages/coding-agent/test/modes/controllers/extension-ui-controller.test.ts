@@ -185,6 +185,18 @@ describe("ExtensionUiController form dialog", () => {
 		expect(h.askSlot()).toBe(false);
 	});
 
+	it.each([
+		["form", formHtml, ["down", "space"]],
+		["swipe deck", `<form><booldeck><card name="ship">Ship it?</card></booldeck></form>`, ["right"]],
+	] as const)("shows a countdown and closes the %s without submitting when configured", async (_kind, html, keys) => {
+		const h = makeHarness();
+		const pending = h.controller.showFormDialog(html, { timeout: 100, discardFormOnTimeout: true });
+		expect(h.screen()).toMatch(/Ask[^\n]*\(1s\)/);
+		h.press(...keys);
+		expect(await pending).toEqual({ data: {}, timedOut: true });
+		expect(h.askSlot()).toBe(false);
+	});
+
 	it("tears the form down when the signal aborts and reports what was answered", async () => {
 		const h = makeHarness();
 		const abort = new AbortController();
