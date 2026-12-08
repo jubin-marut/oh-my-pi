@@ -215,6 +215,70 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			expect(resolveApproval(denyApi, { command }, "yolo").policy).toBe("deny");
 		});
 	});
+	it("keeps the worktree cwd through external commands before a feature push", () => {
+		withGitRepo(repo => {
+			const bash = createBashTool({ "bash.patterns": [{ match: "git push *", approval: "prompt" }] }, { cwd: "/tmp" });
+			const prelude = [
+				`WT=${repo}`,
+				'cd "$WT"',
+				"git cherry-pick 1234567 2345678 3456789",
+				"uv run --with pytest --with httpx --with pyyaml pytest -q manifest/test_smoke_runner.py",
+				".github/scripts/commit-kinds.sh origin/kstage HEAD",
+				".github/scripts/no-platform-refs.sh",
+			];
+			const push = "git push -u origin feature/topic";
+			const create = 'gh pr create --repo example/project --base kstage --head feature/topic --title "Test" --body "Test"';
+			for (const [flags, intervening, policy] of [
+				["set -e", [], "allow"],
+				["set -e -o pipefail", [], "allow"],
+				["set -e", ["export WT=/tmp"], "prompt"],
+				["set -e", ["eval :"], "prompt"],
+				["set -e", ["source /dev/null"], "prompt"],
+				["set -e", ["pushd /tmp"], "prompt"],
+				["set -e", ['cd /tmp || cd "$WT"'], "prompt"],
+			] as const) {
+				const command = [flags, ...prelude, ...intervening, push, create].join("\n");
+				expect(resolveApproval(bash, { command }, "yolo").policy, [flags, ...intervening].join("; ")).toBe(policy);
+			}
+		});
+	});
+	it("preserves cwd across redirected commands only on paths where cd succeeded", () => {
+		withGitRepo(repo => {
+			const bash = createBashTool({ "bash.patterns": [{ match: "git push *", approval: "prompt" }] }, { cwd: "/tmp" });
+			const publish = 'git add a b && git commit -q -m "x" && git push -u origin feature/topic 2>&1 | tail -n 2';
+			for (const [setup, policy] of [
+				[`cd ${repo} && ls .github 2>/dev/null &&`, "allow"],
+				[`set -e; cd ${repo}; ls .github 2>/dev/null;`, "allow"],
+				[`cd ${repo} && ls .github 2>&1 &&`, "allow"],
+				[`cd ${repo} && ls .github 2>/dev/null;`, "prompt"],
+				[`set -e; cd ${repo}/file.txt && ls .github 2>/dev/null;`, "prompt"],
+			] as const) {
+				expect(resolveApproval(bash, { command: `${setup} ${publish}` }, "yolo").policy, setup).toBe(policy);
+			}
+		});
+	});
+	it("requires proof of the cwd after a shell list that can continue after cd fails", () => {
+		withGitRepo(repo => {
+			const patterns = { "bash.patterns": [{ match: "git push *", approval: "prompt" }] };
+			const bash = createBashTool(patterns, { cwd: repo });
+			const unmatched = createBashTool({ "bash.patterns": [{ match: "echo *", approval: "prompt" }] });
+			const push = "git push -u origin feature/topic";
+			const missing = path.join(repo, "not-a-directory");
+			for (const setup of [
+				`cd ${missing} && false;`,
+				`cd ${repo} && true;`,
+				`cd ${repo} || true;`,
+				`cd ${repo};`,
+			]) {
+				const command = `${setup} ${push}`;
+				expect(resolveApproval(bash, { command }, "yolo").policy, setup).toBe("prompt");
+				expect(resolveApproval(unmatched, { command }, "yolo").policy, setup).toBe("prompt");
+			}
+			for (const setup of [`set -e; cd ${repo};`, `cd ${repo} &&`]) {
+				expect(resolveApproval(bash, { command: `${setup} ${push}` }, "yolo").policy, setup).toBe("allow");
+			}
+		});
+	});
 	it("proves scratch-worktree paths across loops, substitutions, and directory changes", () => {
 		withGitRepo(repo => {
 			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
