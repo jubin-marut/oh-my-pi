@@ -34,6 +34,7 @@ it.skipIf(!cedarDir).each(cases)("Cedar native approval: %s (%s → %s)", async 
 			cwd: "/tmp",
 			searchPath: "/usr/bin:/bin",
 			allowedEnvVars: [],
+			extensionRoot: "/tmp/extensions",
 			baseKind,
 			matchesPattern: () => false,
 		},
