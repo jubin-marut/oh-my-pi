@@ -4,13 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
 import {
-	evaluateInboxMergeGuard,
+	evaluateInboxPrGuard,
 	evaluateSemanticBashGuards,
 	extractCommandUnits,
 	type SemanticBashGuardInput,
 	type SemanticBashGuardResult,
 } from "./bash-approval-guards";
-import { parseInboxMerge } from "./bash-approval-github-guard";
 
 export interface AuthzenSubject {
 	type: "durable_role" | "omp_session";
@@ -211,7 +210,6 @@ export function evaluateBashApprovalViaPdp(
 	if (disposition === "prompt") {
 		if (
 			fuzzyClassifier &&
-			!parseInboxMerge(request.subject.type === "durable_role" ? request.subject.id : undefined, input.analysis) &&
 			(reason_codes.includes("no_matching_allow") ||
 				(typeof reason === "string" && reason.includes("No matching Cedar allow policy")))
 		) {
@@ -313,13 +311,13 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 			{ directory: runtime.cwd, sawSymlink: false, uncertain: false },
 			runtime,
 		);
-		if (units.length <= 1) {
-			const cedar = evaluateRequest(request);
-			if (!cedar.decision || cedar.context.disposition !== "allow") return cedar;
-			const role = request.subject.type === "durable_role" ? request.subject.id : undefined;
-			const local = evaluateInboxMergeGuard(runtime, role, units);
+		const role = request.subject.type === "durable_role" ? request.subject.id : undefined;
+		const withInboxFloor = (cedar: AuthzenResponse): AuthzenResponse => {
+			if (cedar.context.disposition === "deny") return cedar;
+			const local = evaluateInboxPrGuard(runtime, role, units, cedar.decision && cedar.context.disposition === "allow");
 			return local?.kind === "prompt" || local?.kind === "deny" ? semanticResponse(request, local) : cedar;
-		}
+		};
+		if (units.length <= 1) return withInboxFloor(evaluateRequest(request));
 		let strictest: AuthzenResponse | undefined;
 		const rank = (response: AuthzenResponse): number =>
 			response.context.disposition === "deny" ? 2 :
@@ -340,6 +338,6 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 			if (!strictest || rank(response) > rank(strictest)) strictest = response;
 			if (rank(response) === 2) break;
 		}
-		return strictest!;
+		return withInboxFloor(strictest!);
 	};
 }

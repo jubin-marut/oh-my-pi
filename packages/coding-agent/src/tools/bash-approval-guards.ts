@@ -1344,20 +1344,32 @@ function isBroadGitPromptRule(
 	return /^git worktree remove(?: .*)?$/u.test(match);
 }
 
-export function evaluateInboxMergeGuard(
+export function evaluateInboxPrGuard(
 	input: SemanticBashGuardInput,
 	role: string | undefined,
 	units: readonly CommandUnit[],
+	mayAdmit: boolean,
 ): SemanticBashGuardResult | undefined {
+	if (role !== "inbox" || input.baseKind === "deny") return undefined;
+	const isPrWrite = ({ argv, unknown }: CommandUnit) => githubMutationApproval(argv, unknown, true) !== undefined;
+	const hasPrWrite = units.some(isPrWrite) || (
+		input.analysis?.valid &&
+		!input.analysis.single?.strictlyLiteral &&
+		input.analysis.restrictionSegments.some(segment =>
+			extractCommandUnits(segment, null, { directory: input.cwd, sawSymlink: false, uncertain: false }, input)
+				.units.some(isPrWrite),
+		)
+	);
+	if (!hasPrWrite) return undefined;
+	const cliVerdict = evaluateBashCliPolicies(units, input.cliPolicies);
+	if (cliVerdict.kind === "deny" || cliVerdict.kind === "prompt") return cliVerdict;
+	const prompt = { kind: "prompt", reason: "Inbox pull request mutations require approval outside a verified pinned merge" } as const;
+	if (!mayAdmit) return prompt;
 	const merge = parseInboxMerge(role, input.analysis);
-	if (!merge) return undefined;
-	const prompt = { kind: "prompt", reason: "Inbox merge target or changed files are not proven safe" } as const;
-	if (input.baseKind === "deny") return { kind: "none" };
+	if (!merge) return prompt;
 	// Only the generic merge prompt is superseded, never a more specific operator rule.
 	const broadPrompt = /^(?:gh|ghx run (?:work|\*) --) pr merge(?: ?\*)?$/u;
 	if (input.baseKind === "prompt" && !broadPrompt.test(input.basePromptMatch ?? "")) return prompt;
-	const cliVerdict = evaluateBashCliPolicies(units, input.cliPolicies);
-	if (cliVerdict.kind === "deny" || cliVerdict.kind === "prompt") return cliVerdict;
 	return isVerifiedInboxMerge(merge, input) ? { kind: "allow" } : prompt;
 }
 
@@ -1382,8 +1394,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput, role?:
 		return cliVerdict;
 	}
 
-	const inboxMerge = evaluateInboxMergeGuard(input, role, units);
-	if (inboxMerge) return inboxMerge;
+	const inboxPr = evaluateInboxPrGuard(input, role, units, true);
+	if (inboxPr) return inboxPr;
 
 	const safeKinds = new Set<"config" | "push" | "worktree" | "readonly">();
 	const readOnlyGitSpellings: string[] = [];

@@ -7,7 +7,11 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { extractCommandUnits, stripHeredocBodies } from "../../src/tools/bash-approval-guards";
-import { createDurablePdpEvaluator, evaluateBashApprovalViaPdp } from "../../src/tools/bash-approval-pdp-adapter";
+import {
+	buildBashAuthzenRequest,
+	createDurablePdpEvaluator,
+	evaluateBashApprovalViaPdp,
+} from "../../src/tools/bash-approval-pdp-adapter";
 
 function createBashTool(
 	settingsOverrides: Record<string, unknown> = {},
@@ -496,6 +500,18 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		const filesPath = `${pullPath}/files?per_page=100`;
 		const comparePath = `repos/${repo}/compare/${baseSha}...${headSha}?per_page=1`;
 		const realSpawnSync = Bun.spawnSync;
+		const workCedarDir = process.env.OMP_TEST_WORK_CEDAR_DIR;
+		const workPdpBin = process.env.OMP_TEST_DURABLE_PDP_BIN;
+		const workPdpPython = process.env.OMP_TEST_DURABLE_PDP_PYTHON ?? "python3";
+		const inputFor = (command: string, baseKind: "unmatched" | "prompt" | "deny" = "unmatched") => ({
+			command,
+			analysis: analyzeBashApproval(command, "bash"),
+			allowedEnvVars: [],
+			extensionRoot: "/tmp/extensions",
+			baseKind,
+			basePromptMatch: baseKind === "prompt" ? "gh pr merge *" : undefined,
+			matchesPattern: () => false,
+		});
 		let api: Map<string, unknown[]>;
 		let requests: string[];
 		let cedar: "allow" | "prompt" | "deny";
@@ -516,8 +532,9 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			requests = [];
 			cedar = "allow";
 			spyOn(Bun, "which").mockReturnValue(trustedBinary);
-			spyOn(Bun, "spawnSync").mockImplementation(argv => {
+			spyOn(Bun, "spawnSync").mockImplementation((argv, options) => {
 				if (!Array.isArray(argv)) throw new Error("Expected an argument vector");
+				if (workPdpBin && argv[0] === workPdpBin) return realSpawnSync([workPdpPython, ...argv], options);
 				if (argv[0] === "/fixture/durable-pdp") {
 					return realSpawnSync(["/usr/bin/printf", "%s", JSON.stringify({
 						decision: cedar === "allow",
@@ -584,6 +601,20 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 
 		it.each([
+			`gh pr ready 15 --repo ${repo}`,
+			`gh pr close 15 --repo ${repo}`,
+			`gh pr reopen 15 --repo ${repo}`,
+			`gh pr edit 15 --repo ${repo} --base production`,
+			`gh pr review 15 --repo ${repo} --approve`,
+			`gh pr comment 15 --repo ${repo} --body hi`,
+			`gh pr create --repo ${repo} --title topic`,
+			`gh pr merge 15 --repo ${repo} --body --help`,
+			`true && ${merge} --admin`,
+			`${merge}; gh pr ready 15 --repo ${repo}`,
+			'true && gh pr "$operation" 15',
+			'true && "$gh" pr merge 15',
+			'true && gh "$group" merge 15',
+			'echo "$(gh pr close 15)"',
 			merge.replace(repo, "Marut-AI/tooling"),
 			merge.replace(repo, "jubin-marut/tooling-PROD"),
 			merge.replace(repo, "github.example/jubin-marut/tooling"),
@@ -633,12 +664,20 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			expect(requests).toEqual([]);
 		});
 
-		it("retains an explicit operator allow outside the new exact Inbox grammar", () => {
-			const command = `${merge} --delete-branch`;
-			const bash = createBashTool({ "bash.patterns": [{ match: command, approval: "allow" }] });
-			expect(resolveApproval(bash, { command }, "yolo").policy).toBe("allow");
-			expect(requests).toEqual([]);
-		});
+		it.each([`${merge} --delete-branch`, "gh pr ready 15", "ghx run work -- pr edit 15 --title topic"])(
+			"turns a glob allow into a prompt for an Inbox mutation: %s", command => {
+				const bash = createBashTool({ "bash.patterns": [{ match: command, approval: "allow" }] });
+				expect(resolveApproval(bash, { command }, "yolo").policy).toBe("prompt");
+				expect(requests).toEqual([]);
+			},
+		);
+
+		it.each(["gh pr view 15", "gh pr close --help", 'true && echo "gh pr close 15"'])(
+			"does not prompt for a read or data containing a PR verb: %s", command => {
+				expect(policy(command)).toBe("allow");
+				expect(requests).toEqual([]);
+			},
+		);
 
 		it.each([
 			undefined,
@@ -759,21 +798,71 @@ describe("v19.4.1 semantic bash approval guards", () => {
 
 		it.each([
 			["allow", merge, "allow"],
-			["allow", `${merge} --admin`, "allow"],
-			["allow", `gh pr ready 15 --repo ${repo} && ${merge}`, "allow"],
+			// A Cedar permit cannot authorize wrong-shaped or chained Inbox PR mutations.
+			["allow", `${merge} --admin`, "prompt"],
+			["allow", `gh pr ready 15 --repo ${repo} && ${merge}`, "prompt"],
 			["prompt", merge, "prompt"],
 			["deny", merge, "deny"],
 		] as const)("intersects Cedar %s with the local floor for %s", (disposition, command, expected) => {
 			cedar = disposition;
 			const evaluator = createDurablePdpEvaluator({ binPath: "/fixture/durable-pdp", cedarDir: "/fixture/cedar" });
-			expect(evaluateBashApprovalViaPdp({
-				command,
-				analysis: analyzeBashApproval(command, "bash"),
-				allowedEnvVars: [],
-				extensionRoot: "/tmp/extensions",
-				baseKind: "unmatched",
-				matchesPattern: () => false,
-			}, evaluator, () => ({ verdict: "allow", reason: "fuzzy fixture" })).kind).toBe(expected);
+			expect(evaluateBashApprovalViaPdp(inputFor(command), evaluator, () => ({
+				verdict: "allow", reason: "fuzzy fixture",
+			})).kind).toBe(expected);
+		});
+
+		describe.skipIf(!workCedarDir || !workPdpBin)("real Work Cedar policy", () => {
+			const evaluator = createDurablePdpEvaluator({
+				binPath: workPdpBin!, cedarDir: workCedarDir!, timeoutMs: 5_000,
+			});
+
+			it("changes the real Work Cedar --admin allow into an Inbox prompt", () => {
+				const input = inputFor(`${merge} --admin`);
+				const raw = realSpawnSync([workPdpPython, workPdpBin!, "evaluate", "--cedar-dir", workCedarDir!], {
+					stdin: Buffer.from(JSON.stringify(buildBashAuthzenRequest(input))),
+					stdout: "pipe",
+					stderr: "pipe",
+				});
+				expect(raw.exitCode).toBe(0);
+				const cedarResponse = JSON.parse(raw.stdout.toString());
+				expect(cedarResponse.context.disposition).toBe("allow");
+				expect(cedarResponse.context.reason_codes).toContain("allow-inbox-work-tooling-merge");
+				expect(evaluateBashApprovalViaPdp(input, evaluator).kind).toBe("prompt");
+			});
+
+			it.each([
+				[merge, "unmatched", "allow"],
+				[`true && ${merge}`, "unmatched", "allow"],
+				[`true && ${merge}`, "prompt", "prompt"],
+				[`true && ${merge} --admin`, "unmatched", "prompt"],
+				[`x; ${merge} --admin`, "unmatched", "prompt"],
+				[`gh pr ready 15 --repo ${repo} && ${merge}`, "unmatched", "prompt"],
+				[`${merge}; gh pr ready 15 --repo ${repo}`, "unmatched", "prompt"],
+				[merge.replace(" --merge", " --squash"), "unmatched", "prompt"],
+				['true && gh pr "$operation" 15', "unmatched", "prompt"],
+				['true && echo "gh pr close 15"', "unmatched", "allow"],
+			] as const)("evaluates %s with base %s as %s", (command, baseKind, expected) => {
+				expect(evaluateBashApprovalViaPdp(inputFor(command, baseKind), evaluator).kind).toBe(expected);
+			});
+
+			it.each(["[]", JSON.stringify([{ repo, base: "*", rulesetId }])])(
+				"keeps prompting with no exact target admission: %s", targets => {
+					process.env.OMP_GITHUB_INBOX_MERGE_TARGETS = targets;
+					expect(evaluateBashApprovalViaPdp(inputFor(merge), evaluator).kind).toBe("prompt");
+					expect(requests).toEqual([]);
+				},
+			);
+
+			it.each([
+				[merge, "unmatched", "prompt"],
+				["gh pr ready 15", "unmatched", "allow"],
+				["gh pr edit 15 --title topic", "unmatched", "allow"],
+				["gh pr view 15", "deny", "deny"],
+			] as const)("preserves non-Inbox Cedar outcomes for %s (base %s)", (command, baseKind, expected) => {
+				process.env.OMP_ROLE = "firstmate";
+				expect(evaluateBashApprovalViaPdp(inputFor(command, baseKind), evaluator).kind).toBe(expected);
+				expect(requests).toEqual([]);
+			});
 		});
 	});
 
