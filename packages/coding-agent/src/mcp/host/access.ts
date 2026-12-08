@@ -87,11 +87,12 @@ class DaemonMcpAccess implements McpHostAccess {
 			return {
 				tunnel,
 				release,
-				ownLease: async () => {
+				ownLease: async guarded => {
 					const leaseId = lease;
 					if (!leaseId || spec.transport !== "stdio") return;
 					try {
 						const current = await this.#daemon.request({ op: "mcp-own-lease", lease: leaseId });
+						if (guarded && !current.guardedCalls) return;
 						return lease === leaseId && current.lease?.tunnelBound === true ? current.lease : undefined;
 					} catch {
 						// Older daemons have no owner inspection; a count cannot replace it.

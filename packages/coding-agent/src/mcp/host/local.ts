@@ -9,13 +9,15 @@
  */
 import { isBunTestRuntime, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { spawnManagedChild } from "../../daemon/children";
-import type { ModuleClient, ModuleTunnel } from "../../daemon/module";
+import type { ModuleClient } from "../../daemon/module";
+import type { McpLeaseSnapshot } from "../../daemon/protocol";
 import { moduleStateDir } from "../../daemon/paths";
 import {
 	MCP_MODULE_KIND,
 	type McpAttachment,
 	type McpAttachRequest,
 	type McpHostAccess,
+	type McpLeasedTunnel,
 	type McpResolveResult,
 	type McpServerSpec,
 	type McpTunnel,
@@ -37,14 +39,19 @@ const encoder = new TextEncoder();
  * One end of an in-memory tunnel. Bytes and the close reach the other end on
  * a later microtask, in order, so handlers re-enter as they would on a socket.
  */
-class PipeEnd implements McpTunnel, ModuleTunnel {
+class PipeEnd implements McpTunnel, McpLeasedTunnel {
 	readonly client = LOCAL_CLIENT;
+	ownMcpLease?: () => McpLeaseSnapshot | undefined;
 	#other: PipeEnd | undefined;
 	#onData: ((chunk: Uint8Array) => void) | undefined;
 	#onClose: ((reason: string | null) => void) | undefined;
 	#buffered: Uint8Array[] = [];
 	#closing = false;
 	#ended = false;
+
+	get open(): boolean {
+		return !this.#closing;
+	}
 
 	static pair(): [PipeEnd, PipeEnd] {
 		const a = new PipeEnd();
@@ -158,24 +165,26 @@ export class LocalMcpHost implements McpHostAccess {
 		unit.leases++;
 		unit.custodyRevision++;
 		const [sessionEnd, unitEnd] = PipeEnd.pair();
-		unit.endpoint.attach(unitEnd);
 		const held = unit;
 		let released = false;
 		let leaseId: string | undefined;
+		const ownMcpLease = (): McpLeaseSnapshot | undefined => {
+			const childPid = held.endpoint.stdioPid;
+			if (released || !sessionEnd.open || this.#units.get(key) !== held || childPid === undefined) return;
+			leaseId ??= crypto.randomUUID();
+			return {
+				leaseId,
+				childPid,
+				tunnelBound: true,
+				exclusive: held.leases === 1 && held.endpoint.exclusiveTunnel,
+				custodyRevision: held.custodyRevision,
+			};
+		};
+		unitEnd.ownMcpLease = ownMcpLease;
+		unit.endpoint.attach(unitEnd);
 		return {
 			tunnel: sessionEnd,
-			ownLease: async () => {
-				const childPid = held.endpoint.stdioPid;
-				if (released || this.#units.get(key) !== held || childPid === undefined) return;
-				leaseId ??= crypto.randomUUID();
-				return {
-					leaseId,
-					childPid,
-					tunnelBound: true as const,
-					exclusive: held.leases === 1,
-					custodyRevision: held.custodyRevision,
-				};
-			},
+			ownLease: async () => ownMcpLease(),
 			release: () => {
 				if (released) return;
 				released = true;

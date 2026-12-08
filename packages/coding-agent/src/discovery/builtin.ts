@@ -36,6 +36,7 @@ import {
 	isUserConfigRoot,
 	loadFilesFromDir,
 	mergeLoadResults,
+	parseMcpExtensionCallable,
 	parseRequestIdFormat,
 	SOURCE_PATHS,
 	scanSkillsFromDir,
@@ -130,7 +131,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 
 	const parseMcpServers = (content: string, path: string, level: "user" | "project"): MCPServer[] => {
 		const result: MCPServer[] = [];
-		const data = tryParseJson<{ mcpServers?: Record<string, unknown> }>(content);
+		const data = tryParseJson<{ mcpServers?: Record<string, Record<string, unknown>> }>(content);
 		if (!data?.mcpServers) return result;
 
 		const expanded = expandEnvVarsDeep(data.mcpServers);
@@ -210,6 +211,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 				instructions,
 				stateful,
 				command: serverConfig.command as string | undefined,
+				extensionCallable: parseMcpExtensionCallable(data.mcpServers[serverName]?.extensionCallable),
 				args: serverConfig.args as string[] | undefined,
 				env: serverConfig.env as Record<string, string> | undefined,
 				cwd: serverConfig.cwd as string | undefined,

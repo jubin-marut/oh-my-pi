@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Main-session extensions can call opted-in tools on their own exclusively held MCP stdio child when allowed by agent tool policy, without prompting or reconnecting.
+
 ### Fixed
 
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.

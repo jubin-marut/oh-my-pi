@@ -31,7 +31,7 @@ const noop = () => {};
 const noCtx = {} as Parameters<MCPTool["execute"]>[3];
 
 const CONFIGS: Record<string, MCPStdioServerConfig> = {
-	[MODERN]: { type: "stdio", command: process.execPath, args: [MODERN_FIXTURE] },
+	[MODERN]: { type: "stdio", command: process.execPath, args: [MODERN_FIXTURE], extensionCallable: ["whoami"] },
 	[LEGACY]: { type: "stdio", command: process.execPath, args: [LEGACY_FIXTURE] },
 };
 
@@ -164,6 +164,13 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			if (!initial) throw new Error("the owning manager cannot inspect its stdio lease");
 			expect(initial).toMatchObject({ childPid: modernPid, exclusive: true });
 			expect(await manager.ownLease("not-mounted")).toBeUndefined();
+			const authorization = { isSessionCurrent: () => true, approval: () => "allow" as const };
+			const ownedCall = await manager.callOwnTool(MODERN, "whoami", {}, initial, authorization);
+			if (!ownedCall.ok) throw new Error(`guarded daemon call refused: ${ownedCall.refused}`);
+			const content = ownedCall.result.content[0];
+			if (content?.type !== "text") throw new Error("whoami returned no text");
+			expect(JSON.parse(content.text)).toMatchObject({ pid: modernPid });
+			expect(ownedCall.leaseAfter).toEqual(initial);
 			const script = path.join(harness.dir, "peer-session.ts");
 			await Bun.write(script, PEER_SCRIPT);
 
@@ -200,6 +207,10 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			const shared = await manager.ownLease(MODERN);
 			expect(shared).toMatchObject({ childPid: modernPid, leaseId: initial.leaseId, exclusive: false });
 			expect(shared?.custodyRevision).toBeGreaterThan(initial.custodyRevision);
+			expect(await manager.callOwnTool(MODERN, "whoami", {}, initial, authorization)).toEqual({
+				ok: false,
+				refused: "lease-changed",
+			});
 			// Both sessions are attached right now, and the server did not restart for the second.
 			await waitFor(() => manager.getServerRuntime(MODERN)?.links === 2, "two links on the modern unit", WAIT_MS);
 			expect(await whoami()).toBe(modernPid);

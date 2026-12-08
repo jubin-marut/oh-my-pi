@@ -96,6 +96,11 @@ export function parseRequestIdFormat(value: unknown): MCPRequestIdFormat | undef
 	return undefined;
 }
 
+/** An invalid opt-in grants nothing; match names literally, never via CSV or patterns. */
+export function parseMcpExtensionCallable(value: unknown): string[] | undefined {
+	if (Array.isArray(value) && value.every(name => typeof name === "string" && name.trim().length > 0)) return value;
+}
+
 /**
  * Parse a comma-separated string into an array of trimmed, non-empty strings.
  */

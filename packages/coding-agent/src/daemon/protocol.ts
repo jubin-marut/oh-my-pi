@@ -109,6 +109,8 @@ export interface McpLeaseSnapshot {
 	custodyRevision: number;
 }
 
+export type McpLeaseIdentity = Pick<McpLeaseSnapshot, "leaseId" | "childPid" | "custodyRevision">;
+
 /** Control-mode operations. */
 export type DaemonOp =
 	| { op: "ping" }
@@ -183,7 +185,7 @@ export interface DaemonResults {
 	watch: Record<string, never>;
 	open: OpenResult;
 	release: Record<string, never>;
-	"mcp-own-lease": { lease?: McpLeaseSnapshot };
+	"mcp-own-lease": { lease?: McpLeaseSnapshot; guardedCalls?: true };
 	stop: { unit: UnitSnapshot };
 	/** The removed unit's last snapshot, not a process exit. */
 	detach: { unit: UnitSnapshot };
