@@ -7,6 +7,11 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { extractCommandUnits, stripHeredocBodies } from "../../src/tools/bash-approval-guards";
+import {
+	buildBashAuthzenRequest,
+	createDurablePdpEvaluator,
+	evaluateBashApprovalViaPdp,
+} from "../../src/tools/bash-approval-pdp-adapter";
 
 function createBashTool(
 	settingsOverrides: Record<string, unknown> = {},
@@ -25,6 +30,18 @@ function createBashTool(
 	});
 	if (opts.agentDir !== undefined) spyOn(settings, "getAgentDir").mockReturnValue(opts.agentDir);
 	return new BashTool({ settings, cwd: opts.cwd } as unknown as ConstructorParameters<typeof BashTool>[0]);
+}
+
+function withRole(role: string | undefined, run: () => void): void {
+	const previous = process.env.OMP_ROLE;
+	if (role === undefined) delete process.env.OMP_ROLE;
+	else process.env.OMP_ROLE = role;
+	try {
+		run();
+	} finally {
+		if (previous === undefined) delete process.env.OMP_ROLE;
+		else process.env.OMP_ROLE = previous;
+	}
 }
 
 function withGitRepo(fn: (cwd: string, git: (args: string[]) => string) => void): void {
@@ -467,27 +484,135 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("allow");
 		});
 	});
-	it("respects explicit operator allow rules for ghx pr merge (e.g. inbox.yml), while still prompting without allow", () => {
-		const allowInbox = createBashTool(
-			{
-				"bash.patterns": [{ match: "ghx run work -- pr merge * --repo jubin-marut/*", approval: "allow" }],
-			},
-			{ cwd: "/tmp" },
-		);
-		expect(
-			resolveApproval(
-				allowInbox,
-				{ command: "ghx run work -- pr merge 15 --repo jubin-marut/agent-skills --merge --delete-branch" },
-				"yolo",
-			).policy,
-		).toBe("allow");
-		expect(
-			resolveApproval(
-				allowInbox,
-				{ command: "ghx run work -- pr merge 15 --repo Marut-AI/platform --merge" },
-				"yolo",
-			).policy,
-		).toBe("prompt");
+	it.each(["allow", "prompt", "deny"] as const)("preserves a non-Inbox work merge %s rule", approval => {
+		withRole("firstmate", () => {
+			const bash = createBashTool({
+				"bash.patterns": [{ match: "ghx run work -- pr merge * --repo jubin-marut/*", approval }],
+			}, { cwd: "/tmp" });
+			const command = "ghx run work -- pr merge 15 --repo jubin-marut/tooling --merge --delete-branch";
+			expect(resolveApproval(bash, { command }, "yolo").policy).toBe(approval);
+			const other = command.replace("jubin-marut/tooling", "Marut-AI/platform");
+			expect(resolveApproval(bash, { command: other }, "yolo").policy).toBe("prompt");
+		});
+	});
+
+	describe("Inbox PR mutation refusal floor", () => {
+		const repo = "jubin-marut/tooling";
+		const pinned = `gh pr merge 15 --repo ${repo} --merge --match-head-commit ${"a".repeat(40)}`;
+		const admin = `${pinned} --admin`;
+		const ready = `gh pr ready 15 --repo ${repo}`;
+		const ambiguous = 'true && gh pr "$operation" 15';
+		const ghx = pinned.replace("gh ", "ghx run work -- ");
+		const unrelated = 'true && echo "gh pr close 15"';
+		const readCommands = ["gh pr view 15", "gh pr close --help", unrelated];
+
+		it.each([
+			pinned, ghx, admin, ready, "gh pr close 15", "gh pr reopen 15", "gh pr create --title topic",
+			"ghx run work -- pr edit 15 --title topic", "gh pr review 15 --approve", "gh pr comment 15 --body hi",
+			"gh pr merge 15 --body --help", `true && ${admin}`, `${ready} && ${pinned}`, `${pinned}; ${ready}`,
+			`true && ${pinned}`, ambiguous, 'true && "$gh" pr merge 15', 'true && gh "$group" merge 15',
+			'echo "$(gh pr close 15)"',
+		])("requires approval despite an operator allow: %s", command => {
+			withRole("inbox", () => {
+				const bash = createBashTool({ "bash.patterns": [{ match: command, approval: "allow" }] }, { cwd: "/tmp" });
+				expect(resolveApproval(bash, { command }, "yolo").policy).toBe("prompt");
+			});
+		});
+
+		it.each(readCommands)("keeps Inbox reads and ordinary shell data allowed: %s", command => {
+			withRole("inbox", () => {
+				expect(resolveApproval(createBashTool({}, { cwd: "/tmp" }), { command }, "yolo").policy).toBe("allow");
+			});
+		});
+
+		it("does not derive Inbox identity from cwd or command assignments", () => {
+			withRole(undefined, () => {
+				const bash = createBashTool({}, { cwd: "/tmp/inbox" });
+				expect(resolveApproval(bash, { command: `OMP_ROLE=inbox ${ready}` }, "yolo").policy).toBe("allow");
+			});
+		});
+
+		const cedarDir = process.env.OMP_TEST_WORK_CEDAR_DIR;
+		const binPath = process.env.OMP_TEST_DURABLE_PDP_BIN;
+		describe.skipIf(!cedarDir || !binPath)("real Work Cedar policy", () => {
+			const evaluator = createDurablePdpEvaluator({ binPath: binPath!, cedarDir: cedarDir! });
+			const inputFor = (command: string, baseKind: "unmatched" | "prompt" | "deny" = "unmatched") => ({
+				command,
+				analysis: analyzeBashApproval(command, "bash"),
+				allowedEnvVars: [],
+				extensionRoot: "/tmp/extensions",
+				baseKind,
+				matchesPattern: () => false,
+			});
+
+			it("preserves the Work policy's explicit Inbox merge prompt", () => {
+				withRole("inbox", () => {
+					const input = inputFor(pinned);
+					const cedar = evaluator(buildBashAuthzenRequest(input), input);
+					expect(cedar.context.disposition).toBe("prompt");
+					expect(cedar.context.reason_codes).toContain("prompt-gh-mutation");
+					expect(evaluateBashApprovalViaPdp(input, evaluator).kind).toBe("prompt");
+				});
+			});
+
+			it("overrides deliberately permissive Cedar fixture verdicts for all Inbox PR units", () => {
+				const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-inbox-cedar-"));
+				try {
+					for (const file of ["schema.cedarschema.json", "entities.json"]) {
+						fs.copyFileSync(path.join(cedarDir!, file), path.join(fixtureDir, file));
+					}
+					fs.writeFileSync(path.join(fixtureDir, "policies.cedar"), `
+@id("fixture-permit-inbox")
+@disposition("allow")
+permit (principal == durable_role::"inbox", action == Action::"bash.execute", resource);
+`);
+					const permissive = createDurablePdpEvaluator({ binPath: binPath!, cedarDir: fixtureDir });
+					withRole("inbox", () => {
+						for (const command of [pinned, admin, `true && ${admin}`, `${ready} && ${pinned}`, ambiguous]) {
+							const input = inputFor(command);
+							const cedar = permissive(buildBashAuthzenRequest(input), input);
+							expect(cedar.context.disposition).toBe("allow");
+							expect(cedar.context.reason_codes).toContain("fixture-permit-inbox");
+							expect(evaluateBashApprovalViaPdp(input, permissive).kind).toBe("prompt");
+						}
+					});
+				} finally {
+					fs.rmSync(fixtureDir, { recursive: true, force: true });
+				}
+			}, 10_000);
+
+			it.each([
+				pinned, ghx, pinned.replace(" --merge", " --squash"), `true && ${pinned}`, `true && ${admin}`,
+				`x; ${admin}`, `${ready} && ${pinned}`, `${pinned}; ${ready}`, ambiguous, "gh pr edit 15 --title topic",
+			])("prompts for Inbox command %s", command => {
+				withRole("inbox", () => {
+					expect(evaluateBashApprovalViaPdp(inputFor(command), evaluator).kind).toBe("prompt");
+				});
+			});
+
+			it("keeps unrelated Cedar permits and hard denials intact", () => {
+				withRole("inbox", () => {
+					expect(evaluateBashApprovalViaPdp(inputFor(unrelated), evaluator).kind).toBe("allow");
+					expect(evaluateBashApprovalViaPdp(inputFor(pinned, "deny"), evaluator).kind).toBe("deny");
+				});
+			});
+
+			it("does not send covered mutations to the fuzzy fallback", () => {
+				withRole("inbox", () => {
+					expect(evaluateBashApprovalViaPdp(inputFor(ready, "prompt"), evaluator, () => {
+						throw new Error("Fuzzy approval must not decide an Inbox PR mutation");
+					}).kind).toBe("prompt");
+				});
+			});
+
+			it.each([[pinned, "prompt"], [ready, "allow"], ["gh pr edit 15 --title topic", "allow"]] as const)(
+				"preserves non-Inbox Cedar outcomes for %s", (command, expected) => {
+					withRole("firstmate", () => {
+						expect(evaluateBashApprovalViaPdp(inputFor(command), evaluator).kind).toBe(expected);
+					});
+				},
+			);
+		});
 	});
 
 	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {

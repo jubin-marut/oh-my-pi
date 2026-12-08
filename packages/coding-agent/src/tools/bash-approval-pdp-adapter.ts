@@ -6,6 +6,7 @@ import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash
 import {
 	evaluateSemanticBashGuards,
 	extractCommandUnits,
+	hasGithubPrMutation,
 	type SemanticBashGuardInput,
 	type SemanticBashGuardResult,
 } from "./bash-approval-guards";
@@ -201,6 +202,11 @@ export function evaluateBashApprovalViaPdp(
 
 	if (disposition === "deny") {
 		return { kind: "deny", reason: reason ?? "Denied by PDP policy" };
+	}
+	// Cedar or operator globs may permit this shape. Inbox still needs approval,
+	// including when Cedar's generic prompt would otherwise go to the fuzzy fallback.
+	if (request.subject.type === "durable_role" && request.subject.id === "inbox" && hasGithubPrMutation(input)) {
+		return { kind: "prompt", reason: "Inbox pull request mutations require approval" };
 	}
 	if (disposition === "prompt") {
 		if (

@@ -37,14 +37,21 @@ const API_SHORT_OPTIONS: Record<string, string> = {
 };
 
 /** Defensive only: undefined means no additional restriction, never permission. */
-export function githubMutationApproval(argv: readonly string[], unknown: readonly number[]): string | undefined {
+export function githubMutationApproval(
+	argv: readonly string[],
+	unknown: readonly number[],
+	prWritesOnly = false,
+): string | undefined {
 	const dynamic = unknown.length ? new Set(unknown) : NO_DYNAMIC_ARGS;
 	let start = 0;
+	if (prWritesOnly && dynamic.has(start) && argv[start + 1] === "pr") {
+		return inspectGh(argv, dynamic, start + 1, true);
+	}
 	// Only unwrap grammars whose literal payload boundary is known. Unmodeled
 	// wrappers remain subject to the caller's existing wrapper policy.
 	while (start < argv.length && !dynamic.has(start)) {
 		const executable = path.basename(argv[start]!);
-		if (executable === "gh") return inspectGh(argv, dynamic, start + 1);
+		if (executable === "gh") return inspectGh(argv, dynamic, start + 1, prWritesOnly);
 		if (executable === "ghx") {
 			if (
 				argv[start + 1] !== "run" ||
@@ -55,7 +62,7 @@ export function githubMutationApproval(argv: readonly string[], unknown: readonl
 			)
 				return undefined;
 			// ghx prepends gh; the word after -- is a gh subcommand.
-			return inspectGh(argv, dynamic, start + 4);
+			return inspectGh(argv, dynamic, start + 4, prWritesOnly);
 		}
 		let next = start + 1;
 		if (executable === "command") {
@@ -76,13 +83,21 @@ export function githubMutationApproval(argv: readonly string[], unknown: readonl
 			return undefined;
 		}
 		if (argv[next] === "--" && !dynamic.has(next)) next++;
+		if (prWritesOnly && dynamic.has(next) && argv[next + 1] === "pr") {
+			return inspectGh(argv, dynamic, next + 1, true);
+		}
 		if (!argv[next] || argv[next]!.startsWith("-") || dynamic.has(next)) return undefined;
 		start = next;
 	}
 	return undefined;
 }
 
-function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start: number): string | undefined {
+function inspectGh(
+	argv: readonly string[],
+	dynamic: ReadonlySet<number>,
+	start: number,
+	prWritesOnly: boolean,
+): string | undefined {
 	let index = start;
 	// gh's persistent repository flag may precede the subcommand. Do not scan
 	// arbitrary words for "api" or "merge": flag values and read siblings are data.
@@ -98,8 +113,8 @@ function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start:
 		} else if (arg.startsWith("--repo=") || (arg.startsWith("-R") && arg.length > 2)) index++;
 		else break;
 	}
-	if (dynamic.has(index)) return undefined;
-	if (argv[index] === "api") return inspectApi(argv, dynamic, index + 1);
+	if (dynamic.has(index)) return prWritesOnly ? AMBIGUOUS_REASON : undefined;
+	if (!prWritesOnly && argv[index] === "api") return inspectApi(argv, dynamic, index + 1);
 	if (argv[index] !== "pr") return undefined;
 	index++;
 	while (index < argv.length && !dynamic.has(index)) {
@@ -116,6 +131,26 @@ function inspectGh(argv: readonly string[], dynamic: ReadonlySet<number>, start:
 	}
 	if (dynamic.has(index)) return AMBIGUOUS_REASON;
 	if (argv[index]?.startsWith("-") && argv[index] !== "--help" && argv[index] !== "-h") return AMBIGUOUS_REASON;
+	if (prWritesOnly) {
+		switch (argv[index]) {
+			case undefined:
+			case "--help":
+			case "-h":
+			case "checks":
+			case "diff":
+			case "list":
+			case "status":
+			case "view":
+				return undefined;
+		}
+		// A lone help switch is safe. In a longer command it may be a value for --body.
+		if (
+			argv.length === index + 2 &&
+			!dynamic.has(index + 1) &&
+			(argv[index + 1] === "--help" || argv[index + 1] === "-h")
+		) return undefined;
+		return MUTATION_REASON;
+	}
 	if (argv[index] !== "merge") return undefined;
 	for (let j = index + 1; j < argv.length; j++) {
 		if (dynamic.has(j)) continue;
