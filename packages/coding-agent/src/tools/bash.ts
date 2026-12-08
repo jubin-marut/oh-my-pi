@@ -1227,17 +1227,19 @@ function bindApprovalInvocations(
 		if (!name || name.startsWith("\x1f") || unknown.has(start)) return false;
 		const effectiveArgv = start === 0 ? argv : argv.slice(start);
 		const effectiveGlobs = start === 0 ? globWordIndices : globWordIndices.filter(i => i >= start).map(i => i - start);
+		// The executor uses embedded Bash, even when a configured zsh is used
+		// for policy parsing. Internal builtins do not accept external launcher
+		// flags; their state changes are covered by the native AST analysis.
+		const internal = toolCommands.has(name) || isShellApprovalIntrinsic(name, "bash");
 		const launcher = unwrapLauncherIndex(effectiveArgv);
 		if (
 			launcher === "reject" ||
 			(launcher > 0 && (launcher < effectiveArgv.length || unknownWordIndices.some(i => i > start))) ||
 			isShellCommandInterpreter(path.posix.basename(name)) ||
-			hasReinterpretableExecutionArg(effectiveArgv, effectiveGlobs)
+			(!internal && hasReinterpretableExecutionArg(effectiveArgv, effectiveGlobs))
 		) return false;
 
-		// The executor uses embedded Bash even when the configured snapshot
-		// shell/dialect for policy classification is zsh.
-		if (toolCommands.has(name) || isShellApprovalIntrinsic(name, "bash")) continue;
+		if (internal) continue;
 		const hasPath = assignNames.includes("PATH");
 		if ((hasPath && literalPath === undefined) || assignNames.includes("path") || assignNames.includes("PATHEXT")) {
 			return false;

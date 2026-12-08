@@ -166,8 +166,8 @@ posixIt("refuses a utility child if called with a bound native launch", async ()
 			programs: { env: "/usr/bin/env", "/bin/echo": "/bin/echo" },
 		},
 	});
-	expect(result.exitCode).not.toBe(0);
-	expect(result.output).toContain("utility child launch requires separate approval");
+	expect(result.exitCode).toBe(126);
+	expect(result.output).toContain("Permission denied");
 	expect(result.output).not.toMatch(/^fixture-output$/mu);
 });
 
