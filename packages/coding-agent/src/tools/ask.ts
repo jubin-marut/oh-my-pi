@@ -6,7 +6,7 @@
  * at a time through `select`/`input`/`editor`, each prompt
  * titled with the form text around its field and then its question. The model
  * receives the submitted form data as JSON. Outside plan mode a configurable
- * timeout submits the form's preselected values.
+ * timeout either submits the form's current values or leaves it unanswered for Inbox.
  */
 
 import { type as arkType } from "@oh-my-pi/omptype";
@@ -50,12 +50,13 @@ import type {
 	ExtensionUISelectItem,
 } from "../extensibility/extensions";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
-import { askTimeoutMs, cfgAskNotify } from "../modes/settings";
+import { askTimeoutMs, cfgAskNotify, cfgAskTimeoutRouteToInbox } from "../modes/settings";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
 import askSplitRadioGroupsTemplate from "../prompts/tools/ask-split-radio-groups.md" with { type: "text" };
 import askBooldeckInvalidTemplate from "../prompts/tools/ask-booldeck-invalid.md" with { type: "text" };
+import { promptTimeoutRecovery } from "../session/prompt-timeout-recovery";
 import { renderAttachmentSourceNotice } from "../session/attachment-source-notice";
 import { cfgSpeechEnabled } from "../tts/settings";
 import { vocalizer } from "../tts/vocalizer";
@@ -221,8 +222,9 @@ async function promptWithTimeout<T>(
 	const timeoutController = timeout === undefined ? undefined : new AbortController();
 	const dialogSignal = timeoutController ? AbortSignal.any([signal, timeoutController.signal]) : signal;
 	let timeoutId: NodeJS.Timeout | undefined;
-	let timeoutStartedMs = Date.now();
+	let timeoutStartedMs: number | undefined;
 	const armFallbackTimeout = (durationMs: number) => {
+		if (dialogSignal.aborted) return;
 		clearTimeout(timeoutId);
 		timeoutStartedMs = Date.now();
 		timeoutId = setTimeout(() => {
@@ -245,7 +247,7 @@ async function promptWithTimeout<T>(
 			if (timeout !== undefined && !ui.timeoutStartsOnPresentation) armFallbackTimeout(timeout);
 			return shown;
 		});
-		if (!timedOut && value === undefined && timeout !== undefined) {
+		if (!timedOut && value === undefined && timeout !== undefined && timeoutStartedMs !== undefined) {
 			// Fallback for surfaces that enforce `timeout` without invoking
 			// `onTimeout`: their auto-cancel resolves right at the deadline. A
 			// cancel arriving well past it is a deliberate user Esc.
@@ -387,6 +389,7 @@ async function askText(
 	text: FieldText,
 	timeout: number | undefined,
 	signal: AbortSignal,
+	editorTimeout: number | undefined,
 ): Promise<PromptOutcome<string>> {
 	const useEditor = field.multiline || field.value !== "";
 	let error: string | undefined;
@@ -395,12 +398,11 @@ async function askText(
 		const title = promptTitle(text, error ? `${text.question} (${error})` : text.question);
 		let outcome: PromptOutcome<string>;
 		if (useEditor) {
-			// The editor has no countdown: typing a long answer must not race a deadline.
+			// The fallback editor has no idle countdown; only bound it when escalating to Inbox.
 			const prefill = current;
-			const value = await untilAborted(signal, () =>
-				ui.editor(title, prefill, { signal }, field.multiline ? undefined : { promptStyle: true }),
+			outcome = await promptWithTimeout(ui, editorTimeout, signal, dialogOptions =>
+				ui.editor(title, prefill, dialogOptions, field.multiline ? undefined : { promptStyle: true }),
 			);
-			outcome = { value, timedOut: false };
 		} else {
 			outcome = await promptWithTimeout(ui, timeout, signal, dialogOptions =>
 				ui.input(title, field.placeholder || undefined, dialogOptions),
@@ -411,6 +413,58 @@ async function askText(
 		if (!error) return outcome;
 		current = outcome.value;
 	}
+}
+
+const ASK_TIMEOUT_INBOX_STEER =
+	"Not answered in time. Do not pick an answer yourself or work around it. Send Inbox ONE decision-ready durable ask with the exact questions, options and recommendation from the ask tool result, then continue other work.";
+
+function unansweredFormText(form: HtmlForm): string {
+	const lines = ["Not answered in time. No form values were submitted."];
+	const context = formContext(form);
+	if (context.length) lines.push(context.join("\n"));
+	const questions = fieldQuestions(form);
+	for (const field of form.fields) {
+		if (!field.name) continue;
+		const question = questions.get(field) ?? field.name;
+		const requirement = field.required ? "required" : "optional";
+		const heading = `- ${question} (${field.name}, ${requirement})`;
+		if (field.kind === "choice") {
+			const options: string[] = [];
+			const selected: string[] = [];
+			for (const option of field.options) {
+				if (option.disabled) continue;
+				const label = spansText(option.label).replace(/\s+/g, " ").trim() || option.value;
+				options.push(label);
+				if (option.checked && (field.multi || selected.length === 0)) selected.push(label);
+			}
+			if (field.other) options.push(OTHER_LABEL);
+			const selection = field.multi ? " (choose any that apply)" : "";
+			const recommendation = field.multi ? JSON.stringify(selected) : selected[0] ?? "none";
+			lines.push(`${heading} — Options${selection}: ${options.join(" / ")}; preselected: ${recommendation}.`);
+			continue;
+		}
+		const sensitive = field.type === "password" || /password|passphrase|secret|token|api[_-]?key|credential/i.test(field.name);
+		const constraints = [`type: ${field.type}`];
+		if (!sensitive && field.placeholder) constraints.push(`placeholder: ${JSON.stringify(field.placeholder)}`);
+		if (field.min !== undefined) constraints.push(`min: ${field.min}`);
+		if (field.max !== undefined) constraints.push(`max: ${field.max}`);
+		if (field.minLength !== undefined) constraints.push(`minlength: ${field.minLength}`);
+		if (field.maxLength !== undefined) constraints.push(`maxlength: ${field.maxLength}`);
+		if (!sensitive && field.pattern !== undefined) constraints.push(`pattern: ${JSON.stringify(field.pattern)}`);
+		const recommendation = sensitive
+			? "redacted"
+			: field.value === ""
+				? "none"
+				: JSON.stringify(textValue(field, field.value));
+		lines.push(`${heading} — ${constraints.join("; ")}; preselected: ${recommendation}.`);
+	}
+	for (const card of form.cards) {
+		if (!card.name) continue;
+		lines.push(`- ${cardQuestion(card)} (${card.name}) — Options: ${card.yes} / ${card.no} / ${SKIP_ROW}; preselected: none.`);
+		const context = cardContext(card);
+		if (context) lines.push(`  ${context.replace(/\s+/g, " ").trim()}`);
+	}
+	return lines.join("\n");
 }
 
 /** A card's verdict through one select of its two sides and Skip: `true`/`false`, or `null` when skipped. */
@@ -444,6 +498,7 @@ async function askFieldByField(
 	form: HtmlForm,
 	timeout: number | undefined,
 	signal: AbortSignal,
+	routeToInbox: boolean,
 ): Promise<{ data: HtmlFormData; timedOut: boolean } | undefined> {
 	const data = defaultFormData(form);
 	const questions = fieldQuestions(form);
@@ -462,7 +517,7 @@ async function askFieldByField(
 			if (outcome.value === undefined) return undefined;
 			continue;
 		}
-		const outcome = await askText(ui, field, text, timeout, signal);
+		const outcome = await askText(ui, field, text, timeout, signal, routeToInbox ? timeout : undefined);
 		if (outcome.timedOut) return { data, timedOut: true };
 		if (outcome.value === undefined) return undefined;
 		data[field.name] = textValue(field, outcome.value);
@@ -622,6 +677,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		// Determine timeout based on settings and plan mode
 		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
 		const timeout = planModeEnabled ? undefined : askTimeoutMs(this.session.settings);
+		const routeToInbox = timeout !== undefined && cfgAskTimeoutRouteToInbox.get(this.session.settings);
 		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
 		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
 		// not the user's answer, so the dialog stays open for it.
@@ -675,6 +731,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 				answered = await untilAborted(dialogSignal, () =>
 					formDialog(html, {
 						timeout,
+						discardFormOnTimeout: routeToInbox,
 						signal: dialogSignal,
 						acceptImages: true,
 						onAbandon: partial => {
@@ -683,13 +740,30 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 					}),
 				);
 			} else {
-				answered = await askFieldByField(extensionUi, form, timeout, dialogSignal);
+				answered = await askFieldByField(extensionUi, form, timeout, dialogSignal, routeToInbox);
 			}
 		} catch (error) {
 			if (error instanceof Error && error.name === "AbortError") throw abortError();
 			throw error;
 		}
 		if (!answered) return cancelAsk();
+		if (routeToInbox && answered.timedOut) {
+			const session = this.session.getAgentSession?.();
+			if (session) {
+				promptTimeoutRecovery.queue(session, ASK_TIMEOUT_INBOX_STEER, error => {
+					logger.warn("Ask timeout recovery could not be queued.", { error });
+				});
+			}
+			const text = unansweredFormText(form);
+			return {
+				content: [{ type: "text", text: session ? text : `${text}\n${ASK_TIMEOUT_INBOX_STEER}` }],
+				details: { answers: [], timedOut: true },
+			};
+		}
+		if (!answered.timedOut) {
+			const session = this.session.getAgentSession?.();
+			if (session) promptTimeoutRecovery.reset(session);
+		}
 		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
 		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {
 			return {
