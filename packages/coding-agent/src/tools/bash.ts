@@ -45,6 +45,7 @@ import {
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
+import { isBroadRmForcePrompt, stripLiteralRmForce } from "./bash-approval-guards";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -624,6 +625,44 @@ function removalWords(simple: ApprovalSimpleCommand): { rawWords: string[]; unkn
 	return { rawWords: words.map(word => word.raw), unknown };
 }
 
+function removalOptionsEnd(argv: readonly string[], unknown?: ReadonlySet<number>): number {
+	let i = 1;
+	for (; i < argv.length; i++) {
+		if (unknown?.has(i)) break;
+		const arg = argv[i]!;
+		if (arg === "--") return i + 1;
+		if (!arg.startsWith("-") || arg === "-") break;
+	}
+	return i;
+}
+
+function* removalOperandCommands(
+	simple: ApprovalSimpleCommand,
+	rawWords: readonly string[],
+	endOfOptions: number,
+	unknown?: ReadonlySet<number>,
+) {
+	const { argv } = simple;
+	const start = simple.assignNames.length;
+	const prefix = rawWords.slice(0, start + endOfOptions);
+	const withAssigns = prefix.join(" ");
+	const withoutAssigns = start ? prefix.slice(start).join(" ") : withAssigns;
+	const argvPrefix = argv.slice(0, endOfOptions).join(" ");
+	const terminated = argv[endOfOptions - 1] === "--";
+	for (let i = endOfOptions; i < argv.length; i++) {
+		if (unknown?.has(i)) continue;
+		const operand = argv[i]!;
+		const word = rawWords[start + i]!;
+		const withoutAssignsText = `${withoutAssigns} ${word}`;
+		yield {
+			text: `${withAssigns} ${word}`,
+			withoutAssignsText,
+			segments: [withoutAssignsText, `${argvPrefix} ${operand}`],
+			ambiguous: !terminated && operand.startsWith("-") && operand !== "-",
+		};
+	}
+}
+
 function checkRemovalOperands(
 	simple: ApprovalSimpleCommand | undefined,
 	allow: BashApprovalPatternRule,
@@ -631,42 +670,19 @@ function checkRemovalOperands(
 	allowedEnvVars: readonly string[],
 ): MatchedBashRule {
 	if (!simple) return UNPROVEN_REMOVAL_OPERAND;
-
 	const words = removalWords(simple);
-	if (!words) return UNPROVEN_REMOVAL_OPERAND;
+	if (!words || words.unknown?.has(0)) return UNPROVEN_REMOVAL_OPERAND;
 	const { rawWords, unknown } = words;
-	const { argv } = simple;
-	const start = simple.assignNames.length;
-	if (unknown?.has(0)) return UNPROVEN_REMOVAL_OPERAND;
-
-	let endOfOptions = 1;
-	while (endOfOptions < argv.length) {
-		if (unknown?.has(endOfOptions)) break;
-		const arg = argv[endOfOptions]!;
-		if (arg === "--") {
-			endOfOptions++;
-			break;
-		}
-		if (!arg.startsWith("-") || arg === "-") break;
-		endOfOptions++;
-	}
-	const prefix = rawWords.slice(0, start + endOfOptions);
-	const withAssigns = prefix.join(" ");
-	const withoutAssigns = start ? prefix.slice(start).join(" ") : withAssigns;
-	const argvPrefix = argv.slice(0, endOfOptions).join(" ");
-	const terminated = argv[endOfOptions - 1] === "--";
 	let prompt: MatchedBashRule | undefined =
 		!simple.expansionFree || unknown?.size ? UNPROVEN_REMOVAL_OPERAND : undefined;
-	for (let i = endOfOptions; i < argv.length; i++) {
-		if (unknown?.has(i)) continue;
-		const operand = argv[i]!;
-		// GNU and BSD utilities need not agree about options after the first path.
-		if (!terminated && operand.startsWith("-") && operand !== "-") prompt ??= UNPROVEN_REMOVAL_OPERAND;
-		const word = rawWords[start + i]!;
-		const text = `${withAssigns} ${word}`;
-		const withoutAssignsText = `${withoutAssigns} ${word}`;
+	for (const { text, withoutAssignsText, segments, ambiguous } of removalOperandCommands(
+		simple,
+		rawWords,
+		removalOptionsEnd(simple.argv, unknown),
+		unknown,
+	)) {
+		if (ambiguous) prompt ??= UNPROVEN_REMOVAL_OPERAND;
 		const projected = { ...simple, text, withoutAssignsText };
-		const segments = [withoutAssignsText, `${argvPrefix} ${operand}`];
 		const match = rules.find(rule =>
 			rule.approval === "allow"
 				? simpleCommandAllowsRule(text, projected, rule, allowedEnvVars)
@@ -679,7 +695,68 @@ function checkRemovalOperands(
 	return prompt ?? allow;
 }
 
+function matchLiteralRmForceRule(
+	command: string,
+	simple: ApprovalSimpleCommand,
+	restrictionSegments: readonly string[],
+	rules: readonly BashApprovalPatternRule[],
+	allowedEnvVars: readonly string[],
+): { rule?: MatchedBashRule } | undefined {
+	const words = removalWords(simple);
+	if (!words || words.unknown?.size) return undefined;
+	const end = removalOptionsEnd(simple.argv);
+	const plain = stripLiteralRmForce(simple, words.rawWords, end);
+	if (!plain) return undefined;
+
+	const plainSegments = [plain.withoutAssignsText, plain.argv.join(" ")];
+	const plainRule = matchPlainBashRule(plain.text, plain, plainSegments, rules, allowedEnvVars);
+	if (plainRule?.approval === "deny") return { rule: plainRule };
+
+	// The semantic projection can supersede blanket prompts, never a deny on
+	// either spelling or a more specific prompt on the original spelling.
+	const originalOperands = removalOperandCommands(simple, words.rawWords, end);
+	const plainOperands = removalOperandCommands(plain, plain.rawWords, removalOptionsEnd(plain.argv));
+	let specificPrompt: BashApprovalPatternRule | undefined;
+	for (const rule of rules) {
+		if (rule.approval === "allow" || (rule.approval === "prompt" && isBroadRmForcePrompt(rule.match))) continue;
+		if (commandSegmentMatchesBashApprovalPattern(command, rule.match, restrictionSegments)) {
+			if (rule.approval === "deny") return { rule };
+			if (!commandSegmentMatchesBashApprovalPattern(plain.text, rule.match, plainSegments)) specificPrompt ??= rule;
+		}
+	}
+	for (const original of originalOperands) {
+		const stripped = plainOperands.next().value!;
+		for (const rule of rules) {
+			if (rule.approval === "allow" || (rule.approval === "prompt" && isBroadRmForcePrompt(rule.match))) continue;
+			const matchesPlain = commandSegmentMatchesBashApprovalPattern(stripped.text, rule.match, stripped.segments);
+			const matchesOriginal = commandSegmentMatchesBashApprovalPattern(original.text, rule.match, original.segments);
+			if (rule.approval === "deny" && (matchesPlain || matchesOriginal)) return { rule };
+			if (matchesOriginal && !matchesPlain) specificPrompt ??= rule;
+		}
+	}
+	if (specificPrompt) return { rule: { ...specificPrompt, operandPrompt: true } };
+	if (plainRule) return { rule: plainRule };
+
+	// A legacy force-only allow still applies when plain rm has no policy match.
+	const originalRule = matchPlainBashRule(command, simple, restrictionSegments, rules, allowedEnvVars);
+	return { rule: originalRule?.approval === "allow" ? originalRule : undefined };
+}
+
 function matchAllowOrRestrictionRule(
+	command: string,
+	simple: ApprovalSimpleCommand | undefined,
+	restrictionSegments: readonly string[],
+	rules: readonly BashApprovalPatternRule[],
+	allowedEnvVars: readonly string[],
+): MatchedBashRule | undefined {
+	if (simple?.strictlyLiteral && simple.argv[0] === "rm" && simple.argv[1]?.startsWith("-")) {
+		const projected = matchLiteralRmForceRule(command, simple, restrictionSegments, rules, allowedEnvVars);
+		if (projected) return projected.rule;
+	}
+	return matchPlainBashRule(command, simple, restrictionSegments, rules, allowedEnvVars);
+}
+
+function matchPlainBashRule(
 	command: string,
 	simple: ApprovalSimpleCommand | undefined,
 	restrictionSegments: readonly string[],

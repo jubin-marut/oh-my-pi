@@ -1470,6 +1470,68 @@ export function extractCommandUnits(
 	return { units, sawNonLiteralChain: true };
 }
 
+/** Project only a literal rm whose other flags cannot expand its removal scope. */
+export function stripLiteralRmForce(
+	simple: ApprovalSimpleCommand,
+	rawWords: readonly string[],
+	endOfOptions: number,
+): (ApprovalSimpleCommand & { rawWords: string[] }) | undefined {
+	const { argv, assignNames } = simple;
+	if (!simple.strictlyLiteral || argv[0] !== "rm" || endOfOptions >= argv.length) return undefined;
+	const terminated = argv[endOfOptions - 1] === "--";
+	// BSD stops at the first operand; GNU may still interpret later options.
+	if (!terminated) {
+		for (let i = endOfOptions; i < argv.length; i++) {
+			const word = argv[i]!;
+			if (word.startsWith("-") && word !== "-") return undefined;
+		}
+	}
+
+	const start = assignNames.length;
+	const strippedArgv = ["rm"];
+	const strippedWords = rawWords.slice(0, start + 1);
+	let sawForce = false;
+	for (let i = 1; i < endOfOptions; i++) {
+		const arg = argv[i]!;
+		if (arg === "--force") {
+			sawForce = true;
+			continue;
+		}
+		if (arg === "--") {
+			strippedArgv.push(arg);
+			strippedWords.push(rawWords[start + i]!);
+			break;
+		}
+		if (!/^-[fviI]+$/u.test(arg)) return undefined;
+		if (!arg.includes("f")) {
+			strippedArgv.push(arg);
+			strippedWords.push(rawWords[start + i]!);
+			continue;
+		}
+		sawForce = true;
+		const kept = arg.replaceAll("f", "");
+		if (kept !== "-") {
+			strippedArgv.push(kept);
+			strippedWords.push(kept);
+		}
+	}
+	if (!sawForce) return undefined;
+	strippedArgv.push(...argv.slice(endOfOptions));
+	strippedWords.push(...rawWords.slice(start + endOfOptions));
+	return {
+		...simple,
+		argv: strippedArgv,
+		rawWords: strippedWords,
+		text: strippedWords.join(" "),
+		withoutAssignsText: strippedWords.slice(start).join(" "),
+	};
+}
+
+/** Only the blanket force/home prompts, not a prompt naming a protected subdirectory. */
+export function isBroadRmForcePrompt(match: string): boolean {
+	return /^rm -\*f\* (?:\*~(?:\/\*)?|\*\$(?:HOME|\{HOME\})\*|\/(?:Users|home)\/[^/* ]+\/\*)$/u.test(match);
+}
+
 function isBroadGitPromptRule(
 	match: string,
 	safeKind: "config" | "push" | "worktree" | "worktree-discard" | "worktree-force-remove",

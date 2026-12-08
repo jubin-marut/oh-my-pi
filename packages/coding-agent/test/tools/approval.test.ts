@@ -549,6 +549,93 @@ describe("bash.patterns", () => {
 		expect(bashApproval("rm -rf /tmp/oath-x /", overrides)).toEqual(CRITICAL);
 	});
 
+	it("uses plain rm approval for force-only literal operands, including the mode fallback", () => {
+		const broad = "rm -*f* /Users/example/*";
+		const overrides = patterns([broad, "prompt"]);
+		const bash = createBashTool(overrides);
+		const archive = "/Users/example/agent-work/x/y.tar.gz";
+		for (const command of [`rm -f ${archive}`, `rm --force '${archive}'`]) {
+			expect(resolveApproval(bash, { command }, "yolo", {}).policy).toBe("allow");
+			expect(bashApproval(command, overrides)).toEqual(bashApproval(`rm ${archive}`, overrides));
+		}
+
+		const explicit = patterns(
+			[broad, "prompt"],
+			["rm *", "allow"],
+			["*", "prompt"],
+		);
+		for (const [forced, plain] of [
+			["rm -f a b", "rm a b"],
+			[`rm -fvi -I "${archive}" a`, `rm -vi -I "${archive}" a`],
+			["rm -ff --force -- '-r' b", "rm -- '-r' b"],
+			["rm -f '/Users/example/a*b' b", "rm '/Users/example/a*b' b"],
+		]) {
+			expect(bashApproval(forced, explicit)).toEqual(ALLOW);
+			expect(bashApproval(forced, explicit)).toEqual(bashApproval(plain, explicit));
+		}
+		const narrow = patterns([broad, "prompt"], ["rm /Users/example/agent-work/*", "allow"]);
+		expect(bashApproval(`rm -f ${archive} other`, narrow)).toEqual(bashApproval(`rm ${archive} other`, narrow));
+		expect(bashApproval(`rm -f ${archive} other`, narrow)).toMatchObject({ policy: "prompt" });
+	});
+
+	it("keeps protected path and force-specific restrictions ahead of a literal rm force normalization", () => {
+		const broad = "rm -*f* /Users/example/*";
+		const overrides = patterns(
+			[broad, "prompt"],
+			["rm /Users/example/Vault/*", "prompt"],
+			["rm -f /Users/example/protected/*", "prompt"],
+			["rm /Users/example/.ssh/*", "deny"],
+			["rm -f /Users/example/blocked", "deny"],
+			["rm /Users/example/Library/*", "deny"],
+			["rm /", "deny"],
+			["rm *", "allow"],
+		);
+		for (const [operand, policy] of [
+			["/Users/example/Vault/file", "prompt"],
+			["/Users/example/.ssh/key", "deny"],
+			["/Users/example/Library/file", "deny"],
+			["/", "deny"],
+		]) {
+			expect(bashApproval(`rm ${operand}`, overrides)).toMatchObject({ policy });
+			expect(bashApproval(`rm -f ${operand}`, overrides)).toEqual(bashApproval(`rm ${operand}`, overrides));
+			expect(bashApproval(`rm -f safe ${operand}`, overrides)).toMatchObject({ policy });
+		}
+		expect(bashApproval("rm -f /Users/example/protected/file", overrides)).toMatchObject({ policy: "prompt" });
+		expect(bashApproval("rm -f /Users/example/protected/file /Users/example/blocked", overrides)).toEqual(
+			denied("rm -f /Users/example/blocked"),
+		);
+	});
+
+	it("does not normalize force with expansions, recursive or directory flags, or ambiguous options", () => {
+		const broad = "rm -*f* /Users/example/*";
+		const overrides = patterns(
+			[broad, "prompt"],
+			["rm -f *", "prompt"],
+			["rm *", "allow"],
+		);
+		for (const command of [
+			"rm -rf /Users/example/build",
+			"rm -fr /Users/example/build",
+			"rm -fR /Users/example/build",
+			"rm -f --recursive /Users/example/build",
+			"rm -fd /Users/example/build",
+			"rm -f --dir /Users/example/build",
+			"rm -f --one-file-system /Users/example/build",
+			"rm -f /Users/example/build -r",
+			"rm -f /Users/example/agent-work/*",
+			"rm -f /Users/example/[ab]",
+			"rm -f /Users/example/{a,b}",
+			'rm -f /Users/example/"$X"',
+			'rm -f "$X"',
+			'rm -f "$(printf a)"',
+			"rm -f ~/x",
+		]) {
+			expect({ command, result: bashApproval(command, overrides) }).toMatchObject({ result: { policy: "prompt" } });
+		}
+		expect(bashApproval("rm -f --no-preserve-root /Users/example/build", overrides)).toEqual(CRITICAL);
+		expect(bashApproval("rm -f /Users/example/*", overrides)).toEqual(CRITICAL);
+	});
+
 	it("prefers a removal operand's deny to another operand's prompt", () => {
 		const overrides = patterns(
 			["rm -f /opt/blocked", "deny"],
@@ -949,7 +1036,7 @@ describe("bash compound (&&) approval", () => {
 	it("opts into per-segment allows for literal && chains, including quoted arguments", () => {
 		const rules: Array<[string, Policy]> = [
 			["cmp *", "allow"],
-			["rm -f *", "allow"],
+			["rm *", "allow"],
 			["*", "prompt"],
 		];
 		const command = "cmp tmp/result.json artifacts/result.json && rm -f tmp/result.json";
@@ -1031,7 +1118,7 @@ describe("bash compound (&&) approval", () => {
 	});
 
 	it("inherits standalone approval fallback when any literal && segment is unmatched", () => {
-		const bash = createBashTool(compound(["cmp *", "allow"], ["rm -f tmp/result.json", "allow"], ["rm *", "prompt"]));
+		const bash = createBashTool(compound(["cmp *", "allow"], ["rm tmp/result.json", "allow"], ["rm *", "prompt"]));
 		const cases: Array<[ApprovalMode, Record<string, Policy>, Policy]> = [
 			["always-ask", {}, "prompt"],
 			["write", {}, "prompt"],
@@ -1049,7 +1136,7 @@ describe("bash compound (&&) approval", () => {
 	});
 
 	it("honors a narrow deletion allow without requiring a comparison allow", () => {
-		const bash = createBashTool(compound(["rm -f tmp/*", "allow"], ["rm *", "prompt"]));
+		const bash = createBashTool(compound(["rm tmp/*", "allow"], ["rm *", "prompt"]));
 		const args = { command: "cmp tmp/result.json artifacts/result.json && rm -f tmp/result.json" };
 		expectPolicy(bash, args, "write", "allow", { bash: "allow" });
 		expectPolicy(bash, args, "write", "prompt", { bash: "prompt" });

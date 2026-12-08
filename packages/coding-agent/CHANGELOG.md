@@ -13,6 +13,7 @@
 - Proven-safe Git feature pushes no longer prompt just because tests or repository scripts run first in the same worktree.
 - Bash prompt rules no longer mistake `HEAD` in a later read-only command for the destination of a feature push.
 - Bash allow rules for `rm`, `rmdir`, and `unlink` now require approval for any path that is not individually allowed or cannot be determined before execution.
+- Bash treats `rm -f` like plain `rm` for literal file paths without recursive or directory-removal options, while keeping protected paths gated.
 - Bash can approve cleanup of registered, unlocked review worktrees and deletion of numeric local PR refs with `--no-deref`. Forced removal still prompts for local changes, untracked or ignored files, or a Git operation in progress.
 - Bash no longer blocks quoted arguments or heredoc text just because they mention a critical command.
 - Space mutes or unmutes `/live` again after an approval or another prompt closes.
