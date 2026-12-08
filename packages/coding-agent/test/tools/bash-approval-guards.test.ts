@@ -242,6 +242,15 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			}
 		});
 	});
+	it("does not substitute values for directory variables that the shell manages", () => {
+		withGitRepo(repo => {
+			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
+			for (const variable of ["PWD", "OLDPWD"]) {
+				const command = `${variable}=${repo}; cd /; git -C "$${variable}" worktree remove /tmp/scratch`;
+				expect(resolveApproval(bash, { command }, "yolo").policy, variable).toBe("prompt");
+			}
+		});
+	});
 	it("keeps an absolute Git -C independent of an unproven shell cwd", () => {
 		withGitRepo(repo => {
 			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });

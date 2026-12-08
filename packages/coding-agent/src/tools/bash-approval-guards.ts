@@ -929,7 +929,9 @@ function preservesGitExecution(unit: CommandUnit): boolean {
 	);
 }
 
-const SHELL_MANAGED_BINDING = /^(?:(?:BASH|ZSH)_|(?:BASHOPTS|EPOCHREALTIME|EPOCHSECONDS|EUID|LINENO|OPTIND|PPID|RANDOM|SECONDS|SRANDOM|UID|argv|commands|fpath|functions|path|pipestatus|status)$)/u;
+// The shell can update these without an assignment in the command text.
+const SHELL_MANAGED_BINDING =
+	/^(?:(?:BASH|ZSH)_|(?:_|BASHOPTS|BASHPID|COMP_CWORD|COMP_KEY|COMP_LINE|COMP_POINT|COMP_TYPE|COMP_WORDS|COPROC|DIRSTACK|EPOCHREALTIME|EPOCHSECONDS|EUID|FUNCNAME|GROUPS|HISTCMD|LINENO|OLDPWD|OPTARG|OPTIND|PIPESTATUS|PPID|PWD|RANDOM|REPLY|SECONDS|SRANDOM|UID|argv|commands|fpath|funcfiletrace|funcsourcetrace|funcstack|functions|path|pipestatus|status)$)/u;
 
 // The adjacent-segment proof remains available when we cannot classify the
 // effects of the entire shell list.
