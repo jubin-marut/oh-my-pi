@@ -191,7 +191,7 @@ async function approvePreludeInvocation(
 	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
 	if (definition.approval !== undefined) subject.approval = definition.approval;
 	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
-	const resolved = resolveApproval(
+	const resolved = await resolveApproval(
 		subject,
 		parameters,
 		mode,

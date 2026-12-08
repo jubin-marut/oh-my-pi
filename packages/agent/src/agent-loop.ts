@@ -121,16 +121,21 @@ import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, isSoftToolRequirement } fr
 export function resolveToolEffect(
 	tool: AgentTool<any, any, any> | undefined,
 	args: Record<string, unknown>,
-): ToolEffect {
+): ToolEffect | Promise<ToolEffect> {
 	if (!tool) return "read";
 	if (tool.effect) return tool.effect;
 	const approval = tool.approval;
-	let decision: ToolApprovalDecision | undefined;
+	let decision: ToolApprovalDecision | Promise<ToolApprovalDecision> | undefined;
 	try {
 		decision = typeof approval === "function" ? approval(args, undefined, { prompts: false }) : approval;
 	} catch {
 		return "write";
 	}
+	if (decision instanceof Promise) return decision.then(effectFromApproval, () => "write");
+	return effectFromApproval(decision);
+}
+
+function effectFromApproval(decision: ToolApprovalDecision | undefined): ToolEffect {
 	return typeof decision === "string" ? decision : (decision?.tier ?? "exec");
 }
 
@@ -3542,13 +3547,13 @@ async function executeToolCalls(
 	// effect waits for it through `ctx.toolCall.earlierSettled`; effects are
 	// resolved from the prepared (possibly hook-revised) args — raw args only when
 	// validation failed, and those records error out before executing.
-	const earlierCalls: EarlierToolCall[] = records.map(record => ({
+	const earlierCalls: EarlierToolCall[] = await Promise.all(records.map(async record => ({
 		id: record.toolCall.id,
 		name: record.toolCall.name,
 		tool: record.tool,
 		args: record.args,
-		effect: resolveToolEffect(record.tool, record.args),
-	}));
+		effect: await resolveToolEffect(record.tool, record.args),
+	})));
 	const settled = records.map(() => Promise.withResolvers<void>());
 	const earlierSettled = (index: number, matches: (call: EarlierToolCall) => boolean): Promise<void> | undefined => {
 		const waits: Promise<void>[] = [];

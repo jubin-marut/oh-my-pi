@@ -11,6 +11,7 @@ import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { MCPErrorCode } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPToolCallResult } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import * as approvals from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 import { ScriptedUpstreams, settle, until } from "./scripted";
 
@@ -18,6 +19,12 @@ const SERVER = "fixture";
 const TOOL = "raw.tool";
 const AGENT_TOOL = createMCPToolName(SERVER, TOOL);
 const PONG = { content: [{ type: "text", text: "from the mounted child" }] } satisfies MCPToolCallResult;
+
+const approvalResolver: {
+	resolveApproval(
+		...args: Parameters<typeof approvals.resolveApproval>
+	): approvals.ResolvedApproval | Promise<approvals.ResolvedApproval>;
+} = approvals;
 
 describe("ExtensionContext.mcp.callOwnTool", () => {
 	let kit: LeanSessionKit;
@@ -138,6 +145,70 @@ describe("ExtensionContext.mcp.callOwnTool", () => {
 		const { mcp, lease } = await mounted({ settings: Settings.isolated({ "tools.approvalMode": "always-ask" }) });
 		expect(await mcp.callOwnTool(SERVER, TOOL, {}, lease)).toEqual({ ok: false, refused: "approval-required" });
 		expect(upstreams.count("tools/call")).toBe(0);
+	});
+
+	it.each([
+		["allow", undefined],
+		["deny", "denied"],
+		["prompt", "approval-required"],
+		["undefined", "approval-required"],
+		["malformed", "approval-required"],
+		["rejected", "approval-required"],
+	] as const)("only sends after an async %s policy if explicitly allowed", async (policy, refusal) => {
+		const { mcp, lease } = await mounted();
+		const started = Promise.withResolvers<void>();
+		const decision = Promise.withResolvers<approvals.ResolvedApproval>();
+		upstreams.handler = method => (method === "tools/call" ? PONG : undefined);
+		spyOn(approvalResolver, "resolveApproval").mockImplementation(() => {
+			started.resolve();
+			return decision.promise;
+		});
+		let sent = 0;
+		beforeToolSend = () => {
+			sent++;
+		};
+
+		const pending = mcp.callOwnTool(SERVER, TOOL, { key: "value" }, lease);
+		await started.promise;
+		expect(sent).toBe(0);
+		if (policy === "rejected") decision.reject(new Error("approval could not be evaluated"));
+		else if (policy === "undefined") decision.resolve(undefined as never);
+		else if (policy === "malformed") decision.resolve({ policy: true } as never);
+		else decision.resolve({ policy, tier: "write", override: false, source: "tool" });
+		if (refusal) {
+			expect(await pending).toEqual({ ok: false, refused: refusal });
+			expect(sent).toBe(0);
+			expect(upstreams.count("tools/call")).toBe(0);
+		} else {
+			expect(await pending).toEqual({ ok: true, result: PONG, leaseAfter: lease });
+			expect(sent).toBe(1);
+			expect(upstreams.count("tools/call")).toBe(1);
+		}
+	});
+
+	it("never sends a late allow after cancellation and does not hold the next call", async () => {
+		const { mcp, lease } = await mounted();
+		const started = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<approvals.ResolvedApproval>();
+		const allow = { policy: "allow", tier: "write", override: false, source: "tool" } as const;
+		upstreams.handler = method => (method === "tools/call" ? PONG : undefined);
+		spyOn(approvalResolver, "resolveApproval")
+			.mockImplementationOnce(() => {
+				started.resolve();
+				return held.promise;
+			})
+			.mockImplementation(async () => allow);
+		const controller = new AbortController();
+		const cancelled = mcp.callOwnTool(SERVER, TOOL, { key: "old" }, lease, { signal: controller.signal });
+		await started.promise;
+		controller.abort();
+		expect(await cancelled).toEqual({ ok: false, refused: "cancelled" });
+		expect(await mcp.callOwnTool(SERVER, TOOL, { key: "new" }, lease)).toMatchObject({ ok: true, result: PONG });
+		held.resolve(allow);
+		await settle();
+		expect(upstreams.last.calls.filter(call => call.method === "tools/call")).toEqual([
+			{ method: "tools/call", params: expect.objectContaining({ arguments: { key: "new" } }) },
+		]);
 	});
 
 	it("defaults to no extension calls even when the agent can call the advertised tool", async () => {

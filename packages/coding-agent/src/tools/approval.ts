@@ -15,6 +15,7 @@ import type {
 	AgentTool,
 	AgentToolContext,
 	ToolApprovalDecision,
+	ToolApproval,
 	ToolApprovalQuery,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
@@ -91,6 +92,8 @@ type ApprovalSubject = Pick<
 	readonly legacyName?: string;
 };
 
+type SyncApprovalSubject = ApprovalSubject & { approval?: ToolApproval<ToolApprovalDecision> };
+
 /** Whether a runtime value names a supported approval mode. */
 function isApprovalMode(value: unknown): value is ApprovalMode {
 	return typeof value === "string" && APPROVAL_MODES.some(mode => mode === value);
@@ -145,21 +148,10 @@ export function canToolAllowAvoidPrompt(
 	context?: ApprovalContextSource | null,
 ): boolean {
 	const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
-	const unmatched = resolvePolicy(
-		{ name: toolName, approval: () => ({ tier }) },
-		undefined,
-		approvalMode,
-		userPolicies,
-		undefined,
-	);
+	const tool = { name: toolName };
+	const unmatched = resolvePolicy(normalizeDecision({ tier }), tool, undefined, approvalMode, userPolicies, undefined);
 	if (unmatched.policy !== "prompt") return false;
-	const matched = resolvePolicy(
-		{ name: toolName, approval: () => ({ tier, policy: "allow" }) },
-		undefined,
-		approvalMode,
-		userPolicies,
-		undefined,
-	);
+	const matched = resolvePolicy(normalizeDecision({ tier, policy: "allow" }), tool, undefined, approvalMode, userPolicies, undefined);
 	return matched.policy === "allow";
 }
 
@@ -350,11 +342,9 @@ function getToolDecision(
 	args: unknown,
 	query: ToolApprovalQuery,
 	context?: AgentToolContext,
-): Omit<ResolvedApproval, "policy"> & { policy?: ApprovalPolicy } {
+): ToolApprovalDecision | Promise<ToolApprovalDecision> | undefined {
 	const approval = tool.approval;
-	const decision: ToolApprovalDecision | undefined =
-		typeof approval === "function" ? approval(args, context, query) : approval;
-	return normalizeDecision(decision);
+	return typeof approval === "function" ? approval(args, context, query) : approval;
 }
 
 /**
@@ -364,8 +354,12 @@ function getToolDecision(
  * approvals — the tool-command dispatch uses it to take a mounted tool's
  * argument-dependent tier instead of falling back to `exec`.
  */
-export function resolveToolTier(tool: ApprovalSubject, args: unknown, context?: AgentToolContext): ToolTier {
-	return getToolDecision(tool, args, NON_PROMPTING_QUERY, context).tier;
+export function resolveToolTier(tool: SyncApprovalSubject, args: unknown, context?: AgentToolContext): ToolTier;
+export function resolveToolTier(tool: ApprovalSubject, args: unknown, context?: AgentToolContext): ToolTier | Promise<ToolTier>;
+export function resolveToolTier(tool: ApprovalSubject, args: unknown, context?: AgentToolContext): ToolTier | Promise<ToolTier> {
+	const decision = getToolDecision(tool, args, NON_PROMPTING_QUERY, context);
+	if (decision instanceof Promise) return decision.then(value => normalizeDecision(value).tier);
+	return normalizeDecision(decision).tier;
 }
 
 function modeApprovesTier(mode: ApprovalMode, tier: ToolTier): boolean {
@@ -410,6 +404,24 @@ export function approvalRestrictions(
  * settings remain authoritative.
  */
 export function resolveApproval(
+	tool: SyncApprovalSubject,
+	args: unknown,
+	mode: ApprovalMode,
+	userConfig?: Record<string, unknown>,
+	grants?: ApprovalGrantStore,
+	restrictions?: ApprovalRestrictions,
+	context?: AgentToolContext,
+): ResolvedApproval;
+export function resolveApproval(
+	tool: ApprovalSubject,
+	args: unknown,
+	mode: ApprovalMode,
+	userConfig?: Record<string, unknown>,
+	grants?: ApprovalGrantStore,
+	restrictions?: ApprovalRestrictions,
+	context?: AgentToolContext,
+): ResolvedApproval | Promise<ResolvedApproval>;
+export function resolveApproval(
 	tool: ApprovalSubject,
 	args: unknown,
 	mode: ApprovalMode,
@@ -417,8 +429,25 @@ export function resolveApproval(
 	grants?: ApprovalGrantStore,
 	restrictions?: ApprovalRestrictions,
 	context?: AgentToolContext,
+): ResolvedApproval | Promise<ResolvedApproval> {
+	// Yolo honours only a decision's explicit `policy`; every other mode may prompt on it.
+	const decision = getToolDecision(tool, args, mode === "yolo" ? NON_PROMPTING_QUERY : PROMPTING_QUERY, context);
+	if (decision instanceof Promise) {
+		return decision.then(value =>
+			applyRestrictions(resolvePolicy(normalizeDecision(value), tool, args, mode, userConfig, grants), tool, args, restrictions),
+		);
+	}
+	return applyRestrictions(
+		resolvePolicy(normalizeDecision(decision), tool, args, mode, userConfig, grants), tool, args, restrictions,
+	);
+}
+
+function applyRestrictions(
+	resolved: ResolvedApproval,
+	tool: ApprovalSubject,
+	args: unknown,
+	restrictions: ApprovalRestrictions | undefined,
 ): ResolvedApproval {
-	const resolved = resolvePolicy(tool, args, mode, userConfig, grants, context);
 	if (resolved.policy === "deny") return resolved;
 	const reason = restrictedFolderReason(tool, args, restrictions);
 	if (reason === undefined) return resolved;
@@ -436,15 +465,13 @@ export function resolveApproval(
 }
 
 function resolvePolicy(
+	decision: Omit<ResolvedApproval, "policy"> & { policy?: ApprovalPolicy },
 	tool: ApprovalSubject,
 	args: unknown,
 	mode: ApprovalMode,
 	userConfig: Record<string, unknown>,
 	grants: ApprovalGrantStore | undefined,
-	context?: AgentToolContext,
 ): ResolvedApproval {
-	// Yolo honours only a decision's explicit `policy`; every other mode may prompt on it.
-	const decision = getToolDecision(tool, args, mode === "yolo" ? NON_PROMPTING_QUERY : PROMPTING_QUERY, context);
 	const userPolicy = Object.hasOwn(userConfig, tool.name) ? normalizePolicy(userConfig[tool.name]) : undefined;
 
 	// Legacy-name fallback for renamed tools (e.g. MCP mints that gained digits).
@@ -663,17 +690,35 @@ export function denyError(resolved: ResolvedApproval, toolName: string): Error {
  * @returns Object with required flag and optional reason for the prompt
  */
 export function requiresApproval(
+	tool: SyncApprovalSubject,
+	args: unknown,
+	mode: ApprovalMode,
+	userConfig?: Record<string, unknown>,
+	context?: AgentToolContext,
+): { required: boolean; reason?: string };
+export function requiresApproval(
+	tool: ApprovalSubject,
+	args: unknown,
+	mode: ApprovalMode,
+	userConfig?: Record<string, unknown>,
+	context?: AgentToolContext,
+): { required: boolean; reason?: string } | Promise<{ required: boolean; reason?: string }>;
+export function requiresApproval(
 	tool: ApprovalSubject,
 	args: unknown,
 	mode: ApprovalMode,
 	userConfig: Record<string, unknown> = {},
 	context?: AgentToolContext,
-): { required: boolean; reason?: string } {
+): { required: boolean; reason?: string } | Promise<{ required: boolean; reason?: string }> {
 	const resolved = resolveApproval(tool, args, mode, userConfig, undefined, undefined, context);
-	const { policy, reason } = resolved;
+	if (resolved instanceof Promise) return resolved.then(value => approvalRequirement(value, tool.name));
+	return approvalRequirement(resolved, tool.name);
+}
 
+function approvalRequirement(resolved: ResolvedApproval, toolName: string): { required: boolean; reason?: string } {
+	const { policy, reason } = resolved;
 	if (policy === "deny") {
-		throw denyError(resolved, tool.name);
+		throw denyError(resolved, toolName);
 	}
 
 	if (policy === "prompt") return { required: true, reason };

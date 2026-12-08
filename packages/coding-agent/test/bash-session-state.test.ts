@@ -87,7 +87,7 @@ posixIt("resolves a guarded Git read independently of a prior shell function, al
 		`unalias git; PATH='${cwd}':$PATH`,
 	]) {
 		await run(tool, setup);
-		expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+		expect((await resolveApproval(tool, checked, "yolo")).policy).toBe("allow");
 		const result = await tool.execute("check-git", checked);
 		expect(result.content.find(block => block.type === "text")?.text).toMatch(/^git version /);
 	}
@@ -111,7 +111,7 @@ posixIt("uses the launch HOME for guarded cd and keeps the ordinary environment"
 	const tool = bashTool({}, { settings });
 	await run(tool, `export HOME='${changed}' ORDINARY=kept`);
 	const checked = { command: 'cd ~/sub && printf "%s:%s" "$PWD" "$ORDINARY"' };
-	expect(resolveApproval(tool, checked, "yolo").policy).toBe("allow");
+	expect((await resolveApproval(tool, checked, "yolo")).policy).toBe("allow");
 	const result = await tool.execute("checked-home", checked);
 	expect(result.content.find(block => block.type === "text")?.text.split("\n")[0]).toBe(`${path.join(baseline, "sub")}:kept`);
 	await run(tool, "HOME=/command-local /bin/true");
@@ -124,13 +124,13 @@ posixIt("honors a trusted one-shot PATH and keeps a manually approved PATH local
 	await fs.chmod(executable, 0o700);
 	const tool = bashTool({ "bash.patterns": [{ match: "*", approval: "allow", env: ["PATH", "HOME"] }] });
 	const trusted = { command: "PATH=/usr/bin:/bin uname -s" };
-	expect(resolveApproval(tool, trusted, "yolo").policy).toBe("allow");
+	expect((await resolveApproval(tool, trusted, "yolo")).policy).toBe("allow");
 	const result = await tool.execute("checked-scope", trusted);
 	expect(result.content.find(block => block.type === "text")?.text.trim()).toBe(process.platform === "darwin" ? "Darwin" : "Linux");
 
 	const initialPath = (await run(tool, 'printf "%s" "$PATH"')).text;
 	const local = { command: `PATH='${cwd}' omp-path-fixture` };
-	expect(resolveApproval(tool, local, "yolo").policy).toBe("prompt");
+	expect((await resolveApproval(tool, local, "yolo")).policy).toBe("prompt");
 	// BashTool.execute is called only after the approval gate has accepted a prompt.
 	const manuallyApproved = await tool.execute("reviewed-scope", local);
 	expect(manuallyApproved.content.find(block => block.type === "text")?.text.trim()).toBe("fixture selected");
@@ -142,7 +142,7 @@ it.each([{ pty: true }, { name: "changed" }, { async: true }, { command: "printf
 	async patch => {
 		const tool = bashTool({ "bash.patterns": [{ match: "printf *", approval: "allow" }] });
 		const input = { command: "printf original" };
-		expect(resolveApproval(tool, input, "yolo").policy).toBe("allow");
+		expect((await resolveApproval(tool, input, "yolo")).policy).toBe("allow");
 		Object.assign(input, patch);
 		await expect(tool.execute("changed-approval", input)).rejects.toThrow("inputs changed after approval");
 	},
@@ -152,7 +152,7 @@ posixIt("can report the environment without granting utility child execution", a
 	const tool = bashTool({ "bash.patterns": [{ match: "*", approval: "allow" }] });
 	await run(tool, "export ORDINARY_TEST_VAR=present");
 	const command = { command: "env | grep '^ORDINARY_TEST_VAR='" };
-	expect(resolveApproval(tool, command, "yolo").policy).toBe("allow");
+	expect((await resolveApproval(tool, command, "yolo")).policy).toBe("allow");
 	const result = await tool.execute("environment-only", command);
 	expect(result.content.find(block => block.type === "text")?.text.trim()).toBe("ORDINARY_TEST_VAR=present");
 });

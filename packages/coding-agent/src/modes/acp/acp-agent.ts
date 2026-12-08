@@ -853,7 +853,7 @@ export function createAcpExtensionUiContext(
 				},
 			},
 		);
-		if (timedOut) return { data: defaultFormData(form), timedOut: true };
+		if (timedOut) return { data: dialogOptions?.discardFormOnTimeout ? {} : defaultFormData(form), timedOut: true };
 		if (typeof content !== "object") return content;
 		return { data: formDataFromElicitation(form, content) };
 	};

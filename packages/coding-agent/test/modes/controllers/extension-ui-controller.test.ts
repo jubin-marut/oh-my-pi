@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
@@ -25,6 +25,8 @@ import {
 	ToolApprovalTimeoutError,
 	requestApproval,
 } from "../../../src/tools/approval";
+import type { ToolSession } from "../../../src/tools";
+import { AskTool } from "../../../src/tools/ask";
 import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../../src/tools/settings";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
@@ -182,6 +184,18 @@ describe("ExtensionUiController form dialog", () => {
 		expect(result?.timedOut).toBe(true);
 		expect(result?.data).toEqual({ db: "sqlite" });
 		expect(onTimeout).toHaveBeenCalledTimes(1);
+		expect(h.askSlot()).toBe(false);
+	});
+
+	it.each([
+		["form", formHtml, ["down", "space"]],
+		["swipe deck", `<form><booldeck><card name="ship">Ship it?</card></booldeck></form>`, ["right"]],
+	] as const)("shows a countdown and closes the %s without submitting when configured", async (_kind, html, keys) => {
+		const h = makeHarness();
+		const pending = h.controller.showFormDialog(html, { timeout: 100, discardFormOnTimeout: true });
+		expect(h.screen()).toMatch(/Ask[^\n]*\(1s\)/);
+		h.press(...keys);
+		expect(await pending).toEqual({ data: {}, timedOut: true });
 		expect(h.askSlot()).toBe(false);
 	});
 
@@ -914,6 +928,58 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.approvalSlot()).toBe(false);
 	});
 
+	it("shares one timeout recovery between ask forms and approvals until genuine input or an answer", async () => {
+		const h = makeHarness();
+		const steer = vi.fn(async () => {});
+		h.ctx.session.steer = steer;
+		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
+		const tool = new AskTool({
+			hasUI: true,
+			settings: Settings.isolated({ "ask.timeout": 0.01, "ask.timeoutRouteToInbox": true, "ask.notify": "off" }),
+			getAgentSession: () => h.ctx.session,
+		} as ToolSession);
+		const abort = vi.fn();
+		const ask = (formDialog: ExtensionUIContext["formDialog"]) =>
+			tool.execute("ask", { html: formHtml }, undefined, undefined, {
+				hasUI: true,
+				ui: { formDialog },
+				abort,
+			} as AgentToolContext);
+		const approvalTimesOut = () =>
+			expect(h.controller.showCollabAwareApproval(prompt)).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
+		h.agent.appendMessage({ role: "user", content: "continue", timestamp: 1 });
+		const pending = ask((html, options) => {
+			const presented = h.controller.showFormDialog(html, options);
+			now += 10;
+			return presented;
+		});
+		expect((await pending).details).toEqual({
+			answers: [],
+			timedOut: true,
+		});
+		expect(steer).toHaveBeenCalledTimes(1);
+		expect(steer).toHaveBeenLastCalledWith(expect.stringContaining("Not answered in time"), undefined, {
+			attribution: "agent",
+		});
+		for (const message of [
+			{ role: "user", content: "agent steer", attribution: "agent", timestamp: 2 },
+			{ role: "user", content: "synthetic input", synthetic: true, timestamp: 3 },
+			{ role: "user", content: "fleet mail", parentIrc: { from: "parent", body: "mail" }, timestamp: 4 },
+		] as const) {
+			h.agent.appendMessage(message);
+		}
+		await expect(ask(async () => undefined)).rejects.toThrow("Ask tool was cancelled by the user");
+		await approvalTimesOut();
+		expect(steer).toHaveBeenCalledTimes(1);
+
+		h.agent.appendMessage({ role: "user", content: "continue", timestamp: 1 });
+		await approvalTimesOut();
+		expect(steer).toHaveBeenCalledTimes(2);
+		expect((await ask(async () => ({ data: { db: "postgres" } }))).details?.answers[0]?.answer).toBe("Postgres");
+		await approvalTimesOut();
+		expect(steer).toHaveBeenCalledTimes(3);
+	});
+
 	it("rejects tools.approvalTimeout values that would round to no deadline or overflow the timer", () => {
 		for (const value of ["60", -1, 0.0004, 2_147_484, 3_000_000, Number.POSITIVE_INFINITY]) {
 			expect(() => Settings.isolated({ "tools.approvalTimeout": value })).toThrow("Invalid tools.approvalTimeout");
@@ -1126,6 +1192,63 @@ describe("ExtensionUiController hook dialogs", () => {
 		expect(dialog.closed).toBe(true);
 		expect(h.ctx[slot]).toBeUndefined();
 		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("starts a fallback ask editor deadline at presentation and releases it when aborted", async () => {
+		const h = makeHarness();
+		const steer = vi.fn(async () => {});
+		h.ctx.session.steer = steer;
+		const tool = new AskTool({
+			hasUI: true,
+			settings: Settings.isolated({ "ask.timeout": 0.01, "ask.timeoutRouteToInbox": true, "ask.notify": "off" }),
+			getAgentSession: () => h.ctx.session,
+		} as ToolSession);
+		const context = {
+			hasUI: true,
+			ui: { editor: h.controller.showHookEditor.bind(h.controller), timeoutStartsOnPresentation: true },
+			abort: vi.fn(),
+		} as AgentToolContext;
+		const ask = (signal?: AbortSignal) =>
+			tool.execute(
+				"ask-editor",
+				{ html: "<form><textarea name='notes' required>Draft</textarea></form>" },
+				signal,
+				undefined,
+				context,
+			);
+		vi.useFakeTimers();
+		try {
+			const blocker = new AbortController();
+			const first = h.controller.showHookEditor("First editor", "", { signal: blocker.signal });
+			const timed = ask();
+			await flushMicrotasks();
+			vi.advanceTimersByTime(50);
+			await flushMicrotasks();
+			expect(steer).not.toHaveBeenCalled();
+			blocker.abort();
+			await first;
+			expect(h.ctx.hookEditor).toBeDefined();
+			vi.advanceTimersByTime(10);
+			expect((await timed).details).toEqual({ answers: [], timedOut: true });
+			expect(steer).toHaveBeenCalledTimes(1);
+			expect(h.ctx.hookEditor).toBeUndefined();
+
+			const abort = new AbortController();
+			const cancelled = ask(abort.signal);
+			await flushMicrotasks();
+			expect(h.ctx.hookEditor).toBeDefined();
+			abort.abort();
+			await expect(cancelled).rejects.toThrow("Ask input was cancelled");
+			const next = new AbortController();
+			const following = h.controller.showHookEditor("Following editor", "", { signal: next.signal });
+			vi.advanceTimersByTime(50);
+			expect(h.ctx.hookEditor).toBeDefined();
+			next.abort();
+			expect(await following).toBeUndefined();
+			expect(steer).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("submits a prompt-style hook editor on Enter", async () => {
