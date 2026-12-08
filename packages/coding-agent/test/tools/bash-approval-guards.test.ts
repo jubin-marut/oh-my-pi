@@ -190,8 +190,8 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				[`git -C ${repo} push -q origin feat 2>&1 | tail -n 1; echo done`, "allow"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1`, "allow"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1; ${loop}`, "allow"],
-				[`W=${repo}; echo ready; ${push} 2>&1 | tail -n 1; echo done`, "prompt"],
-				[`W=${repo} && echo ready && ${push} 2>&1 | tail -n 1`, "prompt"],
+				[`W=${repo}; echo ready; ${push} 2>&1 | tail -n 1; echo done`, "allow"],
+				[`W=${repo} && echo ready && ${push} 2>&1 | tail -n 1`, "allow"],
 				[`PATH=/usr/bin:/bin; git -C ${repo} push -q origin feat 2>&1 | tail -n 1`, "prompt"],
 				[`export PATH=/usr/bin:/bin; git -C ${repo} push -q origin feat 2>&1 | tail -n 1`, "prompt"],
 				[`PATH=/usr/bin:/bin git -C ${repo} push -q origin feat 2>&1 | tail -n 1`, "prompt"],
@@ -212,6 +212,43 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			);
 			const command = `W=${repo}; ${push} 2>&1 | tail -n 1; ${loop}`;
 			expect(resolveApproval(denyApi, { command }, "yolo").policy).toBe("deny");
+		});
+	});
+	it("proves scratch-worktree paths across loops, substitutions, and directory changes", () => {
+		withGitRepo(repo => {
+			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
+			const preamble = `R=${repo}; L=${repo}; S=${repo}/scratch;`;
+			const run =
+				"git -C $R fetch -q origin; git -C $R worktree add -q --detach $S HEAD; " +
+				"for d in . packages/coding-agent; do [ -e $S/$d/node_modules ] || ln -s $L/$d/node_modules $S/$d/node_modules; done; " +
+				"G=viewer.generated.json; [ -e $S/$G ] || cp $L/$G $S/$G; " +
+				"cd $S/packages/coding-agent && OMP_USE_LOCAL_PDP=1 timeout 20 bun test $(ls test/*.test.ts) 2>&1 | grep -E 'pass|fail'; " +
+				"cd /; for d in . packages/coding-agent; do [ -L $S/$d/node_modules ] && unlink $S/$d/node_modules; done; " +
+				"git -C $R worktree remove $S 2>&1 | tail -1; echo cleaned";
+			for (const [command, policy] of [
+				[`${preamble} ${run}`, "allow"],
+				[`${preamble} ${run}; R=${repo}`, "prompt"],
+				[`${preamble} ${run}; for R in example; do echo ready; done`, "prompt"],
+				[`${preamble} ${run}; eval :`, "prompt"],
+				[`${preamble} ${run}; source /dev/null`, "prompt"],
+				[`${preamble} ${run}; diagnostic() { :; }`, "prompt"],
+				[`${preamble} ${run}; read R`, "prompt"],
+				[`${preamble} ${run}; export R`, "prompt"],
+				[`${preamble} ${run}; printf -v R %s ready`, "prompt"],
+				[`${preamble} ${run}; read NOTE`, "allow"],
+			] as const) {
+				expect(resolveApproval(bash, { command }, "yolo").policy, command).toBe(policy);
+			}
+		});
+	});
+	it("keeps an absolute Git -C independent of an unproven shell cwd", () => {
+		withGitRepo(repo => {
+			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
+			const policy = (directory: string) =>
+				resolveApproval(bash, { command: `cd "$UNPROVEN"; git -C ${directory} worktree remove /tmp/scratch` }, "yolo")
+					.policy;
+			expect(policy(repo)).toBe("allow");
+			expect(policy(path.basename(repo))).toBe("prompt");
 		});
 	});
 	it("allows read-only git config chained with non-git commands under git config * rule, while prompting writes", () => {
