@@ -6571,7 +6571,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// the wrapper still enforces the mode-accurate gate before execution.
 		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
 		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
-		if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
+		if ((await resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies)).policy === "deny") {
 			return undefined;
 		}
 		const eventArgs = computer

@@ -44,6 +44,7 @@ import {
 } from "../async";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
+import { toolApprovalScope } from "./approval-scope";
 import { BashRunAccess } from "./bash-access";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
@@ -1179,7 +1180,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
-	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
+	readonly approval = async (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): Promise<ToolApprovalDecision> => {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
@@ -1271,7 +1272,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const searchPath = this.session.settings.getShellConfig().env?.PATH ?? process.env.PATH;
 		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
 		const effectiveEnvVars = authority === policy ? policy.allowedEnvVars : authority.allowedEnvVars;
-		const semantic = evaluateBashApprovalViaPdp({
+		const semantic = await evaluateBashApprovalViaPdp({
 			command,
 			analysis,
 			dialect: dialect ?? undefined,
@@ -2415,6 +2416,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				`\`${invokedCommand}\` is a session tool command and cannot run in a PTY; run it without \`pty\`.`,
 			);
 		}
+		const approval = await this.approval({ command: rawCommand, name: rawName }, ctx, { prompts: false });
+		const gate = toolApprovalScope.getStore();
+		if (gate?.toolCallId === toolCallId && typeof approval !== "string") {
+			// Policy or socket state can change while this call waits behind earlier tools.
+			if (approval.policy === "deny") throw new ToolError(approval.reason ?? "Blocked by Bash policy");
+			if (approval.policy === "prompt") await gate.request(approval.reason);
+		}
+		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		// Models trained on Codex call the apply_patch tool as a shell command; omp ships no such
 		// program, so a patch given that way goes to the tool (through its own approval).
 		const shellPatch = applyPatchShellInput(command);
@@ -2453,8 +2462,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it, and the client terminal never runs there.
-		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
-		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
 		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, this.session.cwd) : this.session.cwd);

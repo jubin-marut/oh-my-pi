@@ -1295,6 +1295,11 @@ describe("agentLoop with AgentMessage", () => {
 			args: callArgs,
 			effect: "write",
 		},
+		{
+			label: "an asynchronously resolved approval tier",
+			spec: { approval: async () => "read" },
+			effect: "read",
+		},
 		{ label: "exec without an approval", spec: {}, effect: "exec" },
 		{
 			label: "write when the approval throws",
@@ -1306,8 +1311,8 @@ describe("agentLoop with AgentMessage", () => {
 			effect: "write",
 		},
 		{ label: "read for an unknown tool", effect: "read" },
-	])("reports $label as a call's effect", ({ spec, args = {}, effect }) => {
-		expect(resolveToolEffect(spec && tool({ name: "subject", ...spec }), args)).toBe(effect);
+	])("reports $label as a call's effect", async ({ spec, args = {}, effect }) => {
+		expect(await resolveToolEffect(spec && tool({ name: "subject", ...spec }), args)).toBe(effect);
 	});
 
 	it.each([

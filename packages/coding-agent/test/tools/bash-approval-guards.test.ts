@@ -27,7 +27,7 @@ function createBashTool(
 	return new BashTool({ settings, cwd: opts.cwd } as unknown as ConstructorParameters<typeof BashTool>[0]);
 }
 
-function withGitRepo(fn: (cwd: string, git: (args: string[]) => string) => void): void {
+async function withGitRepo(fn: (cwd: string, git: (args: string[]) => string) => Promise<void>): Promise<void> {
 	const root = fs.realpathSync(fs.mkdtempSync("/tmp/omp-v1941-guards-"));
 	const git = (args: string[]) => {
 		const res = Bun.spawnSync(["git", "-C", root, ...args], {
@@ -50,7 +50,7 @@ function withGitRepo(fn: (cwd: string, git: (args: string[]) => string) => void)
 		git(["add", "file.txt"]);
 		git(["commit", "--no-gpg-sign", "-m", "init"]);
 		git(["remote", "add", "origin", "https://example.invalid/repo.git"]);
-		fn(root, git);
+		await fn(root, git);
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
 	}
@@ -113,38 +113,38 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		["git push origin feature/topic -qf", "prompt"],
 		["git push origin +feature/topic", "prompt"],
 		["git push --force origin feature/topic", "prompt"],
-	] as const)("classifies %s -> %s", (command, policy) => {
+	] as const)("classifies %s -> %s", async (command, policy) => {
 		const bash = createBashTool({ "bash.patterns": allowAll });
-		expect(resolveApproval(bash, { command }, "yolo").policy).toBe(policy);
+		expect((await resolveApproval(bash, { command }, "yolo")).policy).toBe(policy);
 	});
 
-	it("preserves deny precedence over semantic mutation guards", () => {
+	it("preserves deny precedence over semantic mutation guards", async () => {
 		const bash = createBashTool({
 			"bash.patterns": [...allowAll, { match: "gh * PATCH *", approval: "deny" }],
 		});
-		expect(resolveApproval(bash, { command: "gh api -X PATCH repos/example/example" }, "yolo").policy).toBe("deny");
+		expect((await resolveApproval(bash, { command: "gh api -X PATCH repos/example/example" }, "yolo")).policy).toBe("deny");
 	});
 
-	it("does not false-positive on shell variable destinations (extension immutability enforced at OS/Nix layer)", () => {
+	it("does not false-positive on shell variable destinations (extension immutability enforced at OS/Nix layer)", async () => {
 		const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
 		expect(
-			resolveApproval(bash, { command: 'set -euo pipefail\nBACKUP_DIR="/tmp/b"\nmkdir -p "$BACKUP_DIR"' }, "yolo").policy,
+			(await resolveApproval(bash, { command: 'set -euo pipefail\nBACKUP_DIR="/tmp/b"\nmkdir -p "$BACKUP_DIR"' }, "yolo")).policy,
 		).toBe("allow");
 	});
-	it("allows git worktree list, prune, and add even with variable paths, while still prompting worktree remove", () => {
+	it("allows git worktree list, prune, and add even with variable paths, while still prompting worktree remove", async () => {
 		const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
-		expect(resolveApproval(bash, { command: 'git -C "$r" worktree list --porcelain' }, "yolo").policy).toBe("allow");
-		expect(resolveApproval(bash, { command: 'git -C "$REPO" worktree prune' }, "yolo").policy).toBe("allow");
+		expect((await resolveApproval(bash, { command: 'git -C "$r" worktree list --porcelain' }, "yolo")).policy).toBe("allow");
+		expect((await resolveApproval(bash, { command: 'git -C "$REPO" worktree prune' }, "yolo")).policy).toBe("allow");
 		expect(
-			resolveApproval(bash, { command: 'git -C /tmp/repo worktree add -b feat/x "$WT" origin/kstage' }, "yolo").policy,
+			(await resolveApproval(bash, { command: 'git -C /tmp/repo worktree add -b feat/x "$WT" origin/kstage' }, "yolo")).policy,
 		).toBe("allow");
-		expect(resolveApproval(bash, { command: 'git -C "$r" worktree remove foo' }, "yolo").policy).toBe("prompt");
+		expect((await resolveApproval(bash, { command: 'git -C "$r" worktree remove foo' }, "yolo")).policy).toBe("prompt");
 	});
-	it("allows safe feature push in multiline && \\ chain with $() under git push * rule", () => {
-		withGitRepo(cwd => {
+	it("allows safe feature push in multiline && \\ chain with $() under git push * rule", async () => {
+		await withGitRepo(async cwd => {
 			const bash = createBashTool({ "bash.patterns": [{ match: "git push *", approval: "prompt" }] }, { cwd: "/tmp" });
 			const cmd = `W=${cwd} && cd "$W" && \\\necho ok && \\\ngit push -u origin feature/topic && \\\nPR=$(echo ok)`;
-			expect(resolveApproval(bash, { command: cmd }, "yolo").policy).toBe("allow");
+			expect((await resolveApproval(bash, { command: cmd }, "yolo")).policy).toBe("allow");
 		});
 	});
 	it("clears the broad push prompt only for proven feature pushes with output filters", () => {
@@ -263,72 +263,72 @@ describe("v19.4.1 semantic bash approval guards", () => {
 	});
 	it("allows read-only git config chained with non-git commands under git config * rule, while prompting writes", () => {
 		const bash = createBashTool({ "bash.patterns": [{ match: "git config *", approval: "prompt" }] }, { cwd: "/tmp" });
-		expect(resolveApproval(bash, { command: "printf 'tools\\n' && git config --get user.name" }, "yolo").policy).toBe(
+		expect((await resolveApproval(bash, { command: "printf 'tools\\n' && git config --get user.name" }, "yolo")).policy).toBe(
 			"allow",
 		);
-		expect(resolveApproval(bash, { command: "printf 'tools\\n' && git config user.name foo" }, "yolo").policy).toBe(
+		expect((await resolveApproval(bash, { command: "printf 'tools\\n' && git config user.name foo" }, "yolo")).policy).toBe(
 			"prompt",
 		);
 	});
-	it("allows non-force git worktree remove whose path contains -f under *-f* rule, while prompting real -f/--force", () => {
+	it("allows non-force git worktree remove whose path contains -f under *-f* rule, while prompting real -f/--force", async () => {
 		const bash = createBashTool(
 			{ "bash.patterns": [{ match: "git -C * worktree remove *-f*", approval: "prompt" }] },
 			{ cwd: "/tmp" },
 		);
 		expect(
-			resolveApproval(
+			(await resolveApproval(
 				bash,
 				{ command: "git -C /tmp/repo worktree remove -- /tmp/.worktrees/memory-farm-hooks-five-homes" },
 				"yolo",
-			).policy,
+			)).policy,
 		).toBe("allow");
 		expect(
-			resolveApproval(bash, { command: "git -C /tmp/repo worktree remove -f /tmp/.worktrees/foo" }, "yolo").policy,
+			(await resolveApproval(bash, { command: "git -C /tmp/repo worktree remove -f /tmp/.worktrees/foo" }, "yolo")).policy,
 		).toBe("prompt");
 	});
-	it("allows git -C <dir> push -u origin <feature> under git -* push * rule, while still prompting git -c push", () => {
-		withGitRepo(cwd => {
+	it("allows git -C <dir> push -u origin <feature> under git -* push * rule, while still prompting git -c push", async () => {
+		await withGitRepo(async cwd => {
 			const bash = createBashTool(
 				{ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] },
 				{ cwd },
 			);
-			expect(resolveApproval(bash, { command: `git -C ${cwd} push -u origin feature/topic` }, "yolo").policy).toBe(
+			expect((await resolveApproval(bash, { command: `git -C ${cwd} push -u origin feature/topic` }, "yolo")).policy).toBe(
 				"allow",
 			);
 			expect(
-				resolveApproval(bash, { command: "git -c user.name=x push -u origin feature/topic" }, "yolo").policy,
+				(await resolveApproval(bash, { command: "git -c user.name=x push -u origin feature/topic" }, "yolo")).policy,
 			).toBe("prompt");
 		});
 	});
-	it("allows atomic multi-refspec commit-SHA feature pushes with exact force-with-lease, while prompting protected targets", () => {
-		withGitRepo((cwd, git) => {
+	it("allows atomic multi-refspec commit-SHA feature pushes with exact force-with-lease, while prompting protected targets", async () => {
+		await withGitRepo(async (cwd, git) => {
 			const sha = git(["rev-parse", "HEAD"]).trim();
 			const bash = createBashTool(
 				{ "bash.patterns": [{ match: "git push *", approval: "prompt" }] },
 				{ cwd },
 			);
 			expect(
-				resolveApproval(
+				(await resolveApproval(
 					bash,
 					{
 						command: `git -C ${cwd} push --force-with-lease=refs/heads/agents/topic:${sha} --atomic origin ${sha}:refs/heads/memory/backup-${sha.slice(0, 8)} ${sha}:refs/heads/agents/topic`,
 					},
 					"yolo",
-				).policy,
+				)).policy,
 			).toBe("allow");
 			expect(
-				resolveApproval(
+				(await resolveApproval(
 					bash,
 					{
 						command: `git -C ${cwd} push --force-with-lease=refs/heads/main:${sha} --atomic origin ${sha}:refs/heads/main`,
 					},
 					"yolo",
-				).policy,
+				)).policy,
 			).toBe("prompt");
 		});
 	});
-	it("allows proven feature push chained with non-git commands under broad git push * rules, while still prompting protected pushes", () => {
-		withGitRepo(cwd => {
+	it("allows proven feature push chained with non-git commands under broad git push * rules, while still prompting protected pushes", async () => {
+		await withGitRepo(async cwd => {
 			const bash = createBashTool(
 				{
 					"bash.allowCompoundCommands": true,
@@ -340,23 +340,23 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				{ cwd },
 			);
 			expect(
-				resolveApproval(
+				(await resolveApproval(
 					bash,
 					{ command: `cd ${cwd} && echo ok && git push -u origin feature/topic` },
 					"yolo",
-				).policy,
+				)).policy,
 			).toBe("allow");
 			expect(
-				resolveApproval(
+				(await resolveApproval(
 					bash,
 					{ command: `cd ${cwd} && echo ok && git push origin main` },
 					"yolo",
-				).policy,
+				)).policy,
 			).toBe("prompt");
 		});
 	});
-	it("resolves literal WT=/path assignments for git -C \"$WT\" push origin <feature>, while still prompting dynamic WT", () => {
-		withGitRepo(cwd => {
+	it("resolves literal WT=/path assignments for git -C \"$WT\" push origin <feature>, while still prompting dynamic WT", async () => {
+		await withGitRepo(async cwd => {
 			const bash = createBashTool(
 				{
 					"bash.allowCompoundCommands": true,
@@ -365,23 +365,23 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				{ cwd },
 			);
 			expect(
-				resolveApproval(
+				(await resolveApproval(
 					bash,
 					{ command: `WT=${cwd}\ngit -C "$WT" push -u origin feature/topic` },
 					"yolo",
-				).policy,
+				)).policy,
 			).toBe("allow");
 			expect(
-				resolveApproval(
+				(await resolveApproval(
 					bash,
 					{ command: 'WT=$(pwd)\ngit -C "$WT" push -u origin feature/topic' },
 					"yolo",
-				).policy,
+				)).policy,
 			).toBe("prompt");
 		});
 	});
-	it("allows feature-branch push --delete on origin, while still prompting protected branch deletes", () => {
-		withGitRepo(cwd => {
+	it("allows feature-branch push --delete on origin, while still prompting protected branch deletes", async () => {
+		await withGitRepo(async cwd => {
 			const bash = createBashTool(
 				{
 					"bash.allowCompoundCommands": true,
@@ -390,23 +390,23 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				{ cwd },
 			);
 			expect(
-				resolveApproval(
+				(await resolveApproval(
 					bash,
 					{ command: `git -C ${cwd} push origin --delete oath/329-paired-runner` },
 					"yolo",
-				).policy,
+				)).policy,
 			).toBe("allow");
 			expect(
-				resolveApproval(
+				(await resolveApproval(
 					bash,
 					{ command: `git -C ${cwd} push origin --delete main` },
 					"yolo",
-				).policy,
+				)).policy,
 			).toBe("prompt");
 		});
 	});
-	it("tracks cd <worktree> across multiline commit + push commands in rawSegments", () => {
-		withGitRepo(cwd => {
+	it("tracks cd <worktree> across multiline commit + push commands in rawSegments", async () => {
+		await withGitRepo(async cwd => {
 			const bash = createBashTool(
 				{
 					"bash.allowCompoundCommands": true,
@@ -415,15 +415,15 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				{ cwd: "/tmp" },
 			);
 			expect(
-				resolveApproval(
+				(await resolveApproval(
 					bash,
 					{ command: `cd ${cwd} && git commit -m "line1\n- line2" && git push -u origin feature/topic` },
 					"yolo",
-				).policy,
+				)).policy,
 			).toBe("allow");
 		});
 	});
-	it("allows git reset --hard and restore inside .worktrees/ via cd or WT= var, while prompting outside .worktrees/", () => {
+	it("allows git reset --hard and restore inside .worktrees/ via cd or WT= var, while prompting outside .worktrees/", async () => {
 		const wtRoot = fs.realpathSync(fs.mkdtempSync("/tmp/omp-wt-test-"));
 		const wtDir = path.join(wtRoot, ".worktrees", "feature-x");
 		const mainDir = path.join(wtRoot, "main-checkout");
@@ -441,20 +441,20 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				{ cwd: "/tmp" },
 			);
 			expect(
-				resolveApproval(bash, { command: `cd ${wtDir} && git reset --hard origin/main` }, "yolo").policy,
+				(await resolveApproval(bash, { command: `cd ${wtDir} && git reset --hard origin/main` }, "yolo")).policy,
 			).toBe("allow");
 			expect(
-				resolveApproval(bash, { command: `WT=${wtDir}\ngit -C "$WT" restore --staged foo.ts` }, "yolo").policy,
+				(await resolveApproval(bash, { command: `WT=${wtDir}\ngit -C "$WT" restore --staged foo.ts` }, "yolo")).policy,
 			).toBe("allow");
 			expect(
-				resolveApproval(bash, { command: `cd ${mainDir} && git reset --hard origin/main` }, "yolo").policy,
+				(await resolveApproval(bash, { command: `cd ${mainDir} && git reset --hard origin/main` }, "yolo")).policy,
 			).toBe("prompt");
 		} finally {
 			fs.rmSync(wtRoot, { recursive: true, force: true });
 		}
 	});
-	it("resolves literal W=/path && cd \"$W\" && git push in andChain", () => {
-		withGitRepo(cwd => {
+	it("resolves literal W=/path && cd \"$W\" && git push in andChain", async () => {
+		await withGitRepo(async cwd => {
 			const bash = createBashTool(
 				{
 					"bash.allowCompoundCommands": true,
@@ -463,11 +463,11 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				{ cwd: "/tmp" },
 			);
 			expect(
-				resolveApproval(bash, { command: `W=${cwd} && cd "$W" && git push -u origin feature/topic` }, "yolo").policy,
+				(await resolveApproval(bash, { command: `W=${cwd} && cd "$W" && git push -u origin feature/topic` }, "yolo")).policy,
 			).toBe("allow");
 		});
 	});
-	it("respects explicit operator allow rules for ghx pr merge (e.g. inbox.yml), while still prompting without allow", () => {
+	it("respects explicit operator allow rules for ghx pr merge (e.g. inbox.yml), while still prompting without allow", async () => {
 		const allowInbox = createBashTool(
 			{
 				"bash.patterns": [{ match: "ghx run work -- pr merge * --repo jubin-marut/*", approval: "allow" }],
@@ -475,23 +475,23 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			{ cwd: "/tmp" },
 		);
 		expect(
-			resolveApproval(
+			(await resolveApproval(
 				allowInbox,
 				{ command: "ghx run work -- pr merge 15 --repo jubin-marut/agent-skills --merge --delete-branch" },
 				"yolo",
-			).policy,
+			)).policy,
 		).toBe("allow");
 		expect(
-			resolveApproval(
+			(await resolveApproval(
 				allowInbox,
 				{ command: "ghx run work -- pr merge 15 --repo Marut-AI/platform --merge" },
 				"yolo",
-			).policy,
+			)).policy,
 		).toBe("prompt");
 	});
 
-	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", () => {
-		withGitRepo((cwd, git) => {
+	it("allows proven feature-branch push and git config read, while prompting protected/tag/symlink pushes", async () => {
+		await withGitRepo(async (cwd, git) => {
 			const bash = createBashTool(
 				{
 					"bash.allowCompoundCommands": true,
@@ -504,27 +504,27 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				},
 				{ cwd },
 			);
-			const policy = (command: string) => resolveApproval(bash, { command }, "yolo").policy;
+			const policy = async (command: string) => (await resolveApproval(bash, { command }, "yolo")).policy;
 
 			// Feature branch push succeeds through broad `git push` prompt.
-			expect(policy("git push origin feature/topic")).toBe("allow");
-			expect(policy("git push -u origin feature/topic")).toBe("allow");
-			expect(policy("git push")).toBe("allow");
+			expect(await policy("git push origin feature/topic")).toBe("allow");
+			expect(await policy("git push -u origin feature/topic")).toBe("allow");
+			expect(await policy("git push")).toBe("allow");
 			// Protected branch, tags, non-origin, and force still prompt.
-			expect(policy("git push origin main")).toBe("prompt");
-			expect(policy("git push origin feature/topic:main")).toBe("prompt");
-			expect(policy("git push --tags origin feature/topic")).toBe("prompt");
-			expect(policy("git push upstream feature/topic")).toBe("prompt");
-			expect(policy("git push --force origin feature/topic")).toBe("prompt");
+			expect(await policy("git push origin main")).toBe("prompt");
+			expect(await policy("git push origin feature/topic:main")).toBe("prompt");
+			expect(await policy("git push --tags origin feature/topic")).toBe("prompt");
+			expect(await policy("git push upstream feature/topic")).toBe("prompt");
+			expect(await policy("git push --force origin feature/topic")).toBe("prompt");
 			// Read-only git config succeeds; write prompts.
-			expect(policy("git config --get user.name")).toBe("allow");
-			expect(policy("git config --list")).toBe("allow");
-			expect(policy("git config user.name Evil")).toBe("prompt");
+			expect(await policy("git config --get user.name")).toBe("allow");
+			expect(await policy("git config --list")).toBe("allow");
+			expect(await policy("git config user.name Evil")).toBe("prompt");
 			// Scratch worktree removal whose HEAD is already on feature/topic succeeds.
 			const wtDir = path.join("/tmp", `omp-v1941-wt-${Date.now()}`);
 			try {
 				git(["worktree", "add", "-b", "scratch-wt", wtDir]);
-				expect(policy(`git worktree remove ${wtDir}`)).toBe("allow");
+				expect(await policy(`git worktree remove ${wtDir}`)).toBe("allow");
 			} finally {
 				fs.rmSync(wtDir, { recursive: true, force: true });
 			}
@@ -679,11 +679,11 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				);
 				// Traversing `..` through a symlink fails closed.
 				expect(
-					resolveApproval(
+					(await resolveApproval(
 						bash,
 						{ command: `git -C ${link}/../${path.basename(cwd)} push origin feature/topic` },
 						"yolo",
-					).policy,
+					)).policy,
 				).toBe("prompt");
 			} finally {
 				fs.rmSync(linkParent, { recursive: true, force: true });

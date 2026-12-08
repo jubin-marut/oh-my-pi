@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import * as fs from "node:fs/promises";
+import { createConnection } from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
 import {
 	evaluateSemanticBashGuards,
@@ -58,7 +59,7 @@ export interface AuthzenResponse {
 export type BashApprovalPdpEvaluator = (
 	request: AuthzenRequest,
 	runtime: SemanticBashGuardInput,
-) => AuthzenResponse;
+) => AuthzenResponse | Promise<AuthzenResponse>;
 
 const LOCAL_CATALOG_DIGEST = "sha256:local-semantic-guards-v1";
 
@@ -155,13 +156,12 @@ export function localSemanticBashPdpEvaluator(
 	};
 }
 
-function isCanaryEnabled(cwd?: string): boolean {
+async function isCanaryEnabled(cwd?: string): Promise<boolean> {
 	if (process.env.OMP_USE_LOCAL_PDP === "1") return false;
 	if (process.env.OMP_USE_DURABLE_PDP === "1") return true;
 	const canaryPath = path.join(os.homedir(), ".config/durable/pdp-canary-roles.json");
-	if (!fs.existsSync(canaryPath)) return false;
 	try {
-		const roles = JSON.parse(fs.readFileSync(canaryPath, "utf8")) as unknown;
+		const roles = (await Bun.file(canaryPath).json()) as unknown;
 		if (!Array.isArray(roles)) return false;
 		if (roles.includes("*")) return true;
 		const role = process.env.OMP_ROLE?.trim() || (cwd ? path.basename(cwd) : "");
@@ -171,32 +171,28 @@ function isCanaryEnabled(cwd?: string): boolean {
 	}
 }
 
-export function resolveDefaultBashPdpEvaluator(cwd?: string): BashApprovalPdpEvaluator {
-	if (isCanaryEnabled(cwd)) {
+export async function resolveDefaultBashPdpEvaluator(cwd?: string): Promise<BashApprovalPdpEvaluator> {
+	if (await isCanaryEnabled(cwd)) {
 		const home = os.homedir();
-		const binPath =
-			process.env.OMP_DURABLE_PDP_BIN ?? path.join(home, "Git/jubin-marut/agent-runtime/bin/durable-pdp");
-		const cedarDir =
-			process.env.OMP_DURABLE_PDP_CEDAR_DIR ??
-			path.join(home, "Git/jubin-marut/agent-work-config/policies/cedar/bash");
-		const cedarConfig =
-			process.env.DURABLE_PDP_CEDAR_CONFIG ?? path.join(home, ".config/durable/cedar-runtime.json");
-		if (fs.existsSync(binPath) && fs.existsSync(cedarDir) && fs.existsSync(cedarConfig)) {
-			return createDurablePdpEvaluator({ binPath, cedarDir, cedarConfig });
-		}
+		return createDurablePdpEvaluator({
+			binPath: process.env.OMP_DURABLE_PDP_BIN ?? path.join(home, "Git/jubin-marut/agent-runtime/bin/durable-pdp"),
+			cedarDir: process.env.OMP_DURABLE_PDP_CEDAR_DIR ??
+				path.join(home, "Git/jubin-marut/agent-work-config/policies/cedar/bash"),
+		});
 	}
 	return localSemanticBashPdpEvaluator;
 }
 
 export type FuzzyBashClassifier = (input: FuzzyClassificationInput) => FuzzyClassificationResult;
 
-export function evaluateBashApprovalViaPdp(
+export async function evaluateBashApprovalViaPdp(
 	input: SemanticBashGuardInput,
-	evaluator: BashApprovalPdpEvaluator = resolveDefaultBashPdpEvaluator(input.cwd),
+	evaluator?: BashApprovalPdpEvaluator,
 	fuzzyClassifier?: FuzzyBashClassifier,
-): SemanticBashGuardResult {
+): Promise<SemanticBashGuardResult> {
 	const request = buildBashAuthzenRequest(input);
-	const response = evaluator(request, input);
+	const evaluate = evaluator ?? await resolveDefaultBashPdpEvaluator(input.cwd);
+	const response = await evaluate(request, input);
 	const { disposition, reason_codes, reason } = response.context;
 
 	if (disposition === "deny") {
@@ -232,72 +228,27 @@ export interface DurablePdpClientOptions {
 	cedarDir: string;
 	cedarConfig?: string;
 	timeoutMs?: number;
+	socketPath?: string;
 }
 
-/**
- * External PDP evaluator backed by `agent-runtime`'s `bin/durable-pdp evaluate --cedar-dir <dir>`.
- * Fails closed (`disposition: "unknown"`) on non-zero exit, timeout, or malformed JSON.
- */
-export function createDurablePdpEvaluator(options: DurablePdpClientOptions): BashApprovalPdpEvaluator {
-	const evaluateRequest = (request: AuthzenRequest): AuthzenResponse => {
-		const args = [options.binPath, "evaluate", "--cedar-dir", options.cedarDir];
-		if (options.cedarConfig) args.push("--cedar-config", options.cedarConfig);
-		let exitCode: number;
-		let stdoutText: string;
-		try {
-			const res = Bun.spawnSync(args, {
-				stdin: Buffer.from(JSON.stringify(request)),
-				stdout: "pipe",
-				stderr: "pipe",
-				timeout: options.timeoutMs ?? 5_000,
-			});
-			exitCode = res.exitCode;
-			stdoutText = res.stdout.toString();
-		} catch (err) {
-			return {
-				decision: false,
-				context: {
-					disposition: "unknown",
-					reason_codes: ["pdp_spawn_error"],
-					obligations: [],
-					catalog_digest: "sha256:unavailable",
-					input_digest: canonicalDigest(request),
-					reason: `durable-pdp spawn failed: ${err instanceof Error ? err.message : String(err)}`,
-				},
-			};
-		}
-		if (exitCode !== 0) {
-			return {
-				decision: false,
-				context: {
-					disposition: "unknown",
-					reason_codes: ["pdp_exec_error"],
-					obligations: [],
-					catalog_digest: "sha256:unavailable",
-					input_digest: canonicalDigest(request),
-					reason: `durable-pdp exited with code ${exitCode}`,
-				},
-			};
-		}
-		try {
-			const parsed = JSON.parse(stdoutText) as AuthzenResponse;
-			if (typeof parsed?.decision === "boolean" && typeof parsed?.context?.disposition === "string") {
-				return parsed;
-			}
-		} catch {
-			// fall through to fail-closed unknown
-		}
-		return {
-			decision: false,
-			context: {
-				disposition: "unknown",
-				reason_codes: ["pdp_malformed_response"],
-				obligations: [],
-				catalog_digest: "sha256:unavailable",
-				input_digest: canonicalDigest(request),
-				reason: "durable-pdp returned malformed AuthZEN JSON",
-			},
-		};
+const SERVER_TIMEOUT_MS = 75;
+const START_RETRY_MS = 5_000;
+const SOCKET_PROTOCOL = 1;
+const RESPONSE_LIMIT = 65_536;
+const SHA256 = /^sha256:[0-9a-f]{64}$/u;
+const serverStartAttempts = new Map<string, number>();
+
+function pdpFailure(payload: string, code: string, reason: string): AuthzenResponse {
+	return {
+		decision: false,
+		context: {
+			disposition: "unknown",
+			reason_codes: [code],
+			obligations: [],
+			catalog_digest: "sha256:unavailable",
+			input_digest: `sha256:${crypto.createHash("sha256").update(payload).digest("hex")}`,
+			reason,
+		},
 	};
 	return (request, runtime) => {
 		const { units } = extractCommandUnits(
@@ -325,7 +276,7 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 			response.context.disposition === "deny" ? 2 :
 			response.decision && response.context.disposition === "allow" ? 0 : 1;
 		for (const unit of units) {
-			const response = evaluateRequest({
+			const response = await evaluateRequest({
 				...request,
 				action: {
 					...request.action,
@@ -337,10 +288,35 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 						argv: unit.unknown.length === 0 ? unit.argv : undefined,
 					},
 				},
-			});
+			}, signal);
+			if (!response) return undefined;
+			if (
+				strictest &&
+				(response.context.pdp_generation !== strictest.context.pdp_generation ||
+					response.context.pdp_revision !== strictest.context.pdp_revision)
+			) {
+				// Do not combine authorization from different policy snapshots.
+				return response.context.disposition === "deny" ? response : undefined;
+			}
 			if (!strictest || rank(response) > rank(strictest)) strictest = response;
 			if (rank(response) === 2) break;
 		}
-		return strictest!;
+		return strictest;
+	};
+	return async (request, runtime) => {
+		const deadline = performance.now() + timeout;
+		const controller = new AbortController();
+		const expired = Promise.withResolvers<undefined>();
+		const timer = setTimeout(() => {
+			controller.abort();
+			expired.resolve(undefined);
+		}, timeout);
+		try {
+			const response = await Promise.race([evaluateUnits(request, runtime, controller.signal), expired.promise]);
+			if (response && performance.now() < deadline) return response;
+			return pdpFailure(JSON.stringify(request), "pdp_unavailable", "Cedar PDP unavailable or timed out; approval required");
+		} finally {
+			clearTimeout(timer);
+		}
 	};
 }
