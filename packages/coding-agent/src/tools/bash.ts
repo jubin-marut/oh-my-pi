@@ -96,6 +96,7 @@ import {
 	isCompoundLiteralClauseEligible,
 	isShellCommandInterpreter,
 	NON_POSIX_CONTROL_RE,
+	shellCommandPayload,
 	unwrapLauncherIndex,
 } from "./bash-approval-policy";
 import { extractCommandUnits, stripHeredocBodies } from "./bash-approval-guards";
@@ -306,25 +307,23 @@ function criticalBashRule(
 			}
 			const checkScript = (script: string) =>
 				criticalBashRule(script, dialect ? analyzeBashApproval(script, dialect) : null, dialect, depth + 1);
+			const checkArgTail = (offset: number) => {
+				for (let i = offset; i < argv.length; i++) {
+					const nested = checkScript(argv[i]!) ??
+						CRITICAL_COMMAND_RULES.find(({ pattern }) =>
+							pattern.test(argv.slice(i).map(criticalWord).join(" ")),
+						);
+					if (nested) return nested;
+				}
+			};
 			if (name === "eval") {
 				const nested = checkScript(argv.slice(start + 1).join(" "));
 				if (nested) return nested;
 			} else if (isShellCommandInterpreter(name)) {
-				for (let i = start + 1; i < argv.length; i++) {
-					const arg = argv[i]!;
-					if (arg === "--command" || arg.startsWith("--command=")) {
-						const nested = checkScript(arg === "--command" ? (argv[i + 1] ?? "") : arg.slice(10));
-						if (nested) return nested;
-						break;
-					}
-					if (arg === "--" || !arg.startsWith("-") || arg === "-") break;
-					if (/^-[^-]*c/u.test(arg) && argv[i + 1] !== undefined) {
-						const nested = checkScript(argv[i + 1]!);
-						if (nested) return nested;
-						break;
-					}
-					if (arg === "-o" || arg === "+o" || arg === "--rcfile" || arg === "--init-file") i++;
-				}
+				const payload = shellCommandPayload(argv, start + 1);
+				const nested =
+					typeof payload === "number" ? checkArgTail(payload) : payload === undefined ? undefined : checkScript(payload);
+				if (nested) return nested;
 			} else if (name === "xargs") {
 				let i = start + 1;
 				for (; i < argv.length; i++) {
@@ -340,13 +339,8 @@ function criticalBashRule(
 				continue;
 			} else if (hasReinterpretableExecutionArg(argv.slice(start))) {
 				// These launchers can take an argv tail or a command string.
-				for (let i = start + 1; i < argv.length; i++) {
-					const nested = checkScript(argv[i]!) ??
-						CRITICAL_COMMAND_RULES.find(({ pattern }) =>
-							pattern.test(argv.slice(i).map(criticalWord).join(" ")),
-						);
-					if (nested) return nested;
-				}
+				const nested = checkArgTail(start + 1);
+				if (nested) return nested;
 			}
 			break;
 		}

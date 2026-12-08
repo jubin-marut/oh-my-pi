@@ -405,6 +405,8 @@ describe("bash critical patterns", () => {
 		"echo ok # ignored; rm -rf /",
 		"xargs echo 'rm -rf /'",
 		"bash -c \"echo 'rm -rf /'\"",
+		"bash -O extglob -c \"echo 'rm -rf /'\"",
+		"bash --norc -c 'printf \"%s\\n\" \"$1\"' bash 'rm -rf /'",
 	])("does not deny command-shaped data in %j", command => {
 		for (const overrides of [{}, patterns(["*", "allow"])]) {
 			expect(resolveApproval(createBashTool(overrides), { command }, "yolo").policy).not.toBe("deny");
@@ -416,6 +418,15 @@ describe("bash critical patterns", () => {
 		"ls; rm -rf /",
 		"ls | rm -rf /",
 		"bash -c 'rm -rf ~/'",
+		"bash -O extglob -c 'rm -rf ~/'",
+		"bash +O nullglob -c 'rm -rf /'",
+		"bash -o pipefail -c 'rm -rf ~/'",
+		"bash +o pipefail -c 'rm -rf /'",
+		"bash --rcfile /dev/null -c 'rm -rf /'",
+		"bash --init-file /dev/null -c 'rm -rf /'",
+		"sh -e -c 'rm -rf /'",
+		"bash --norc -c 'rm -rf ~/'",
+		"bash --unrecognized-shell-option option-value -c 'rm -rf /'",
 		'sh -c "rm -rf /"',
 		"eval 'rm -rf ~'",
 		"xargs -n 1 sh -c 'rm -rf /'",
