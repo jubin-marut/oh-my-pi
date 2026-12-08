@@ -4122,6 +4122,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								session.sessionGeneration === generation;
 							if (signal?.aborted) return { ok: false, refused: "cancelled" };
 							if (!isSessionCurrent()) return { ok: false, refused: "session-changed" };
+							const context = toolContextStore.getContext();
 							try {
 								const reply = await extensionMcpManager.callOwnTool(
 									serverName,
@@ -4131,10 +4132,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 									{
 										isSessionCurrent,
 										signal,
-										approval: (tool, wireArgs) => {
-											const context = toolContextStore.getContext();
+										approval: async (tool, wireArgs) => {
 											const { approvalMode, userPolicies } = resolveApprovalFromContext(context);
-											return resolveApproval(
+											return (await resolveApproval(
 												tool,
 												wireArgs,
 												approvalMode,
@@ -4144,7 +4144,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 													: undefined,
 												approvalRestrictions(settings, extensionRunner.cwd),
 												context,
-											).policy;
+											)).policy;
 										},
 									},
 								);
