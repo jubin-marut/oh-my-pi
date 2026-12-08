@@ -519,7 +519,9 @@ describe("bash.patterns", () => {
 		expect(bashApproval("rm -rf $X /", overrides)).toEqual(denied("rm -rf /"));
 		expect(bashApproval('rm -rf "$X" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
 		expect(bashApproval('rm -rf "$(printf other)" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(bashApproval("rm -rf $(echo a b) /", overrides)).toEqual(denied("rm -rf /"));
 		expect(bashApproval("rm -rf $X /tmp/oath-a", overrides)).toMatchObject({ policy: "prompt" });
+		expect(bashApproval("rm -rf $(pwd) /tmp/oath-a", overrides)).toMatchObject({ policy: "prompt" });
 	});
 
 	it("matches multi-wildcard bash patterns in linear time on long commands", () => {

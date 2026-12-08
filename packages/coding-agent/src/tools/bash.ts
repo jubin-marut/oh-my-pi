@@ -100,7 +100,6 @@ import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
-	rawWordIsDynamic,
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
@@ -448,18 +447,11 @@ function checkRemovalOperands(
 ): MatchedBashRule {
 	if (!simple) return UNPROVEN_REMOVAL_OPERAND;
 
-	// Use native argv for flag and operand boundaries, keeping the source spelling
-	// for the pattern match. If the lexer cannot map those words, do not grant an allow.
-	const words = lexShellCommand(simple.text).filter(token => token.kind === "word");
+	// Project from the parser's word boundaries: a substitution with spaces is
+	// still one unknown word and must not hide the following literal operands.
 	const start = simple.assignNames.length;
-	const { argv } = simple;
-	if (words.length !== start + argv.length) return UNPROVEN_REMOVAL_OPERAND;
-	const unknown = simple.strictlyLiteral ? undefined : new Set(simple.globWordIndices);
-	for (const [i, arg] of argv.entries()) {
-		const word = words[start + i]!;
-		if (unknown && rawWordIsDynamic(word.raw)) unknown.add(i);
-		if (!unknown?.has(i) && word.value !== arg) return UNPROVEN_REMOVAL_OPERAND;
-	}
+	const { argv, rawWords, unknownWordIndices } = simple;
+	const unknown = unknownWordIndices.length ? new Set(unknownWordIndices) : undefined;
 	if (unknown?.has(0)) return UNPROVEN_REMOVAL_OPERAND;
 
 	let endOfOptions = 1;
@@ -473,7 +465,7 @@ function checkRemovalOperands(
 		if (!arg.startsWith("-") || arg === "-") break;
 		endOfOptions++;
 	}
-	const prefix = words.slice(0, start + endOfOptions).map(word => word.raw);
+	const prefix = rawWords.slice(0, start + endOfOptions);
 	const withAssigns = prefix.join(" ");
 	const withoutAssigns = start ? prefix.slice(start).join(" ") : withAssigns;
 	const argvPrefix = argv.slice(0, endOfOptions).join(" ");
@@ -485,7 +477,7 @@ function checkRemovalOperands(
 		const operand = argv[i]!;
 		// GNU and BSD utilities need not agree about options after the first path.
 		if (!terminated && operand.startsWith("-") && operand !== "-") prompt ??= UNPROVEN_REMOVAL_OPERAND;
-		const word = words[start + i]!.raw;
+		const word = rawWords[start + i]!;
 		const text = `${withAssigns} ${word}`;
 		const withoutAssignsText = `${withoutAssigns} ${word}`;
 		const projected = { ...simple, text, withoutAssignsText };
