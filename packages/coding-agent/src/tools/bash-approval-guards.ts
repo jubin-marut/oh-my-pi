@@ -528,24 +528,66 @@ function reviewWorktreeTarget(directory: string, operand: string): string | unde
 	}
 }
 
-function isRegisteredReviewWorktree(git: GitApprovalCommand, target: string): boolean {
+function isRemovableWorktree(git: GitApprovalCommand, target: string): boolean {
 	// NUL termination keeps whitespace in a directory or lock reason from changing record boundaries.
 	const records = approvalGitOutput(git, ["worktree", "list", "--porcelain", "-z"], true)?.split("\0\0");
-	if (!records) return false;
+	const mainEntry = records?.[0]?.split("\0", 1)[0];
+	if (!records || !mainEntry?.startsWith("worktree ")) return false;
+	let mainDirectory: string;
+	try {
+		mainDirectory = fs.realpathSync(mainEntry.slice("worktree ".length));
+	} catch {
+		return false;
+	}
+	if (mainDirectory === target || mainDirectory.startsWith(`${target}${path.sep}`)) return false;
+	// Git lists the main worktree first, including for a bare repo. Anchor --single-worktree
+	// there so --all cannot count the target's detached HEAD or its per-worktree refs.
+	const main = { ...git, directory: mainDirectory };
 	for (let i = 1; i < records.length; i++) {
-		// Git always lists the main worktree first, including for a bare repository.
 		const [entry, ...attrs] = records[i]!.split("\0");
 		if (!entry?.startsWith("worktree ") || attrs.some(attr => attr === "locked" || attr.startsWith("locked "))) continue;
 		try {
 			if (fs.realpathSync(entry.slice("worktree ".length)) !== target) continue;
 			const head = attrs.find(attr => attr.startsWith("HEAD "))?.slice("HEAD ".length);
 			const branch = attrs.find(attr => attr.startsWith("branch "))?.slice("branch ".length);
-			return head !== undefined && isWorktreeHeadReachable(git, head, branch);
+			return head !== undefined && isWorktreeHeadReachable(main, head, branch);
 		} catch {
 			// Ignore stale registrations; the target itself must exist.
 		}
 	}
 	return false;
+}
+
+const IN_PROGRESS_WORKTREE_PATHS = [
+	"MERGE_HEAD",
+	"CHERRY_PICK_HEAD",
+	"REVERT_HEAD",
+	"rebase-apply",
+	"rebase-merge",
+	"sequencer",
+] as const;
+
+function isCleanReviewWorktree(git: GitApprovalCommand, target: string): boolean {
+	const worktree = { ...git, directory: target };
+	const status = approvalGitOutput(
+		worktree,
+		["status", "--porcelain", "--ignored=no", "--untracked-files=all", "--ignore-submodules=none"],
+		true,
+	);
+	if (status !== "") return false;
+	const states = approvalGitOutput(
+		worktree,
+		["rev-parse", "--path-format=absolute", ...IN_PROGRESS_WORKTREE_PATHS.flatMap(state => ["--git-path", state])],
+		true,
+	)?.split("\n");
+	if (states?.length !== IN_PROGRESS_WORKTREE_PATHS.length) return false;
+	try {
+		return states.every(
+			state => path.isAbsolute(state) && fs.lstatSync(state, { throwIfNoEntry: false }) === undefined,
+		);
+	} catch {
+		return false;
+	}
 }
 
 type ReviewCleanup = "remove" | "prune" | "ref";
@@ -582,9 +624,10 @@ function canAllowReviewCleanup(kind: ReviewCleanup, git: GitApprovalCommand, arg
 			flags.every(flag => flag === "-v" || flag === "--dry-run")
 		);
 	}
-	const operand = args.length === 4 ? args[3] : args.length === 5 && args[3] === "--force" ? args[4] : undefined;
+	const forced = args.length === 5 && args[3] === "--force";
+	const operand = forced ? args[4] : args.length === 4 ? args[3] : undefined;
 	const target = operand && reviewWorktreeTarget(git.directory, operand);
-	return !!target && isRegisteredReviewWorktree(git, target);
+	return !!target && isRemovableWorktree(git, target) && (!forced || isCleanReviewWorktree(git, target));
 }
 
 function isGenericReviewCleanupPrompt(kind: ReviewCleanup, match: string): boolean {
@@ -612,19 +655,7 @@ function isSafeWorktreeRemoval(git: GitApprovalCommand): boolean {
 		return false;
 	}
 	if (!/^(?:\/private)?\/tmp\/[^/]+/u.test(target) && !target.includes("/.worktrees/")) return false;
-	const list = approvalGitOutput(git, ["worktree", "list", "--porcelain"]);
-	const entry = list?.split("\n\n").find(block => {
-		const registered = /^worktree (.+)$/mu.exec(block)?.[1];
-		if (!registered) return false;
-		try {
-			return fs.realpathSync(registered) === target;
-		} catch {
-			return false;
-		}
-	});
-	const head = entry && /^HEAD ([0-9a-f]+)$/mu.exec(entry)?.[1];
-	const branch = entry && /^branch (.+)$/mu.exec(entry)?.[1];
-	return head !== undefined && isWorktreeHeadReachable(git, head, branch);
+	return isRemovableWorktree(git, target);
 }
 
 function isWorktreeHeadReachable(git: GitApprovalCommand, head: string, branch?: string): boolean {

@@ -486,6 +486,52 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 	});
 
+	it("prompts when -C is inside a review worktree retaining the only detached commit", () => {
+		withGitRepo((cwd, git) => {
+			const review = fs.mkdtempSync("/tmp/review-omp-");
+			try {
+				git(["worktree", "add", "--detach", review]);
+				const subdir = path.join(review, "subdir");
+				fs.mkdirSync(subdir);
+				const bash = createBashTool({}, { cwd });
+				const command = `git -C ${subdir} worktree remove ${review}`;
+				expect(resolveApproval(bash, { command }, "yolo").policy).toBe("allow");
+				git(["-C", review, "commit", "--allow-empty", "--no-gpg-sign", "-m", "detached-only"]);
+				expect(resolveApproval(bash, { command }, "yolo").policy).toBe("prompt");
+			} finally {
+				fs.rmSync(review, { recursive: true, force: true });
+			}
+		});
+	});
+
+	it("only approves forced review worktree removal when clean and not in an operation", () => {
+		withGitRepo((cwd, git) => {
+			const review = fs.mkdtempSync("/tmp/review-omp-");
+			try {
+				git(["worktree", "add", "--detach", review]);
+				git(["config", "status.showUntrackedFiles", "no"]);
+				const bash = createBashTool({}, { cwd });
+				const command = `git -C ${cwd} worktree remove --force ${review}`;
+				const policy = () => resolveApproval(bash, { command }, "yolo").policy;
+				expect(policy()).toBe("allow");
+				const tracked = path.join(review, "file.txt");
+				fs.writeFileSync(tracked, "modified\n");
+				expect(policy()).toBe("prompt");
+				fs.writeFileSync(tracked, "hello\n");
+				const untracked = path.join(review, "untracked.txt");
+				fs.writeFileSync(untracked, "local notes\n");
+				expect(policy()).toBe("prompt");
+				fs.unlinkSync(untracked);
+				expect(policy()).toBe("allow");
+				git(["commit", "--allow-empty", "--no-gpg-sign", "-m", "merge target"]);
+				git(["-C", review, "merge", "--no-ff", "--no-commit", "feature/topic"]);
+				expect(policy()).toBe("prompt");
+			} finally {
+				fs.rmSync(review, { recursive: true, force: true });
+			}
+		});
+	});
+
 	it("only auto-approves local decimal PR-ref deletions that cannot dereference a symbolic ref", () => {
 		withGitRepo(cwd => {
 			const bash = createBashTool(
