@@ -21,6 +21,7 @@ interface GitApprovalCommand {
 	configArgv: string[];
 	executable: string;
 	searchPath: string | undefined;
+	home: string | undefined;
 	directory: string | undefined;
 	configOverride: boolean;
 	repositoryOverride: boolean;
@@ -35,12 +36,19 @@ export interface SemanticBashGuardInput {
 	allowedEnvVars: readonly string[];
 	cwd?: string;
 	searchPath?: string;
+	home?: string;
 	extensionRoot: string;
 	baseKind: "deny" | "prompt" | "allow" | "unmatched";
 	basePromptMatch?: string;
 	baseAllowMatch?: string;
 	matchesPattern: (text: string, pattern: string) => boolean;
 	cliPolicies?: BashCliPolicies;
+	/** Reports the resolution assumptions an automatically allowed call must use. */
+	resolution?: {
+		onGuardedProgram(): void;
+		onExecutable(spelling: string, executable: string): string | undefined;
+		onStandardPath(): void;
+	};
 }
 
 export type SemanticBashGuardResult =
@@ -120,13 +128,12 @@ function normalizeGitApprovalArgv(
 	unknown: readonly number[],
 	cwd: ApprovalDirectory,
 	searchPath: string | undefined,
-	trustedExecutable?: string,
+	executable: string,
+	home: string | undefined,
 ): GitApprovalCommand | undefined {
 	let start = 0;
 	while (isShellEnvironmentAssignment(argv[start] ?? "")) start++;
 	if (path.basename(argv[start] ?? "") !== "git") return undefined;
-	const executable = trustedExecutable ?? resolveTrustedApprovalExecutable(argv[start]!, searchPath, cwd.directory);
-	if (!executable) return undefined;
 	let location = cwd;
 	let configOverride = false;
 	let repositoryOverride = false;
@@ -146,6 +153,7 @@ function normalizeGitApprovalArgv(
 			configArgv: ["git", ...configArgv, ...args],
 			executable,
 			searchPath,
+			home,
 			directory,
 			configOverride,
 			repositoryOverride,
@@ -220,6 +228,7 @@ function approvalGitOutput(git: GitApprovalCommand, args: string[], rejectWarnin
 			env: {
 				...Bun.env,
 				PATH: git.searchPath,
+				HOME: git.home ?? Bun.env.HOME,
 				GIT_OPTIONAL_LOCKS: "0",
 				GIT_NO_LAZY_FETCH: "1",
 				GIT_TERMINAL_PROMPT: "0",
@@ -245,6 +254,7 @@ function approvalGitRefAbsent(git: GitApprovalCommand, ref: string): boolean {
 			env: {
 				...Bun.env,
 				PATH: git.searchPath,
+				HOME: git.home ?? Bun.env.HOME,
 				GIT_OPTIONAL_LOCKS: "0",
 				GIT_NO_LAZY_FETCH: "1",
 				GIT_TERMINAL_PROMPT: "0",
@@ -1573,7 +1583,7 @@ export function hasGithubPrMutation(input: SemanticBashGuardInput): boolean {
  */
 export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): SemanticBashGuardResult {
 	if (input.baseKind === "deny") return { kind: "none" };
-	const { command, analysis, allowedEnvVars, cwd, searchPath } = input;
+	const { command, analysis, allowedEnvVars, cwd, searchPath, resolution } = input;
 	if (!command.trim()) return { kind: "none" };
 
 	const effectiveCwd = cwd ?? process.cwd();
@@ -1584,6 +1594,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	if (cliVerdict.kind === "deny" || cliVerdict.kind === "prompt") {
 		return cliVerdict;
 	}
+	if (cliVerdict.kind === "allow") resolution?.onGuardedProgram();
 
 
 	const safeKinds = new Set<"config" | "push" | "worktree" | "readonly">();
@@ -1601,8 +1612,14 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	for (const unit of units) {
 		const { argv, assignNames, unknown, directory, strictlyLiteral } = unit;
 		if (argv.length === 0) continue;
+		for (let i = 0; resolution && argv[i] === "command"; i += argv[i + 1] === "--" ? 2 : 1) {
+			if (argv[i + 1] === "-p") {
+				resolution.onStandardPath();
+				break;
+			}
+		}
 
-		const ghReason = githubMutationApproval(argv, unknown);
+		const ghReason = githubMutationApproval(argv, unknown, false, resolution?.onGuardedProgram);
 		const isExplicitPrMergeAllow =
 			input.baseKind === "allow" &&
 			/\bpr merge\b/u.test(input.baseAllowMatch ?? "") &&
@@ -1612,18 +1629,28 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			argv.includes("merge");
 		if (ghReason && !isExplicitPrMergeAllow) return { kind: "prompt", reason: ghReason };
 
-		if (argv[0] === "cd") continue;
+		if (argv[0] === "cd") {
+			resolution?.onGuardedProgram();
+			continue;
+		}
 		nonCdUnits++;
 
-		const trustedExecutable = resolveTrustedApprovalExecutable(argv[0]!, searchPath, directory.directory);
+		const trustedExecutable = resolveTrustedApprovalExecutable(argv[0]!, searchPath, directory.directory, input.home);
 		const trustedProgram = trustedExecutable ? path.basename(trustedExecutable) : "";
 
 		if (trustedProgram !== "git") {
+			if (trustedExecutable && (input.baseKind === "allow" || cliVerdict.kind === "allow")) {
+				resolution?.onExecutable(argv[0]!, trustedExecutable);
+			}
 			allUnitsSafe = false;
 			continue;
 		}
+		const executable = resolution && trustedExecutable
+			? resolution.onExecutable(argv[0]!, trustedExecutable)
+			: trustedExecutable;
+		if (!executable) return { kind: "prompt", reason: "git executable could not be bound to this command" };
 
-		const git = normalizeGitApprovalArgv(argv, unknown, directory, searchPath, trustedExecutable);
+		const git = normalizeGitApprovalArgv(argv, unknown, directory, searchPath, executable, input.home);
 		if (!git) {
 			if (enforceOnUnmatched) return { kind: "prompt", reason: "git (unresolved global options)" };
 			allUnitsSafe = false;

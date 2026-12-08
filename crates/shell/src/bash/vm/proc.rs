@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, sync::Arc};
 
-use bstr::BString;
+use bstr::{BStr, BString};
 use serde::{Deserialize, Serialize};
 
 use super::state::Scope;
@@ -19,6 +19,12 @@ use crate::bash::{
 	signal::SigSet,
 	syntax::Pos,
 };
+
+/// Lookup inputs captured by the approving host, never part of snapshots.
+pub(crate) struct ProgramBindings {
+	pub path: BString,
+	pub programs: Arc<[(BString, BString)]>,
+}
 
 /// A green thread: its scripts, frames, fds, cwd and global state.
 pub struct Vproc {
@@ -89,6 +95,9 @@ pub struct Vproc {
 	pub lineage:         crate::bash::host::Lineage,
 	/// Private input of a source loader in this command tree, if any.
 	pub source_snapshot: Option<Arc<omp_builtins::extras::SourceSnapshot>>,
+	/// External lookup results bound by the host, inherited by this run's
+	/// children, never by another root run or restored shell.
+	pub(crate) program_bindings: Option<Arc<ProgramBindings>>,
 	/// Resource usage of the externals this vproc waited for and of its
 	/// ended child vprocs ([`crate::bash::ProcUsage`]); boxed on the first
 	/// one, so an idle vproc pays a pointer. Not imaged.
@@ -780,6 +789,14 @@ pub struct Coproc {
 }
 
 impl Vproc {
+	pub fn approved_program(&self, name: &BStr) -> Option<&BStr> {
+		self.program_bindings
+			.as_ref()?
+			.programs
+			.iter()
+			.find_map(|(key, path)| (BStr::new(key) == name).then(|| BStr::new(path)))
+	}
+
 	/// `BASH_COMMAND`: the source text of the current command.
 	pub fn command_text(&self) -> &[u8] {
 		self.command.as_ref().map_or(&[][..], |(unit, node)| {

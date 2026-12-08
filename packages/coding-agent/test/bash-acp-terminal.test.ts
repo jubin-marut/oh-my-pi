@@ -6,6 +6,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-graphics";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -86,6 +87,18 @@ afterEach(() => {
 });
 
 describe("BashTool ACP terminal routing", () => {
+	it("asks before a client terminal can run a command with an embedded-shell permit", async () => {
+		const { bridge } = acpTerminal();
+		const tool = new BashTool({
+			...makeSession(bridge),
+			settings: Settings.isolated({
+				shellPath: STUB_BASH,
+				"bash.patterns": [{ match: "printf *", approval: "allow" }],
+			}),
+		});
+		expect((await resolveApproval(tool, { command: "printf hello" }, "yolo")).policy).toBe("prompt");
+	});
+
 	it("emits a live terminal update but releases it before the completed result", async () => {
 		const { tool, createSpy, releaseSpy } = acpTerminal({
 			terminalId: "term-xyz",

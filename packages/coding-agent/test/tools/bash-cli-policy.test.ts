@@ -1,8 +1,11 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { BashCliPolicies } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { approvalProgramEnvironment } from "../helpers/approval-programs";
+
+const policyProgramEnv = approvalProgramEnvironment("omp", "marut");
 
 const CLI_POLICIES: BashCliPolicies = {
 	git: {
@@ -39,6 +42,9 @@ const CLI_POLICIES: BashCliPolicies = {
 function makeBash(cliPolicies: BashCliPolicies = CLI_POLICIES, cwd = "/tmp") {
 	const settings = Settings.isolated({
 		"bash.cliPolicies": cliPolicies,
+	});
+	spyOn(settings, "getShellConfig").mockReturnValue({
+		shell: "/bin/bash", args: ["-c"], env: policyProgramEnv, prefix: undefined,
 	});
 	const session = {
 		cwd,
@@ -81,14 +87,22 @@ describe("bash.cliPolicies argv-level approval matcher", () => {
 		expect((await decision(bash, "omp config unset default")).policy).toBe("prompt");
 	});
 
-	it("allows marut api GET even when piped to python3 -c with semicolons, while prompting writes and --allow-write", async () => {
+	it("cannot turn a declarative CLI match into permission for an unresolved program", async () => {
+		const bash = makeBash({
+			"omp-nonexistent-test-program": { subcommands: { config: { allow: ["get"], default: "prompt" } } },
+		});
+		expect((await decision(bash, "omp-nonexistent-test-program config get")).policy).toBe("prompt");
+	});
+
+	it("allows a certifiable marut GET pipeline, but prompts when a filter executes code or the request can write", async () => {
 		const bash = makeBash();
+		expect((await decision(bash, 'marut -p marutai-kstage api GET "/api/v1/orgs?limit=50" --json | head -n 1')).policy).toBe("allow");
 		expect(
 			(await decision(
 				bash,
 				'marut -p marutai-kstage api GET "/api/v1/orgs?limit=50" --json | python3 -c "import json; print(1)"',
 			)).policy,
-		).toBe("allow");
+		).toBe("prompt");
 		expect(
 			(await decision(
 				bash,

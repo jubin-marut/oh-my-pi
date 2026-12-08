@@ -71,7 +71,7 @@ use std::{
 	time::Duration,
 };
 
-use bstr::{BString, ByteSlice};
+use bstr::{BStr, BString, ByteSlice};
 use omp_builtins::extras::SpeechHost;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -79,9 +79,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
 	bash::{
 		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, MemStore,
-		PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script, Shell, ShellError, ShellInit,
-		Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
-		store::{BlobSlot, Key, MiscKey, OptId, Record, Table},
+		PipeTap, Profile, ProgramBindings, RestoreError, RestoreOpts, RunId, Script, Shell,
+		ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
+		store::{Attrs, BlobSlot, Key, KeyBuf, MiscKey, OptId, Record, Table, Var, VarValue},
 	},
 	commands::SessionCommands,
 	host::{PiHost, SpawnObserver, TERM_GRACE},
@@ -126,6 +126,16 @@ pub struct SessionConfig {
 	/// ([`RunOptions::text_capture`]); `None` is the platform default
 	/// ([`crate::output_decode::external_output_decoding`]).
 	pub output_decoding: Option<Arc<dyn OutputDecoding>>,
+}
+
+/// Command resolution authorized by the host for one user command, not part
+/// of the persistent image or any fork's adopted state.
+#[derive(Clone, Debug, Default)]
+pub struct ApprovedResolution {
+	/// Launch values for PATH, HOME and (on Windows) PATHEXT.
+	pub env: Vec<(BString, BString)>,
+	/// Absolute executables already selected during authorization.
+	pub programs: Arc<[(BString, BString)]>,
 }
 
 /// One command of a [`Session`].
@@ -174,6 +184,8 @@ pub struct RunOptions {
 	/// so a `set -e` holds for the rest of that command but never stops a
 	/// later one ([`RunOutcome::errexit`] says one was left on).
 	pub reset_errexit:  bool,
+	/// A trusted command resolution view, applied before the script is parsed.
+	pub approved_resolution: Option<ApprovedResolution>,
 }
 
 impl RunOptions {
@@ -190,6 +202,7 @@ impl RunOptions {
 			text_capture:   false,
 			events:         None,
 			reset_errexit:  false,
+			approved_resolution: None,
 		}
 	}
 }
@@ -206,6 +219,7 @@ impl std::fmt::Debug for RunOptions {
 			.field("commands", &self.commands)
 			.field("events", &self.events.is_some())
 			.field("reset_errexit", &self.reset_errexit)
+			.field("approved_resolution", &self.approved_resolution.is_some())
 			.finish()
 	}
 }
@@ -530,6 +544,57 @@ fn flush_hash(store: &mut MemStore) {
 		store.del_out_of_band(key.as_key());
 	}
 	store.del_out_of_band(Key::Misc(MiscKey::ZshPathChecked));
+}
+
+/// Guarded runs borrow the persistent store after adopted changes have been
+/// applied. Restore the hidden records before publishing any new image;
+/// background vprocs keep the view they forked with.
+struct ResolutionView(Vec<(KeyBuf, Record)>);
+
+const RESOLUTION_VARS: &[&[u8]] = &[b"PATH", b"HOME", b"CDPATH", b"PATHEXT", b"BASH_ENV", b"ENV"];
+const RESOLUTION_TABLES: &[Table] = &[Table::Func, Table::Alias, Table::ZshAlias, Table::CmdHash, Table::Trap];
+const RESOLUTION_MISC: &[MiscKey] = &[
+	MiscKey::DisabledBuiltins,
+	MiscKey::LoadedBuiltins,
+	MiscKey::ZshNamedDirs,
+	MiscKey::ZshPathChecked,
+];
+
+impl ResolutionView {
+	fn keys(store: &mut MemStore) -> Vec<KeyBuf> {
+		let mut keys = Vec::new();
+		for &table in RESOLUTION_TABLES {
+			drop(store.scan(table, &mut |key, _| keys.push(key.to_buf())));
+		}
+		keys.extend(RESOLUTION_VARS.iter().map(|name| Key::Var(BStr::new(*name)).to_buf()));
+		keys.extend(RESOLUTION_MISC.iter().copied().map(KeyBuf::Misc));
+		keys
+	}
+
+	fn apply(store: &mut MemStore, approved: ApprovedResolution, overlay: &mut Vec<(BString, BString)>) -> Self {
+		overlay.retain(|(name, _)| !RESOLUTION_VARS.contains(&name.as_slice()));
+		let mut saved = Vec::new();
+		for key in Self::keys(store) {
+			if let Some(record) = store.record(key.as_key()).cloned() {
+				store.del_out_of_band(key.as_key());
+				saved.push((key, record));
+			}
+		}
+		for (name, value) in approved.env {
+			let var = Var { attrs: Attrs::EXPORT, value: VarValue::Str(value) };
+			drop(store.put_out_of_band(Key::Var(name.as_bstr()), Record::Var(var)));
+		}
+		Self(saved)
+	}
+
+	fn restore(self, store: &mut MemStore) {
+		for key in Self::keys(store) {
+			store.del_out_of_band(key.as_key());
+		}
+		for (key, record) in self.0 {
+			drop(store.put_out_of_band(key.as_key(), record));
+		}
+	}
 }
 
 /// The shell's working directory as `store` records it.
@@ -907,7 +972,7 @@ impl Driver {
 		let Job { options, stdio, cancel, reply } = job;
 		let RunOptions {
 			command,
-			env,
+			mut env,
 			cwd,
 			pipe_tap,
 			reported_error,
@@ -916,12 +981,22 @@ impl Driver {
 			text_capture,
 			events,
 			reset_errexit,
+			approved_resolution,
 		} = options;
 		if reset_errexit {
 			self
 				.shell
 				.set_root_option(&mut self.store, OptId::Errexit, false);
 		}
+		let resolution = approved_resolution.map(|approved| {
+			let path = approved.env.iter().find(|(name, _)| name.as_slice() == b"PATH")
+				.map_or_else(BString::default, |(_, value)| value.clone());
+			self.shell.set_root_program_bindings(Some(Arc::new(ProgramBindings {
+				path,
+				programs: approved.programs.clone(),
+			})));
+			ResolutionView::apply(&mut self.store, approved, &mut env)
+		});
 		self.host.set_speech(speech);
 		self.host.set_pipe_tap(pipe_tap);
 		self.host.set_commands(commands);
@@ -1000,6 +1075,10 @@ impl Driver {
 		self.host.set_commands(None);
 		self.host.close_touch_routes();
 		self.restore_overlay(saved);
+		if let Some(resolution) = resolution {
+			self.shell.set_root_program_bindings(None);
+			resolution.restore(&mut self.store);
+		}
 		self.image.publish(&mut self.store);
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
@@ -1107,12 +1186,12 @@ mod tests {
 	use super::*;
 	use crate::sys::StdFs;
 
-	fn session() -> Session {
+	fn session_config() -> SessionConfig {
 		let env = std::env::vars_os()
 			.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
 			.collect();
 		let cwd = std::env::current_dir().unwrap();
-		Session::new(SessionConfig {
+		SessionConfig {
 			env,
 			cwd: BString::from(cwd.as_os_str().as_bytes()),
 			fs: Box::new(StdFs::default()),
@@ -1120,8 +1199,11 @@ mod tests {
 			runtime: tokio::runtime::Handle::current(),
 			extras: None,
 			output_decoding: None,
-		})
-		.unwrap()
+		}
+	}
+
+	fn session() -> Session {
+		Session::new(session_config()).unwrap()
 	}
 
 	/// A command's outcome and its stdout and stderr, read through pipes on
@@ -1164,6 +1246,112 @@ mod tests {
 
 	async fn sh(session: &mut Session, command: &str) -> Captured {
 		capture(session, RunOptions::new(command)).await
+	}
+
+	#[tokio::test]
+	async fn approved_resolution_requires_a_binding_for_the_effective_path() {
+		let mut owner = session();
+		let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
+		let programs = Arc::from([
+			("demo_program".into(), "/bin/echo".into()),
+			("\x1fpath:7:/scopeddemo_program".into(), "/bin/echo".into()),
+		]);
+		for (command, succeeded) in [
+			("PATH=/scoped demo_program recorded", true),
+			("PATH=/different demo_program recorded", false),
+			("demo_program recorded", true),
+			("/bin/echo recorded", false),
+		] {
+			let mut run = RunOptions::new(command);
+			run.approved_resolution = Some(ApprovedResolution { env: env.clone(), programs: Arc::clone(&programs) });
+			let result = capture(&mut owner, run).await;
+			if succeeded {
+				assert_eq!(result.outcome.status, 0, "{command}: {}", result.stderr);
+				assert_eq!(result.stdout, "recorded\n");
+			} else {
+				assert_ne!(result.outcome.status, 0, "{command}");
+				assert!(result.stdout.is_empty(), "{command}: {}", result.stdout);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn approved_resolution_uses_the_bound_program_after_fork_adoption() {
+		let mut owner = session();
+		let base = owner.latest_image().get();
+		let mut fork = Session::restore(session_config(), &base).unwrap();
+		let changes = sh(
+			&mut fork,
+			"demo_program() { printf 'session helper\\n'; }; \
+			 shopt -s expand_aliases; alias demo_alias='printf alias'; \
+			 export ORDINARY=kept; PATH=/nonexistent; HOME=/other",
+		)
+		.await;
+		assert_eq!(changes.outcome.status, 0, "{}", changes.stderr);
+		owner.latest_image().adopt(&base, &fork.latest_image().get());
+
+		let mut run = RunOptions::new(
+			"demo_program bound; if type demo_alias >/dev/null 2>&1; then exit 9; fi; \
+			 printf '%s:%s\\n' \"$HOME\" \"$ORDINARY\"",
+		);
+		run.approved_resolution = Some(ApprovedResolution {
+			env: vec![("PATH".into(), "/usr/bin:/bin".into()), ("HOME".into(), "/approved".into())],
+			programs: Arc::from([("demo_program".into(), "/bin/echo".into())]),
+		});
+		let checked = capture(&mut owner, run).await;
+		assert_eq!(checked.outcome.status, 0, "{}", checked.stderr);
+		assert_eq!(checked.stdout, "bound\n/approved:kept\n");
+		let ordinary = sh(&mut owner, "demo_program; demo_alias; printf ':%s:%s' \"$HOME\" \"$PATH\"").await;
+		assert_eq!(ordinary.outcome.status, 0, "{}", ordinary.stderr);
+		assert_eq!(ordinary.stdout, "session helper\nalias:/other:/nonexistent");
+		let in_temp = sh(&mut owner, "cd /tmp; pwd").await;
+		assert_eq!(in_temp.outcome.status, 0, "{}", in_temp.stderr);
+		assert_eq!(sh(&mut owner, "pwd").await.stdout, in_temp.stdout);
+	}
+
+	#[tokio::test]
+	async fn tool_shell_does_not_forward_child_startup_code() {
+		if !std::path::Path::new("/bin/bash").is_file() {
+			return;
+		}
+		let mut config = session_config();
+		config.env.push(("BASH_FUNC_imported_helper%%".into(), "() { :; }".into()));
+		let mut owner = Session::new(config).unwrap();
+		assert_eq!(sh(&mut owner, "declare -F imported_helper").await.outcome.status, 1);
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("startup.sh");
+		std::fs::write(&file, "printf 'startup\\n'").unwrap();
+		let setup = format!(
+			"demo_helper() {{ :; }}; export -f demo_helper; export ORDINARY=kept BASH_ENV='{}'",
+			file.display(),
+		);
+		assert_eq!(sh(&mut owner, &setup).await.outcome.status, 0);
+		for shell in ["bash", "/bin/bash"] {
+			let child = sh(
+				&mut owner,
+				&format!("{shell} -c 'if declare -F demo_helper; then exit 9; fi; printf \"%s\" \"$ORDINARY\"'"),
+			)
+			.await;
+			assert_eq!(child.outcome.status, 0, "{}", child.stderr);
+			assert_eq!(child.stdout, "kept");
+		}
+	}
+
+	#[tokio::test]
+	async fn approved_resolution_preserves_ordinary_child_fields() {
+		let mut owner = session();
+		assert_eq!(sh(&mut owner, "export ORDINARY_APPROVAL_FIELD=kept").await.outcome.status, 0);
+		let mut run = RunOptions::new("/usr/bin/printenv ORDINARY_APPROVAL_FIELD; /bin/pwd");
+		let cwd = tempfile::tempdir().unwrap();
+		let path = cwd.path().canonicalize().unwrap();
+		run.cwd = Some(BString::from(path.as_os_str().as_bytes()));
+		run.approved_resolution = Some(ApprovedResolution {
+			env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+			programs: Arc::from([("/usr/bin/printenv".into(), "/usr/bin/printenv".into()), ("/bin/pwd".into(), "/bin/pwd".into())]),
+		});
+		let result = capture(&mut owner, run).await;
+		assert_eq!(result.outcome.status, 0, "{}", result.stderr);
+		assert_eq!(result.stdout, format!("kept\n{}\n", path.display()));
 	}
 
 	fn alive(pid: i32) -> bool {

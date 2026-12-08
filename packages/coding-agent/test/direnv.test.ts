@@ -72,6 +72,19 @@ const loaded = async (dir: string, key: string) => (await loadDirenvEnv(dir))?.s
 const exists = (dir: string, name: string) => Bun.file(path.join(dir, name)).exists();
 const text = (dir: string, name: string) => Bun.file(path.join(dir, name)).text();
 
+it("keeps the approval PATH and HOME after loading an allowed environment", async () => {
+	const cwd = tmp();
+	const home = tmp();
+	await allowedEnvrc(cwd, "export PATH=/direnv-bin DIRENV_MARK=loaded\nunset HOME\n");
+	const output = await executeBash('printf "%s:%s:%s" "$PATH" "$HOME" "$DIRENV_MARK"', {
+		cwd,
+		sessionKey: `${cwd}:async:approved-direnv`,
+		approvedResolution: { env: { PATH: "/usr/bin:/bin", HOME: home }, programs: {} },
+	});
+	expect(output.exitCode).toBe(0);
+	expect(output.output.trim()).toBe(`/usr/bin:/bin:${home}:loaded`);
+});
+
 it("findEnvrc walks up to the nearest .envrc, or returns null", async () => {
 	const root = tmp();
 	await Bun.write(path.join(root, ".envrc"), "export A=1\n");

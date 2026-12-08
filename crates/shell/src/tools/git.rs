@@ -77,7 +77,12 @@ impl Git {
 						self.stage = Some(match next {
 							Next::Exit(code) => Stage::Exit(code),
 							Next::Git { args, to_stderr } => {
-								if let Some(git) = git_path(&self.call) {
+								let git = if api.approved_path().is_some() {
+									api.approved_program(bstr::BStr::new(b"git")).map(BString::from)
+								} else {
+									git_path(&self.call)
+								};
+								if let Some(git) = git {
 									let argv = std::iter::once(git).chain(args).collect();
 									let redirect = if to_stderr { " >&2" } else { "" };
 									self

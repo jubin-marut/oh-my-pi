@@ -28,10 +28,11 @@ use omp_shell::{
 	approval::{
 		ApprovalAndClause as CoreApprovalAndClause, ApprovalDialect,
 		ApprovalSimpleCommand as CoreApprovalSimpleCommand,
-		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval,
+		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval, is_approval_intrinsic,
 	},
 	bash::trace::viz::{self, model},
 	execute_shell as core_execute_shell, minimizer,
+	session::ApprovedResolution,
 };
 
 use self::{commands::ShellCommands, speech::ShellSpeech, vfs::ShellFilesystem};
@@ -216,6 +217,7 @@ pub struct ApprovalSimpleCommand {
 	pub glob_word_indices:    Vec<u32>,
 	pub expansion_free:       bool,
 	pub strictly_literal:     bool,
+	pub literal_path: Option<String>,
 }
 
 impl From<CoreApprovalSimpleCommand> for ApprovalSimpleCommand {
@@ -230,6 +232,7 @@ impl From<CoreApprovalSimpleCommand> for ApprovalSimpleCommand {
 			glob_word_indices:    v.glob_word_indices,
 			expansion_free:       v.expansion_free,
 			strictly_literal:     v.strictly_literal,
+			literal_path: v.literal_path,
 		}
 	}
 }
@@ -266,6 +269,8 @@ pub struct BashApprovalAnalysis {
 	pub and_chain:              Option<Vec<ApprovalAndClause>>,
 	pub restriction_segments:   Vec<String>,
 	pub restriction_incomplete: bool,
+	pub resolution_state_change: bool,
+	pub invocations: Vec<ApprovalSimpleCommand>,
 }
 
 impl From<CoreBashApprovalAnalysis> for BashApprovalAnalysis {
@@ -278,6 +283,8 @@ impl From<CoreBashApprovalAnalysis> for BashApprovalAnalysis {
 			and_chain:              v.and_chain.map(|c| c.into_iter().map(Into::into).collect()),
 			restriction_segments:   v.restriction_segments,
 			restriction_incomplete: v.restriction_incomplete,
+			resolution_state_change: v.resolution_state_change,
+			invocations: v.invocations.into_iter().map(Into::into).collect(),
 		}
 	}
 }
@@ -293,6 +300,15 @@ pub fn analyze_bash_approval(
 		_ => ApprovalDialect::Bash,
 	};
 	analyze_approval(&command, d).into()
+}
+
+/// Whether the native shell recognizes this name as an intrinsic.
+#[napi]
+pub fn is_shell_approval_intrinsic(
+	name: String,
+	#[napi(ts_arg_type = "'bash' | 'zsh'")] dialect: String,
+) -> bool {
+	is_approval_intrinsic(&name, if dialect == "zsh" { ApprovalDialect::Zsh } else { ApprovalDialect::Bash })
 }
 
 /// N-API opt-in handle for the minimizer.
@@ -369,6 +385,15 @@ impl From<ShellOptions> for CoreShellOptions {
 			extras:        Some(task::filesystem_runtime()),
 		}
 	}
+}
+
+/// Native command resolution pinned by the approval decision for one run.
+#[napi(object, object_to_js = false)]
+pub struct ShellResolution {
+	/// Launch values of PATH, HOME and (on Windows) PATHEXT.
+	pub env: HashMap<String, String>,
+	/// External programs inspected by approval, keyed by their command spelling.
+	pub programs: HashMap<String, String>,
 }
 
 /// Options for running a shell command.
@@ -771,6 +796,33 @@ impl Shell {
 		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
 		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
+		self.run_inner(env, options, None, on_chunk)
+	}
+
+	/// Run against the approved resolution view, regardless of persistent shell state.
+	#[napi]
+	pub fn run_approved<'env>(
+		&self,
+		env: &'env Env,
+		options: ShellRunOptions<'env>,
+		resolution: ShellResolution,
+		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
+		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
+	) -> Result<PromiseRaw<'env, ShellRunResult>> {
+		let pairs = |values: HashMap<String, String>| {
+			values.into_iter().map(|(name, value)| (name.into(), value.into())).collect::<Vec<_>>()
+		};
+		let approved = ApprovedResolution { env: pairs(resolution.env), programs: pairs(resolution.programs).into() };
+		self.run_inner(env, options, Some(approved), on_chunk)
+	}
+
+	fn run_inner<'env>(
+		&self,
+		env: &'env Env,
+		options: ShellRunOptions<'env>,
+		approved_resolution: Option<ApprovedResolution>,
+		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
+	) -> Result<PromiseRaw<'env, ShellRunResult>> {
 		let cancel_token = match &options.deadline {
 			Some(deadline) => {
 				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), options.signal)
@@ -788,6 +840,7 @@ impl Shell {
 			trace:      options.trace.map(|trace| Arc::clone(&trace.inner)),
 			speech:     options.speech.map(ShellSpeech::into_host),
 			commands:   options.commands.map(ShellCommands::into_commands),
+			approved_resolution,
 		};
 		task::future(env, "shell.run", async move {
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
@@ -1351,6 +1404,7 @@ mod tests {
 						trace:      None,
 						speech:     None,
 						commands:   None,
+						approved_resolution: None,
 					},
 					Some(tx),
 					CancelToken::default(),
@@ -1402,6 +1456,7 @@ mod tests {
 						pipe_taps:  None,
 						trace:      None,
 						speech:     None,
+						approved_resolution: None,
 						commands:   None,
 					},
 					None,
@@ -1446,6 +1501,7 @@ mod tests {
 						trace:      None,
 						speech:     None,
 						commands:   None,
+						approved_resolution: None,
 					},
 					Some(tx),
 					cancel,

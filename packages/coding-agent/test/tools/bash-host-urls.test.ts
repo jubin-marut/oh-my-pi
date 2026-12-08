@@ -14,6 +14,7 @@ import type { DaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { hostCommandUrls, type UrlBacking } from "@oh-my-pi/pi-coding-agent/tools/bash-host-urls";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
@@ -207,18 +208,26 @@ describe("bash internal URLs outside the embedded shell", () => {
 			},
 		} as unknown as DaemonClient;
 		vi.spyOn(daemonClients, "daemonClient").mockResolvedValue(client);
+		const tool = new BashTool(session);
+		if (process.platform !== "win32") {
+			await tool.execute("define", {
+				command: "process_helper() { :; }; alias process_alias=':'; export SERVICE_MARK=kept",
+			});
+		}
 
 		const command = `SEED=local://data.txt uv run python local://serve.py --prompt "$(cat local://data.txt)" < local://data.txt; omp read local://data.txt:1-2`;
-		await new BashTool(session).execute("start-web", { command, name: "web" });
+		await tool.execute("start-web", { command, name: "web" });
 		const args = started?.args ?? [];
 		expect(args.at(-1)).toBe(command);
 		expect(args.at(-2)).toBe("--");
 		expect(args).toContain(SHELL_PROCESS_SELECTOR);
 		// What backs them is in the script the process sources, not on its command line.
 		expect(args[args.indexOf(SHELL_PROCESS_SELECTOR) + 1]).toBe("--source");
-		expect(await fs.promises.readFile(args[args.indexOf(SHELL_PROCESS_SELECTOR) + 2], "utf-8")).toContain(
-			`urlmap 'local://' '${localRoot}'`,
-		);
+		const seed = await fs.promises.readFile(args[args.indexOf(SHELL_PROCESS_SELECTOR) + 2], "utf-8");
+		expect(seed).toContain(`urlmap 'local://' '${localRoot}'`);
+		expect(seed).not.toContain("process_helper");
+		expect(seed).not.toContain("process_alias");
+		if (process.platform !== "win32") expect(started?.env?.SERVICE_MARK).toBe("kept");
 	});
 
 	function ptyTool() {
@@ -248,22 +257,37 @@ describe("bash internal URLs outside the embedded shell", () => {
 	});
 
 	it.skipIf(ptyUnavailable)(
-		"runs bundled jq on a local URL using the session's saved functions and exports",
+		"runs bundled jq on a local URL with ordinary exports but without session code",
 		async () => {
 			const tool = ptyTool();
 			const empty = path.join(tempDir, "empty");
 			await fs.promises.mkdir(empty);
 			await Bun.write(path.join(localRoot, "data.json"), '{"a":[40,2]}\n');
-			await tool.execute("define", { command: 'label() { echo "sum=$1 $SEEDED"; }; export SEEDED=seeded' });
+			await tool.execute("define", {
+				command: "label() { :; }; alias ignored_alias=':'; export SEEDED=seeded",
+			});
 			const result = await pty(
 				tool,
-				`PATH='${empty}'; label "$(jq '.a | add' local://data.json)" > local://sum.txt; [ -t 1 ] && echo on-a-terminal`,
+				`PATH='${empty}'; if type label >/dev/null 2>&1 || type ignored_alias >/dev/null 2>&1; then exit 9; fi
+printf 'sum=%s %s\\n' "$(jq '.a | add' local://data.json)" "$SEEDED" > local://sum.txt
+[ -t 1 ] && echo on-a-terminal`,
 			);
 			expect(resultText(result)).toContain("on-a-terminal");
 			expect(await Bun.file(path.join(localRoot, "sum.txt")).text()).toBe("sum=42 seeded\n");
 		},
 		60_000,
 	);
+
+	it("does not reuse an embedded-shell permit for a PTY or named service", async () => {
+		const tool = new BashTool({
+			...session,
+			settings: Settings.isolated({ "bash.patterns": [{ match: "printf *", approval: "allow" }] }),
+		});
+		const command = "printf hello";
+		expect((await resolveApproval(tool, { command }, "yolo")).policy).toBe("allow");
+		expect((await resolveApproval(tool, { command, pty: true }, "yolo")).policy).toBe("prompt");
+		expect((await resolveApproval(tool, { command, name: "web" }, "yolo")).policy).toBe("prompt");
+	});
 
 	it("hands an eval sh() external the files its URL arguments alias", async () => {
 		const result = await runEvalShell(

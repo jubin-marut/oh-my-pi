@@ -881,6 +881,8 @@ export declare class Shell {
    * timed out.
    */
   run(options: ShellRunOptions, onChunk?: ((error: Error | null, chunk: string) => void) | undefined | null): Promise<ShellRunResult>
+  /** Run against the approved resolution view, regardless of persistent shell state. */
+  runApproved(options: ShellRunOptions, resolution: ShellResolution, onChunk?: ((error: Error | null, chunk: string) => void) | undefined | null): Promise<ShellRunResult>
   /**
    * Abort all running commands for this shell session.
    *
@@ -1424,6 +1426,7 @@ export interface ApprovalSimpleCommand {
   globWordIndices: Array<number>
   expansionFree: boolean
   strictlyLiteral: boolean
+  literalPath?: string
 }
 
 /**
@@ -1764,6 +1767,8 @@ export interface BashApprovalAnalysis {
   andChain?: Array<ApprovalAndClause>
   restrictionSegments: Array<string>
   restrictionIncomplete: boolean
+  resolutionStateChange: boolean
+  invocations: Array<ApprovalSimpleCommand>
 }
 
 export interface BlockParseOptions {
@@ -3309,6 +3314,9 @@ export declare function isoStart(kind: IsoBackendKind | undefined | null, lower:
 
 /** Tear down a previously started backend at `merged`. */
 export declare function isoStop(kind: IsoBackendKind | undefined | null, merged: string): Promise<void>
+
+/** Whether the native shell recognizes this name as an intrinsic. */
+export declare function isShellApprovalIntrinsic(name: string, dialect: 'bash' | 'zsh'): boolean
 
 /** Event types from Kitty keyboard protocol (flag 2). */
 export declare enum KeyEventType {
@@ -4875,6 +4883,14 @@ export interface ShellOptions {
  * shell builtins, pi shell tools, in-process utilities, bash/sh/zsh).
  */
 export declare function shellReservedCommandNames(): Array<string>
+
+/** Native command resolution pinned by the approval decision for one run. */
+export interface ShellResolution {
+  /** Launch values of PATH, HOME and (on Windows) PATHEXT. */
+  env: Record<string, string>
+  /** External programs inspected by approval, keyed by their command spelling. */
+  programs: Record<string, string>
+}
 
 /** Options for running a shell command. */
 export interface ShellRunOptions {

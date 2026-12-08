@@ -2024,6 +2024,34 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 		s.target = Some(target);
 		s.via_command = matches!(via, Via::Command | Via::CommandP);
 	}
+	// An approved lookup consumes the descriptor rather than trying PATH again,
+	// including absolute names and targets set by a precommand modifier.
+	if vp.program_bindings.is_some()
+		&& st(vp).target.as_ref().is_some_and(|target| target.is_path_search() || matches!(target, Target::External(_)))
+	{
+		let name = &current_argv(vp)[0];
+		// A temporary PATH changes the invocation's identity. There is no
+		// fallback to an otherwise approved name in the baseline PATH.
+		let scoped_path = !names_path(k, name) && current_exec(vp)
+			.is_some_and(|exec| exec.assigns.iter().any(|(var, _)| var.as_slice() == b"PATH"));
+		let scoped = if scoped_path {
+			let value = state::lookup(&k.root, cx.store, vp, b"PATH").ok().flatten();
+			let path = value.and_then(Var::as_scalar).unwrap_or_default();
+			let mut key = BString::from(format!("\x1fpath:{}:", path.len()));
+			key.extend_from_slice(path);
+			key.extend_from_slice(name);
+			Some(key)
+		} else {
+			None
+		};
+		let name = scoped.as_ref().unwrap_or(name);
+		let Some(path) = (!std_path).then(|| vp.approved_program(BStr::new(name))).flatten() else {
+			let line = line_of(vp, op.node);
+			k.diag(cx, vp, line, Diag::Usage { msg: "no approved executable for this invocation".into() });
+			return Some(Flow::Discard(126));
+		};
+		st(vp).target = Some(Target::External(path.into()));
+	}
 	if let Some(target) = &st(vp).target
 		&& target.is_path_search()
 	{
@@ -5339,10 +5367,10 @@ fn extra_fds(vp: &Vproc) -> Vec<(i32, FdRef)> {
 }
 
 /// The environment of a command: exported variables as the vproc sees them
-/// (prefix assignments are in its innermost scope), plus exported
-/// functions as `BASH_FUNC_name%%`. Built per external (and nested shell
-/// or tool call): only the exported entries are read and copied.
+/// (prefix assignments are in its innermost scope), plus exported functions
+/// in user shells. Tool shells do not forward child-shell startup code.
 fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreError> {
+	let tool = super::is_tool(cx.store, vp)?;
 	let mut pairs: Vec<(BString, BString)> = Vec::new();
 	state::exported(&k.root, cx.store, vp, &mut pairs)?;
 	// Imported strings with non-identifier names pass through unchanged.
@@ -5357,20 +5385,22 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 			));
 		}
 	}
-	let vars = pairs.len();
-	state::exported_funcs(cx.store, vp, &mut pairs)?;
-	for (name, source) in &mut pairs[vars..] {
-		let body = source
-			.strip_prefix(name.as_slice())
-			.and_then(|s| s.strip_prefix(b" () \n"))
-			.unwrap_or(source.as_slice());
-		let mut value = BString::from("() ");
-		value.extend_from_slice(body);
-		let mut key = BString::from("BASH_FUNC_");
-		key.extend_from_slice(name.as_slice());
-		key.extend_from_slice(b"%%");
-		*name = key;
-		*source = value;
+	if !tool {
+		let vars = pairs.len();
+		state::exported_funcs(cx.store, vp, &mut pairs)?;
+		for (name, source) in &mut pairs[vars..] {
+			let body = source
+				.strip_prefix(name.as_slice())
+				.and_then(|s| s.strip_prefix(b" () \n"))
+				.unwrap_or(source.as_slice());
+			let mut value = BString::from("() ");
+			value.extend_from_slice(body);
+			let mut key = BString::from("BASH_FUNC_");
+			key.extend_from_slice(name.as_slice());
+			key.extend_from_slice(b"%%");
+			*name = key;
+			*source = value;
+		}
 	}
 	// Prefix assignments of the current command shadow everything else.
 	if let Some(e) = vp
@@ -5385,6 +5415,9 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 				pairs.push((name.clone(), v.clone()));
 			}
 		}
+	}
+	if tool {
+		pairs.retain(|(name, _)| !super::child_shell_startup_var(name));
 	}
 	Ok(EnvView::new(pairs))
 }

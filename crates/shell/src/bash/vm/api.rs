@@ -266,6 +266,15 @@ impl ShellApi<'_, '_> {
 		self.vproc().lineage
 	}
 
+	/// External program selected by the host when it authorized this run.
+	pub(crate) fn approved_program(&self, name: &BStr) -> Option<&BStr> {
+		self.vproc().approved_program(name)
+	}
+
+	pub(crate) fn approved_path(&self) -> Option<&BStr> {
+		self.vproc().program_bindings.as_ref().map(|bindings| BStr::new(&bindings.path))
+	}
+
 	/// Print `name: line N: tool: msg` on the calling vproc's stderr (before
 	/// its next command) and emit a `Diag` event.
 	pub fn diag(&mut self, msg: &BStr) {

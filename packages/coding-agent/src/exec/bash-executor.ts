@@ -4,6 +4,7 @@
  * Uses the embedded bash engine through native bindings for shell
  * execution.
  */
+import * as os from "node:os";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	hasSeccompTracking,
@@ -16,6 +17,7 @@ import {
 	type ShellCommands,
 	type ShellDeadline,
 	type ShellFilesystem,
+	type ShellResolution,
 	type ShellRunResult,
 	type ShellSpeech,
 } from "@oh-my-pi/pi-natives";
@@ -98,6 +100,10 @@ export interface BashExecutorOptions {
 	seedSessionKey?: string;
 	/** Additional environment variables to inject */
 	env?: Record<string, string>;
+	/** A command resolution bound by the approval pass, for the embedded shell only. */
+	approvedResolution?: ShellResolution;
+	/** The shell configuration captured with the approved launch, not a second settings lookup. */
+	approvedShellConfig?: ShellConfig;
 	/** Run through the configured user shell instead of the embedded shell parsing directly. */
 	useUserShell?: boolean;
 	/** Run supported user shells (zsh/fish) on a headless PTY; requires `useUserShell`. */
@@ -265,6 +271,18 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 	};
 }
 
+const APPROVAL_ENV_NAMES = ["PATH", "HOME", "PATHEXT", "CDPATH", "BASH_ENV", "ENV"] as const;
+
+/** Shell launch values shared by approval and the native command-resolution view. */
+export function shellApprovalEnv(env: ShellConfig["env"]): Record<string, string> {
+	const baseline: Record<string, string> = { HOME: env.HOME ?? process.env.HOME ?? os.homedir() };
+	const searchPath = env.PATH ?? process.env.PATH;
+	if (searchPath !== undefined) baseline.PATH = searchPath;
+	const extensions = env.PATHEXT ?? process.env.PATHEXT;
+	if (extensions !== undefined) baseline.PATHEXT = extensions;
+	return baseline;
+}
+
 export interface DirenvPreflightOptions {
 	/** Caller-supplied env overlay; these values win over direnv-provided ones. */
 	callerEnv?: Record<string, string>;
@@ -286,6 +304,8 @@ export interface DirenvPreflightOptions {
 	 *  matching `executeBash`'s ordering. Backends that apply their own shell
 	 *  wrapping (ACP `wrapShellLineForClientTerminal`) omit this. */
 	commandPrefix?: string | undefined;
+	/** Do not unset approval's fixed variables in the generated shell prelude. */
+	approvedResolution?: boolean;
 }
 
 /**
@@ -326,7 +346,10 @@ export async function applyDirenvPreflight(
 	// real `unset` for those — unless the caller re-supplied the same var
 	// explicitly, in which case the caller wins.
 	const direnvUnsets = direnvDiff.unset.filter(
-		name => !(opts.callerEnv && Object.hasOwn(opts.callerEnv, name)) && SAFE_ENV_NAME.test(name),
+		name =>
+			!(opts.approvedResolution && APPROVAL_ENV_NAMES.some(key => key === name)) &&
+			!(opts.callerEnv && Object.hasOwn(opts.callerEnv, name)) &&
+			SAFE_ENV_NAME.test(name),
 	);
 	const unsetPrefix = direnvUnsets.length > 0 ? `unset -v ${direnvUnsets.join(" ")}; ` : "";
 	return { command: `${unsetPrefix}${withPrefix(command)}`, env: mergedEnv };
@@ -793,7 +816,7 @@ async function executeUserShellPty(run: {
 
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
 	const settings = await Settings.init();
-	const baseShellConfig = settings.getShellConfig();
+	const baseShellConfig = options?.approvedShellConfig ?? settings.getShellConfig();
 	const shellConfig =
 		options?.useUserShell === true ? resolveUserShellConfig(settings, baseShellConfig) : baseShellConfig;
 	const { shell, args, env: shellEnv, prefix } = shellConfig;
@@ -834,7 +857,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
 			callerTimeoutMs: options?.timeout,
 			direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
-			commandPrefix: prefix,
+			commandPrefix: options?.approvedResolution === undefined ? prefix : undefined,
+			approvedResolution: options?.approvedResolution !== undefined,
 		}),
 	]);
 	const commandEnv = buildNonInteractiveEnv(preflight.env, { inheritLocale: options?.useUserShell === true });
@@ -1073,26 +1097,25 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;
-		const runPromise = executionShell.run(
-			{
-				command: finalCommand,
-				cwd: commandCwd,
-				env: runEnv,
-				timeoutMs: nativeTimeoutMs,
-				deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
-				signal: runAbortController.signal,
-				filesystem: options?.filesystem,
-				speech: options?.speech,
-				commands: options?.commands,
-				streams: options?.streams,
-				trace: runTrace,
-			},
-			(err, chunk) => {
-				if (!err) {
-					enqueueChunk(chunk);
-				}
-			},
-		);
+		const runOptions = {
+			command: finalCommand,
+			cwd: commandCwd,
+			env: runEnv,
+			timeoutMs: nativeTimeoutMs,
+			deadline: nativeTimeoutMs === undefined ? undefined : options?.deadline,
+			signal: runAbortController.signal,
+			filesystem: options?.filesystem,
+			speech: options?.speech,
+			commands: options?.commands,
+			streams: options?.streams,
+			trace: runTrace,
+		};
+		const onNativeChunk = (err: Error | null, chunk: string) => {
+			if (!err) enqueueChunk(chunk);
+		};
+		const runPromise = options?.approvedResolution
+			? executionShell.runApproved(runOptions, options.approvedResolution, onNativeChunk)
+			: executionShell.run(runOptions, onNativeChunk);
 		options?.onStart?.(() => executionShell.pids());
 
 		const winner = await Promise.race<
