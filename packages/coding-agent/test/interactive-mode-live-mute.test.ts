@@ -47,7 +47,7 @@ describe("Space in an active /live call", () => {
 		expect(LiveSessionController.prototype.toggleMute).toHaveBeenCalledTimes(1);
 	});
 
-	function showDirectDialog(label: string) {
+	function showDirectDialog(label: string, placement?: "cover") {
 		const space = vi.fn();
 		const handle = h.mode.showEditorAreaDialog(
 			() =>
@@ -61,12 +61,12 @@ describe("Space in an active /live call", () => {
 						},
 					}),
 				}),
-			{ focus: root => root.children()[0]! },
+			{ placement, focus: root => root.children()[0]! },
 		);
 		return { handle, space };
 	}
 
-	it.each(["single", "nested", "out of order"] as const)(
+	it.each(["single", "nested", "out of order", "replacement"] as const)(
 		"returns Space to the pending approval after direct dialogs close (%s)",
 		async order => {
 			await h.mode.handleLiveCommand();
@@ -76,17 +76,25 @@ describe("Space in an active /live call", () => {
 			if (order === "single") {
 				first.handle.close();
 			} else {
-				const second = showDirectDialog("Second dialog");
-				if (order === "nested") {
-					second.handle.close();
-					await pressSpace();
-					expect(first.space).toHaveBeenCalledTimes(1);
-					first.handle.close();
-				} else {
+				const second = showDirectDialog("Second dialog", "cover");
+				if (order === "out of order") {
 					first.handle.close();
 					await pressSpace();
 					expect(second.space).toHaveBeenCalledTimes(1);
 					second.handle.close();
+				} else {
+					if (order === "replacement") {
+						const replacement = showDirectDialog("Replacement dialog");
+						await pressSpace();
+						expect(replacement.space).toHaveBeenCalledTimes(1);
+						replacement.handle.close();
+						expect(second.space).not.toHaveBeenCalled();
+					} else {
+						second.handle.close();
+					}
+					await pressSpace();
+					expect(first.space).toHaveBeenCalledTimes(1);
+					first.handle.close();
 				}
 			}
 			await h.term.waitFor(screen => screen.some(row => row.includes(approvalPrompt.compact)));

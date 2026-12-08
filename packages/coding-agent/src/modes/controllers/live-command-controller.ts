@@ -253,7 +253,7 @@ export class LiveCommandController {
 					onToggleMute: () => this.#session?.toggleMute(),
 					stopKeys,
 				}),
-			{ fallback: true },
+			{ placement: "fallback" },
 		);
 		this.#resumeVocalizer = vocalizer.suspend();
 		let frame = 0;

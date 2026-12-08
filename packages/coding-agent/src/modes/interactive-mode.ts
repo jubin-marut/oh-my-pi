@@ -287,6 +287,7 @@ import type {
 	CompactionQueuedMessage,
 	ComposerOwner,
 	CwdChangeOptions,
+	EditorAreaDialogOptions,
 	InteractiveModeContext,
 	InteractiveModeInitOptions,
 	InteractiveSelectorDialogOptions,
@@ -469,7 +470,6 @@ import {
 	type InputInterceptor,
 	mountNode,
 	type OverlayHandle,
-	type OverlayOptions,
 	type Shell,
 	type TranscriptBlock,
 	within,
@@ -6586,16 +6586,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#editorAreaDialogs.length > 0 || this.#editorAreaFallback !== undefined;
 	}
 
-	/** Mount a dialog in the editor area, suspending the view and focus it covers. */
-	showEditorAreaDialog(
-		factory: () => JSXNode,
-		options?: OverlayOptions & { readonly fallback?: boolean },
-	): OverlayHandle {
-		const fallback = options?.fallback === true;
+	/** Mount a dialog in the editor area and remember the visible surface it displaces. */
+	showEditorAreaDialog(factory: () => JSXNode, options?: EditorAreaDialogOptions): OverlayHandle {
+		const placement = options?.placement ?? "replace";
+		const fallback = placement === "fallback";
+		const dialogs = this.#editorAreaDialogs;
 		if (fallback) this.#editorAreaFallback?.close();
+		else if (placement === "replace") dialogs.at(-1)?.close();
 		const view = mountNode(factory, "An editor-area dialog");
 		const shell = this.shell;
-		const dialogs = this.#editorAreaDialogs;
 		const focus = options?.focus ?? true;
 		let closed = false;
 		const handle: (typeof dialogs)[number] = {

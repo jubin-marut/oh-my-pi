@@ -152,6 +152,11 @@ export interface ComposerOwner {
 	owns(): boolean;
 }
 
+export interface EditorAreaDialogOptions extends OverlayOptions {
+	/** Replace the top dialog (default), cover it temporarily, or sit beneath all dialogs. */
+	readonly placement?: "replace" | "cover" | "fallback";
+}
+
 /**
  * The dock's live models, one per HUD. The interactive mode mounts each model's view in its
  * dock slot once at startup; controllers only set the models' signals and callbacks (no slot
@@ -508,14 +513,10 @@ export interface InteractiveModeContext {
 	/** The terminal's busy indicator (OSC 9;4 progress) on or off. */
 	setTerminalProgress(busy: boolean): void;
 	/**
-	 * Mount `factory` in the composer's place; focus moves into it unless `options.focus` is false.
-	 * Closing it returns to the prior surface and restores its focus if still visible.
-	 * A `fallback` stays beneath the dialogs and takes the composer's place when they close.
+	 * Mount `factory` in the composer's place, replacing the top dialog unless asked to cover it.
+	 * On close, restore the previous visible focus. A `fallback` sits beneath ordinary dialogs.
 	 */
-	showEditorAreaDialog(
-		factory: () => JSXNode,
-		options?: OverlayOptions & { readonly fallback?: boolean },
-	): OverlayHandle;
+	showEditorAreaDialog(factory: () => JSXNode, options?: EditorAreaDialogOptions): OverlayHandle;
 	/** Whether a dialog holds the composer's place. */
 	editorAreaDialogOpen(): boolean;
 	/** Show a pin change already written to the pins file; supersedes any in-flight pins-file reload. */
