@@ -6,6 +6,7 @@
 
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter.
 - Bash allow rules for `rm`, `rmdir`, and `unlink` now require approval for any path that is not individually allowed or cannot be determined before execution.
+- Bash can approve cleanup of registered, unlocked review worktrees and deletion of numeric local PR refs with `--no-deref`. Forced removal still prompts for local changes, untracked or ignored files, or a Git operation in progress.
 
 ## [19.4.2] - 2026-12-03
 

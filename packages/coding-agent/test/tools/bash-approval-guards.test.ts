@@ -1,5 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -447,6 +448,140 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			} finally {
 				fs.rmSync(wtDir, { recursive: true, force: true });
 			}
+		});
+	});
+
+	it("only auto-approves registered, unlocked review worktrees addressed by an exact remove command", () => {
+		withGitRepo((cwd, git) => {
+			const review = fs.mkdtempSync("/tmp/review-omp-");
+			const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "omp-outside-review-"));
+			const alias = `${review}-alias`;
+			const missing = `${review}-unregistered`;
+			const bash = createBashTool({
+				"bash.patterns": [
+					{ match: "git -C * worktree remove *..*", approval: "prompt" },
+					{ match: "git -C * worktree remove *--force*", approval: "prompt" },
+				],
+			}, { cwd });
+			const policy = (args: string) =>
+				resolveApproval(bash, { command: `git -C ${cwd} worktree remove ${args}` }, "yolo").policy;
+			try {
+				git(["worktree", "add", "--detach", review]);
+				git(["worktree", "add", "--detach", elsewhere]);
+				fs.symlinkSync(elsewhere, alias);
+				fs.mkdirSync(missing);
+				expect(policy(`--force ${review}`)).toBe("allow");
+				expect(policy(review)).toBe("allow");
+				expect(policy(`--force ${alias}`)).toBe("prompt");
+				expect(policy(`--force --force ${review}`)).toBe("prompt");
+				expect(policy(`${review} --force`)).toBe("prompt");
+				expect(policy(missing)).toBe("prompt");
+				expect(policy(`--force /tmp/../tmp/${path.basename(review)}`)).toBe("prompt");
+				git(["worktree", "lock", "--reason", "still in use", review]);
+				expect(policy(`--force ${review}`)).toBe("prompt");
+				expect(policy(review)).toBe("prompt");
+			} finally {
+				for (const target of [review, alias, missing, elsewhere]) fs.rmSync(target, { recursive: true, force: true });
+			}
+		});
+	});
+
+	it("prompts when -C is inside a review worktree retaining the only detached commit", () => {
+		withGitRepo((cwd, git) => {
+			const review = fs.mkdtempSync("/tmp/review-omp-");
+			try {
+				git(["worktree", "add", "--detach", review]);
+				const subdir = path.join(review, "subdir");
+				fs.mkdirSync(subdir);
+				const bash = createBashTool({}, { cwd });
+				const command = `git -C ${subdir} worktree remove ${review}`;
+				expect(resolveApproval(bash, { command }, "yolo").policy).toBe("allow");
+				git(["-C", review, "commit", "--allow-empty", "--no-gpg-sign", "-m", "detached-only"]);
+				expect(resolveApproval(bash, { command }, "yolo").policy).toBe("prompt");
+			} finally {
+				fs.rmSync(review, { recursive: true, force: true });
+			}
+		});
+	});
+
+	it("only approves forced review worktree removal when clean and not in an operation", () => {
+		withGitRepo((cwd, git) => {
+			const review = fs.mkdtempSync("/tmp/review-omp-");
+			try {
+				git(["worktree", "add", "--detach", review]);
+				git(["config", "status.showUntrackedFiles", "no"]);
+				const bash = createBashTool({}, { cwd });
+				const command = `git -C ${cwd} worktree remove --force ${review}`;
+				const policy = () => resolveApproval(bash, { command }, "yolo").policy;
+				expect(policy()).toBe("allow");
+				const tracked = path.join(review, "file.txt");
+				fs.writeFileSync(tracked, "modified\n");
+				expect(policy()).toBe("prompt");
+				fs.writeFileSync(tracked, "hello\n");
+				const untracked = path.join(review, "untracked.txt");
+				fs.writeFileSync(untracked, "local notes\n");
+				expect(policy()).toBe("prompt");
+				fs.unlinkSync(untracked);
+				const ignored = path.join(review, "ignored.txt");
+				const exclude = path.resolve(cwd, git(["rev-parse", "--git-path", "info/exclude"]));
+				fs.appendFileSync(exclude, "\n/ignored.txt\n");
+				fs.writeFileSync(ignored, "ignored local notes\n");
+				expect(policy()).toBe("prompt");
+				fs.unlinkSync(ignored);
+				expect(policy()).toBe("allow");
+				git(["commit", "--allow-empty", "--no-gpg-sign", "-m", "merge target"]);
+				git(["-C", review, "merge", "--no-ff", "--no-commit", "feature/topic"]);
+				expect(policy()).toBe("prompt");
+			} finally {
+				fs.rmSync(review, { recursive: true, force: true });
+			}
+		});
+	});
+
+	it("prompts for forced removal of an otherwise clean worktree during a bisect", () => {
+		withGitRepo((cwd, git) => {
+			const review = fs.mkdtempSync("/tmp/review-omp-");
+			try {
+				git(["worktree", "add", "--detach", review]);
+				const bash = createBashTool({}, { cwd });
+				const command = `git -C ${cwd} worktree remove --force ${review}`;
+				const policy = () => resolveApproval(bash, { command }, "yolo").policy;
+				expect(policy()).toBe("allow");
+				git(["-C", review, "bisect", "start"]);
+				expect(policy()).toBe("prompt");
+			} finally {
+				fs.rmSync(review, { recursive: true, force: true });
+			}
+		});
+	});
+
+	it("only auto-approves local decimal PR-ref deletions that cannot dereference a symbolic ref", () => {
+		withGitRepo(cwd => {
+			const bash = createBashTool(
+				{ "bash.patterns": [{ match: "git -C * update-ref *", approval: "prompt" }] },
+				{ cwd },
+			);
+			const policy = (args: string) =>
+				resolveApproval(bash, { command: `git -C ${cwd} update-ref ${args}` }, "yolo").policy;
+			expect(policy("--no-deref -d refs/remotes/pr/140")).toBe("allow");
+			for (const ref of ["refs/remotes/pr/abc", "refs/remotes/pr/1/2", "refs/remotes/pr/../x", "refs/heads/main"]) {
+				expect(policy(`--no-deref -d ${ref}`)).toBe("prompt");
+			}
+			expect(policy("-d refs/remotes/pr/140")).toBe("prompt");
+			expect(policy("--no-deref -d refs/remotes/pr/140 HEAD")).toBe("prompt");
+		});
+	});
+
+	it("only exempts ordinary prune flags from a generic worktree prune prompt", () => {
+		withGitRepo(cwd => {
+			const bash = createBashTool({
+				"bash.patterns": [{ match: "git -C * worktree prune*", approval: "prompt" }],
+			}, { cwd });
+			const policy = (options: string) =>
+				resolveApproval(bash, { command: `git -C ${cwd} worktree prune${options}` }, "yolo").policy;
+			expect(policy("")).toBe("allow");
+			expect(policy(" -v --dry-run")).toBe("allow");
+			expect(policy(" --expire now")).toBe("prompt");
 		});
 	});
 
