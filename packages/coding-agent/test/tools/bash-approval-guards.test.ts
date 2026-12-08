@@ -522,9 +522,32 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				fs.writeFileSync(untracked, "local notes\n");
 				expect(policy()).toBe("prompt");
 				fs.unlinkSync(untracked);
+				const ignored = path.join(review, "ignored.txt");
+				const exclude = path.resolve(cwd, git(["rev-parse", "--git-path", "info/exclude"]));
+				fs.appendFileSync(exclude, "\n/ignored.txt\n");
+				fs.writeFileSync(ignored, "ignored local notes\n");
+				expect(policy()).toBe("prompt");
+				fs.unlinkSync(ignored);
 				expect(policy()).toBe("allow");
 				git(["commit", "--allow-empty", "--no-gpg-sign", "-m", "merge target"]);
 				git(["-C", review, "merge", "--no-ff", "--no-commit", "feature/topic"]);
+				expect(policy()).toBe("prompt");
+			} finally {
+				fs.rmSync(review, { recursive: true, force: true });
+			}
+		});
+	});
+
+	it("prompts for forced removal of an otherwise clean worktree during a bisect", () => {
+		withGitRepo((cwd, git) => {
+			const review = fs.mkdtempSync("/tmp/review-omp-");
+			try {
+				git(["worktree", "add", "--detach", review]);
+				const bash = createBashTool({}, { cwd });
+				const command = `git -C ${cwd} worktree remove --force ${review}`;
+				const policy = () => resolveApproval(bash, { command }, "yolo").policy;
+				expect(policy()).toBe("allow");
+				git(["-C", review, "bisect", "start"]);
 				expect(policy()).toBe("prompt");
 			} finally {
 				fs.rmSync(review, { recursive: true, force: true });

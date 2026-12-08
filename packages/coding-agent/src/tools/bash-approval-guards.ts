@@ -562,6 +562,8 @@ const IN_PROGRESS_WORKTREE_PATHS = [
 	"MERGE_HEAD",
 	"CHERRY_PICK_HEAD",
 	"REVERT_HEAD",
+	"BISECT_START",
+	"BISECT_LOG",
 	"rebase-apply",
 	"rebase-merge",
 	"sequencer",
@@ -571,7 +573,7 @@ function isCleanReviewWorktree(git: GitApprovalCommand, target: string): boolean
 	const worktree = { ...git, directory: target };
 	const status = approvalGitOutput(
 		worktree,
-		["status", "--porcelain", "--ignored=no", "--untracked-files=all", "--ignore-submodules=none"],
+		["status", "--porcelain", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none"],
 		true,
 	);
 	if (status !== "") return false;
