@@ -184,7 +184,7 @@ impl Extra {
 				config: turn.config.clone(),
 			};
 			invocation.commands =
-				Some(Box::new(Runner { requests, waker: turn.waker.clone(), lookup, signalled: 0 }));
+				Some(Box::new(Runner { requests, waker: turn.waker.clone(), lookup, signalled: 0, approved: api.approved_path().is_some() }));
 			let done = crate::extras::spawn(&runtime, invocation);
 			let env_names = call
 				.env
@@ -486,6 +486,7 @@ struct Runner {
 	lookup:    Lookup,
 	/// The id of the last command the utility may signal.
 	signalled: u64,
+	approved: bool,
 }
 
 impl CommandRunner for Runner {
@@ -493,6 +494,11 @@ impl CommandRunner for Runner {
 		&mut self,
 		mut command: ShellCommand,
 	) -> Pin<Box<dyn Future<Output = io::Result<CommandStatus>> + Send + 'static>> {
+		// `env -0` can inspect the environment, but utility child execution
+		// has no certificate and requires explicit approval of its launch.
+		if self.approved {
+			return Box::pin(async { Err(io::Error::new(io::ErrorKind::PermissionDenied, "utility child launch requires separate approval")) });
+		}
 		let signals = command.take_signals().map(|signals| {
 			self.signalled += 1;
 			(signals, self.signalled, self.requests.clone(), self.waker.clone())

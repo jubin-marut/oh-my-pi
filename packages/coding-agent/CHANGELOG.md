@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Bash approval rules now use the same command resolution as execution; earlier functions, aliases, and `PATH` or `HOME` changes no longer affect automatically approved commands.
 - Bash commands require approval before piping into a stage that cannot be proven safe; trusted read-only filters still work without an extra prompt.
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.
 - Proven-safe Git feature pushes no longer prompt just because tests or repository scripts run first in the same worktree.

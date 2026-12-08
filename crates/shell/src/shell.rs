@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 pub use crate::git::GIT_REPO_LOCATION_ENV_VARS;
 use crate::{
 	bash::{
-		PipeMirror, PipeTap, TapSite,
+		PipeMirror, PipeTap, TapSite, child_shell_startup_var,
 		trace::{RunTrace, SegmentSource, viz::model::NodeKey},
 	},
 	cancel::{AbortReason, AbortToken, CancelToken},
@@ -40,8 +40,8 @@ use crate::{
 	mounts::Mounts,
 	output_decode::CaptureDecoder,
 	session::{
-		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session, SessionConfig,
-		SessionError,
+		ApprovedResolution, Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session,
+		SessionConfig, SessionError,
 	},
 	taps::PipeTaps,
 	vfs::VfsFs,
@@ -213,6 +213,7 @@ struct ShellRunConfig {
 	/// The run's session commands; they end when the run's config is
 	/// dropped.
 	commands:   Option<RunLease>,
+	approved_resolution: Option<ApprovedResolution>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -238,6 +239,8 @@ pub struct ShellRunOptions {
 	/// shell functions, aliases and `PATH`; ended with the run, so a
 	/// background job that outlives it cannot reach the handler.
 	pub commands:   Option<SessionCommands>,
+	/// A host-authorized resolution view for this command.
+	pub approved_resolution: Option<ApprovedResolution>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -439,6 +442,7 @@ impl Shell {
 			trace:      options.trace,
 			speech:     options.speech,
 			commands:   options.commands.as_ref().map(RunLease::new),
+			approved_resolution: options.approved_resolution,
 		};
 		let result = run_shell_session(
 			self.session.clone(),
@@ -537,6 +541,7 @@ pub async fn execute_shell(
 		trace: None,
 		speech: None,
 		commands: None,
+		approved_resolution: None,
 	};
 	run_shell_oneshot(config, run_config, on_chunk, cancel_token).await
 }
@@ -581,6 +586,7 @@ pub async fn execute_shell_streams(
 		trace:      None,
 		speech:     None,
 		commands:   None,
+		approved_resolution: None,
 	};
 	run_shell_oneshot_streams(config, run_config, streams, cancel_token).await
 }
@@ -1225,7 +1231,7 @@ fn is_macos_malloc_stack_logging_var(key: &str) -> bool {
 }
 
 fn should_skip_env_var(key: &str) -> bool {
-	if key.starts_with("BASH_FUNC_") && key.ends_with("%%") {
+	if child_shell_startup_var(key.as_bytes()) {
 		return true;
 	}
 	if is_macos_malloc_stack_logging_var(key) {
@@ -1234,9 +1240,7 @@ fn should_skip_env_var(key: &str) -> bool {
 
 	matches!(
 		key,
-		"BASH_ENV"
-			| "ENV"
-			| "HISTFILE"
+		"HISTFILE"
 			| "HISTTIMEFORMAT"
 			| "HISTCMD"
 			| "PS0"
@@ -1246,7 +1250,6 @@ fn should_skip_env_var(key: &str) -> bool {
 			| "READLINE_LINE"
 			| "READLINE_POINT"
 			| "BASH"
-			| "BASHOPTS"
 			| "BASH_ALIASES"
 			| "BASH_ARGV0"
 			| "BASH_CMDS"
@@ -1254,7 +1257,6 @@ fn should_skip_env_var(key: &str) -> bool {
 			| "BASH_SUBSHELL"
 			| "BASH_VERSINFO"
 			| "BASH_VERSION"
-			| "SHELLOPTS"
 			| "SHLVL"
 			| "SHELL"
 			| "COMP_WORDBREAKS"
@@ -1359,6 +1361,7 @@ impl<'a> CommandScope<'a> {
 				.as_ref()
 				.map(|trace| Arc::clone(trace) as Arc<dyn crate::bash::EventSink>),
 			reset_errexit: self.first_run.swap(false, Ordering::Relaxed),
+			approved_resolution: self.options.approved_resolution.clone(),
 		}
 	}
 }

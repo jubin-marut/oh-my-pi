@@ -30,8 +30,17 @@ const SNAPSHOT_FAILURE_RETRY_MS = 60_000;
 
 function sanitizeSnapshotEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
 	const sanitized = { ...env };
-	delete sanitized.BASH_ENV;
-	delete sanitized.ENV;
+	for (const name in sanitized) {
+		if (
+			name === "BASH_ENV" ||
+			name === "ENV" ||
+			name === "BASHOPTS" ||
+			name === "SHELLOPTS" ||
+			name.startsWith("BASH_FUNC_")
+		) {
+			delete sanitized[name];
+		}
+	}
 	return sanitized;
 }
 

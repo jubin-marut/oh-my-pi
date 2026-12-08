@@ -279,17 +279,17 @@ fn launch(
 		.map_or_else(|| cx.host.user().home, |h| BString::from(h.as_bytes()));
 	let mut startup = Vec::new();
 	let mut notes = Vec::new();
-	// A program's shell sets up no user completion or history: an
-	// interactive nested shell skips its rc files
-	// ([`crate::bash::Profile::Tool`]).
-	let rc = match super::is_tool(cx.store, vp) {
-		Ok(tool) => !tool,
+	// Tool shells never source startup files in nested shells. An explicit
+	// `source` in the script is still a normal, separately approved command.
+	let files = match super::is_tool(cx.store, vp) {
+		Ok(true) => Ok(Vec::new()),
+		Ok(false) => args.startup_files(pairs, &home, args.interactive),
 		Err(err) => {
 			k.fail(err);
 			return Some(Flow::Discard(1));
 		},
 	};
-	match args.startup_files_with(pairs, &home, args.interactive, rc) {
+	match files {
 		Ok(files) => {
 			for candidates in files {
 				for path in candidates {
@@ -524,7 +524,11 @@ fn fresh_shell(
 	image.put(Key::Misc(MiscKey::Positional), Record::Words(args.args.clone()));
 	// The environment, as `Shell::create` imports it.
 	let mut foreign = Vec::new();
+	let tool = super::is_tool(cx.store, vp)?;
 	for (name, value) in env {
+		if tool && super::child_shell_startup_var(name) {
+			continue;
+		}
 		if let Some(func) = name
 			.strip_prefix(b"BASH_FUNC_")
 			.and_then(|n| n.strip_suffix(b"%%"))
@@ -587,6 +591,7 @@ fn fresh_shell(
 	child.rlimits.clone_from(&vp.rlimits);
 	child.lineage = vp.lineage;
 	child.source_snapshot.clone_from(&vp.source_snapshot);
+	child.program_bindings.clone_from(&vp.program_bindings);
 	// A new shell's options, then the invocation's.
 	state::reset_options(&mut k.root, cx.store, &mut child);
 	for opt in [OptId::LoginShell, OptId::RestrictedShell] {

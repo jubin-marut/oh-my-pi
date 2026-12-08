@@ -4,10 +4,10 @@
 use alloc::{string::String, vec::Vec};
 
 use crate::bash::{
-	decode_zsh_dollar_quote,
+	IntrinsicId, ModeId, decode_zsh_dollar_quote,
 	syntax::{
-		AndOrOp, Assign, AssignValue, Command, CommandKind, Features, List, ListItem, Param, ParamOp,
-		Part, Pipeline, Program, Redir, RedirFd, RedirTarget, Sep, Simple, Span, Word, WordPart,
+		AndOrOp, Assign, AssignValue, Command, CommandKind, Features, List, ListItem, Param, ParamName,
+		ParamOp, Part, Pipeline, Program, Redir, RedirFd, RedirTarget, Sep, Simple, Span, Word, WordPart,
 		ansi_decode_all, parse_all, tree::Seq, zsh::tok,
 	},
 };
@@ -43,6 +43,8 @@ pub struct ApprovalSimpleCommand {
 	/// True when `expansion_free` and every word/assignment is strictly literal
 	/// (no globs, tildes, ANSI-C control chars, or `typeset`).
 	pub strictly_literal:     bool,
+	/// Literal one-shot PATH, if a single non-appending scalar assignment specifies it.
+	pub literal_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +72,11 @@ pub struct BashApprovalAnalysis {
 	/// True when nested substitution scanning hit its depth limit or an unparsed
 	/// body; callers must merge fallback segments.
 	pub restriction_incomplete: bool,
+	/// The script defines a function/alias, changes command lookup variables,
+	/// or sources another script whose effects are not in this AST.
+	pub resolution_state_change: bool,
+	/// All simple commands, including those nested inside substitutions.
+	pub invocations: Vec<ApprovalSimpleCommand>,
 }
 
 struct DecodedWord {
@@ -91,6 +98,13 @@ const fn dialect_features(dialect: ApprovalDialect) -> Features {
 				| Features::ZSH_INTERACTIVE_COMMENTS.bits(),
 		),
 	}
+}
+
+/// Classify shell intrinsics with the same builtin table as native dispatch.
+#[must_use]
+pub fn is_approval_intrinsic(name: &str, dialect: ApprovalDialect) -> bool {
+	let mode = if dialect_features(dialect).contains(Features::ZSH) { ModeId::Zsh } else { ModeId::Bash };
+	IntrinsicId::lookup(name.as_bytes(), mode).is_some_and(|id| id != IntrinsicId::Strmatch)
 }
 
 const fn is_control_byte(b: u8) -> bool {
@@ -174,6 +188,9 @@ impl WordDecoder {
 			dec.expansion_free = false;
 			dec.strictly_literal = false;
 		}
+		// A lone bracket cannot form a glob class; in particular the shell
+		// builtin `[` has an ordinary literal command word.
+		let bracket = dec.expansion_free && !dec.has_nul && matches!(dec.out.as_slice(), b"[" | b"]");
 		let text = if dec.expansion_free || dec.has_nul {
 			String::from_utf8_lossy(&dec.out).into_owned()
 		} else {
@@ -183,9 +200,9 @@ impl WordDecoder {
 		DecodedWord {
 			text,
 			expansion_free: dec.expansion_free,
-			strictly_literal: dec.strictly_literal,
+			strictly_literal: dec.strictly_literal || bracket,
 			has_unquoted_cr: dec.has_unquoted_cr,
-			has_unquoted_glob: dec.has_unquoted_glob,
+			has_unquoted_glob: dec.has_unquoted_glob && !bracket,
 		}
 	}
 
@@ -467,11 +484,22 @@ fn analyze_simple_parts(
 	let mut raw_words = Vec::with_capacity(leading.len() + ordered.len());
 	let mut assign_names = Vec::with_capacity(leading.len());
 	let mut assigns_expansion_free = true;
+	let mut literal_path = None;
+	let mut saw_path = false;
 	let mut assigns_strictly_literal = true;
 	for assign in leading {
 		assign_names.push(String::from_utf8_lossy(assign.name()).into_owned());
 		raw_words.push(span_text(src, assign.span()).into());
 		let d = decode_assign_word(assign, src);
+		if assign.name() == b"PATH" {
+			literal_path = if !saw_path && d.expansion_free && d.strictly_literal && !d.has_unquoted_cr
+				&& !assign.append() && assign.index().is_none() {
+				Some(String::from(d.text.strip_prefix("PATH=").unwrap_or_default()))
+			} else {
+				None
+			};
+			saw_path = true;
+		}
 		if !d.expansion_free || d.has_unquoted_cr {
 			assigns_expansion_free = false;
 		}
@@ -539,6 +567,7 @@ fn analyze_simple_parts(
 		unknown_word_indices,
 		glob_word_indices,
 		expansion_free,
+		literal_path,
 		strictly_literal,
 	}
 }
@@ -643,15 +672,126 @@ fn analyze_and_clause(
 	}
 }
 
+fn resolution_variable(name: &[u8]) -> bool {
+	matches!(
+		name,
+		b"PATH" | b"path" | b"HOME" | b"CDPATH" | b"cdpath" | b"PATHEXT" | b"BASH_ENV" | b"ENV"
+			| b"BASH_ALIASES" | b"BASH_CMDS"
+	) || name.starts_with(b"BASH_FUNC_")
+}
+
+// A dynamic RHS is still one assignment operand. Its bytes cannot select
+// another variable when the assignment name is literal.
+fn has_literal_assignment_name(word: &str) -> bool {
+	let Some((name, _)) = word.strip_prefix('"').unwrap_or(word).split_once('=') else {
+		return false;
+	};
+	let mut bytes = name.strip_suffix('+').unwrap_or(name).bytes();
+	bytes.next().is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+		&& bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+fn resolution_operand(operand: &str) -> bool {
+	let name = operand
+		.strip_prefix('"')
+		.unwrap_or(operand)
+		.split(['=', '+', '['])
+		.next()
+		.unwrap_or_default();
+	resolution_variable(name.as_bytes())
+}
+
+fn resolution_destination(operand: &str) -> bool {
+	resolution_operand(operand) || operand.split('=').next().is_some_and(|name| name.contains('['))
+}
+
+// Variable reads can recursively evaluate arithmetic. Only constant
+// expressions can be proven not to write resolution state.
+fn arithmetic_may_write(text: &[u8]) -> bool {
+	text.iter().any(|ch| !matches!(ch, b'0'..=b'9' | b' ' | b'\t' | b'\n' | b'\r' |
+		b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|' | b'!' | b'~' |
+		b'<' | b'>' | b'=' | b'?' | b':' | b'(' | b')' | b','))
+}
+
+fn changes_shell_options(words: &[String]) -> bool {
+	let mut options = words.iter();
+	while let Some(arg) = options.next() {
+		let Some(flags) = arg.strip_prefix(['-', '+']) else { break };
+		if flags.is_empty() || flags == "-" { break; }
+		if flags.contains('p') { return true; }
+		if flags.contains('o') && options.next().is_some_and(|name| name != "pipefail") { return true; }
+	}
+	false
+}
+
+fn changes_resolution_state(words: &[String], dynamic_operand: bool) -> bool {
+	let mut args = words;
+	while let Some((name, rest)) = args.split_first() {
+		args = match name.as_str() {
+			"command" => {
+				let mut rest = rest;
+				while let Some((flag, next)) = rest.split_first() {
+					match flag.as_str() {
+						"-p" => rest = next,
+						"--" => {
+							rest = next;
+							break;
+						},
+						other if other.starts_with('-') => return false,
+						_ => break,
+					}
+				}
+				rest
+			},
+			"builtin" if rest.first().is_some_and(|arg| arg == "--") => &rest[1..],
+			"builtin" => rest,
+			"source" | "." | "eval" => return !rest.is_empty(),
+			"alias" => return dynamic_operand || rest.iter().any(|arg| arg.contains('=')),
+			"unalias" | "unfunction" | "unhash" | "enable" | "disable" | "autoload" | "zmodload"
+			| "emulate" | "fc" | "r" => return !rest.is_empty(),
+			"hash" => return dynamic_operand || (!rest.is_empty() && rest != ["-l"]),
+			"trap" => return dynamic_operand || rest.first().is_some_and(|arg| arg != "-p" && arg != "-l"),
+			"shopt" => return dynamic_operand || rest.iter().any(|arg| arg.starts_with('-') && arg != "-p" && arg != "-q"),
+			"setopt" | "unsetopt" => return !rest.is_empty(),
+			"let" => return dynamic_operand || rest.iter().any(|arg| arithmetic_may_write(arg.as_bytes())),
+			"printf" | "print" => {
+				// Ordinary format/data operands do not select a destination.
+				let Some(first) = rest.first() else { return false };
+				return if first == "-v" {
+					dynamic_operand || rest.get(1).is_some_and(|dest| resolution_destination(dest))
+				} else {
+					!first.starts_with("--") && first.starts_with("-v") && first.len() > 2
+				};
+			},
+			"getopts" => return dynamic_operand || rest.get(1).is_some_and(|dest| resolution_destination(dest)),
+			"read" | "readarray" | "mapfile" | "getln" | "vared" | "zparseopts" | "zregexparse" | "sysread" => {
+				return dynamic_operand || rest.iter().any(|arg| resolution_destination(arg) ||
+					arg.strip_prefix("-a").is_some_and(resolution_destination));
+			},
+			"export" | "declare" | "typeset" | "local" | "readonly" | "unset" | "integer" | "float" | "private" => {
+				return dynamic_operand
+					|| rest.iter().any(|arg| resolution_destination(arg))
+					|| rest.iter().take_while(|arg| arg.starts_with('-') || arg.starts_with('+'))
+						.any(|flag| flag.bytes().skip(1).any(|c| c == b'n' || c == b'f' && matches!(name.as_str(), "unset" | "export")));
+			},
+			"set" => return dynamic_operand || changes_shell_options(rest),
+			_ => return false,
+		};
+	}
+	false
+}
+
 struct SegmentCollector {
 	features:   Features,
 	out:        Vec<String>,
 	incomplete: bool,
+	resolution_state_change: bool,
+	invocations: Vec<ApprovalSimpleCommand>,
 }
 
 impl SegmentCollector {
 	const fn new(features: Features) -> Self {
-		Self { features, out: Vec::new(), incomplete: false }
+		Self { features, out: Vec::new(), incomplete: false, resolution_state_change: false, invocations: Vec::new() }
 	}
 
 	fn collect_program(&mut self, program: &Program, src: &str, depth: usize) {
@@ -677,7 +817,15 @@ impl SegmentCollector {
 	fn collect_command(&mut self, cmd: Command<'_>, src: &str, depth: usize) {
 		match cmd.kind() {
 			CommandKind::Simple(simple) => {
+				let invocation = analyze_simple_parts(cmd.span(), simple, src);
+				let dynamic_command = invocation.unknown_word_indices.first() == Some(&0);
+				if !invocation.argv.is_empty() {
+					self.invocations.push(invocation);
+				}
 				let (leading, ordered) = partition_simple_args(simple);
+				if ordered.is_empty() && leading.iter().any(|assign| resolution_variable(assign.name())) {
+					self.resolution_state_change = true;
+				}
 				let mut raw_assigns = Vec::new();
 				let mut decoded_assigns = Vec::new();
 				for assign in leading {
@@ -692,10 +840,14 @@ impl SegmentCollector {
 					self.collect_assign_nested(assign, src, depth);
 				}
 				let mut word_tokens = Vec::new();
+				let mut dynamic_operand = false;
 				for item in ordered {
 					match item {
 						SimpleArg::Word(word) => {
 							let d = WordDecoder::decode(word, src, false);
+							dynamic_operand |= !word_tokens.is_empty()
+								&& !d.expansion_free
+								&& !has_literal_assignment_name(&d.text);
 							if !d.text.is_empty() {
 								word_tokens.push(d.text);
 							}
@@ -709,6 +861,13 @@ impl SegmentCollector {
 							self.collect_assign_nested(assign, src, depth);
 						},
 					}
+				}
+				if !self.resolution_state_change {
+					self.resolution_state_change = dynamic_command || changes_resolution_state(&word_tokens, dynamic_operand)
+						|| (decoded_assigns.iter().any(|operand| resolution_operand(operand))
+							&& word_tokens.first().is_some_and(|name| matches!(name.as_str(),
+								":" | "break" | "continue" | "exec" | "exit" | "export" | "readonly" | "return"
+								| "set" | "shift" | "trap" | "unset")));
 				}
 				if !cmd.redirs().is_empty() {
 					let raw_cmd = span_text(src, cmd.span()).trim();
@@ -759,6 +918,8 @@ impl SegmentCollector {
 				self.collect_list(while_cmd.body(), src, depth);
 			},
 			CommandKind::For(for_cmd) => {
+				self.resolution_state_change |= resolution_variable(for_cmd.var())
+					|| for_cmd.extra_vars().any(resolution_variable);
 				if let Some(words) = for_cmd.words() {
 					for word in words {
 						self.collect_word_nested(word, src, depth);
@@ -773,6 +934,7 @@ impl SegmentCollector {
 				self.collect_list(arith_for.body(), src, depth);
 			},
 			CommandKind::Select(sel) => {
+				self.resolution_state_change |= resolution_variable(sel.var());
 				if let Some(words) = sel.words() {
 					for word in words {
 						self.collect_word_nested(word, src, depth);
@@ -789,7 +951,10 @@ impl SegmentCollector {
 					self.collect_list(arm.body(), src, depth);
 				}
 			},
-			CommandKind::FuncDef(func) => self.collect_command(func.body(), src, depth),
+			CommandKind::FuncDef(func) => {
+				self.resolution_state_change = true;
+				self.collect_command(func.body(), src, depth);
+			},
 			CommandKind::Coproc(coproc) => self.collect_command(coproc.body(), src, depth),
 			CommandKind::Repeat(repeat) => {
 				self.collect_word_nested(repeat.count(), src, depth);
@@ -815,6 +980,7 @@ impl SegmentCollector {
 	}
 
 	fn collect_arith_bytes(&mut self, bytes: &[u8], depth: usize) {
+		self.resolution_state_change |= arithmetic_may_write(bytes);
 		if self.features.contains(Features::ZSH) {
 			let mut buf = bytes.to_vec();
 			tok::untokenize(&mut buf);
@@ -835,6 +1001,7 @@ impl SegmentCollector {
 
 	fn collect_assign_nested(&mut self, assign: Assign<'_>, src: &str, depth: usize) {
 		if let Some(idx) = assign.index() {
+			self.resolution_state_change = true;
 			self.collect_word_nested(idx, src, depth);
 		} else if let Ok(name) = core::str::from_utf8(assign.name())
 			&& (name.contains("$(") || name.contains('`'))
@@ -877,7 +1044,13 @@ impl SegmentCollector {
 		use crate::bash::syntax::Cond;
 		match cond.get() {
 			Cond::Unary { arg, .. } | Cond::Word(arg) => self.collect_word_nested(arg, src, depth),
-			Cond::Binary { lhs, rhs, .. } => {
+			Cond::Binary { op, lhs, rhs } => {
+				if matches!(op, b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge") {
+					self.resolution_state_change |= [lhs, rhs].iter().any(|word| {
+						let decoded = WordDecoder::decode(*word, src, false);
+						!decoded.expansion_free || arithmetic_may_write(decoded.text.as_bytes())
+					});
+				}
 				self.collect_word_nested(lhs, src, depth);
 				self.collect_word_nested(rhs, src, depth);
 			},
@@ -920,12 +1093,16 @@ impl SegmentCollector {
 				Part::Zsh(bytes) if zsh_has_nested_sub(bytes) => {
 					self.collect_nested_subs(span_text(src, word_span), depth + 1, false);
 				},
+				Part::BadComsub(_) => self.incomplete = true,
 				_ => {},
 			}
 		}
 	}
 
 	fn collect_param_nested(&mut self, param: Param<'_>, src: &str, depth: usize) {
+		if let (ParamName::Var(name), ParamOp::Assign { .. }) = (param.name(), param.op()) {
+			self.resolution_state_change |= param.indirect() || resolution_variable(name);
+		}
 		for (_, word) in param.words().into_iter().flatten() {
 			self.collect_word_nested(word, src, depth);
 		}
@@ -1192,6 +1369,8 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 			and_chain: None,
 			restriction_segments: Vec::new(),
 			restriction_incomplete: false,
+			resolution_state_change: false,
+			invocations: Vec::new(),
 		};
 	};
 
@@ -1235,6 +1414,8 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 		and_chain,
 		restriction_segments: collector.out,
 		restriction_incomplete: collector.incomplete || chain_incomplete,
+		resolution_state_change: collector.resolution_state_change,
+		invocations: collector.invocations,
 	}
 }
 
@@ -1409,6 +1590,57 @@ mod tests {
 		assert!(s.expansion_free);
 		assert!(s.strictly_literal);
 		assert_eq!(s.argv, ["go", "test", "-coverprofile=cov.out", "-run", "Test(A|B)"]);
+	}
+
+	#[test]
+	fn approval_reports_resolution_changes_without_treating_data_as_code() {
+		for (code, expected) in [
+			("helper() { :; }", true),
+			("if true; then alias ll='ls -l'; fi", true),
+			("echo ready; PATH=/usr/bin", true),
+			("true && export HOME=/tmp", true),
+			("command . ./settings.sh", true),
+			("export BASH_ENV=./settings.sh", true),
+			("printf '%s\\n' \"${HOME:=/tmp}\"", true),
+			("((PATH++))", true),
+			("let 'PATH+=1'", true),
+			("for ((HOME=1; HOME<2; HOME++)); do :; done", true),
+			("printf -v PATH foo", true),
+			("read HOME", true),
+			("getopts h PATH", true),
+			("trap ':' DEBUG", true),
+			("shopt -s expand_aliases", true),
+			("hash -p /bin/false demo_program", true),
+			("unset -f demo_program", true),
+			("unalias demo_alias", true),
+			("printf -v ordinary '%s' HOME", false),
+			("[[ PATH++ -eq 1 ]]", true),
+			("[[ 1 -eq 1 ]]", false),
+			("[ \"$value\" -gt 0 ]", false),
+			("read ordinary", false),
+			("getopts h ordinary", false),
+			("trap -p DEBUG; hash -l; shopt -q expand_aliases", false),
+			("((1+2)); set -euo pipefail", false),
+			("for PATH in /usr/bin; do :; done", true),
+			("PATH=/usr/bin printf '%s\\n' done", false),
+			("HOME=/tmp printf '%s\\n' done", false),
+			("printf '%s\\n' 'source ./settings.sh' 'HOME=/tmp'", false),
+			("command -v source; alias -p; export APP_PORT=8080", false),
+			("export APP_PORT=\"$PORT\"", false),
+		] {
+			let analysis = analyze_approval(code, ApprovalDialect::Bash);
+			assert!(analysis.valid, "{code}");
+			assert_eq!(analysis.resolution_state_change, expected, "{code}");
+		}
+	}
+
+	#[test]
+	fn zsh_approval_reports_resolution_changes() {
+		for code in ["function helper { :; }", "typeset -x HOME=/tmp", "source ./settings.zsh"] {
+			let analysis = analyze_approval(code, ApprovalDialect::Zsh);
+			assert!(analysis.valid, "{code}");
+			assert!(analysis.resolution_state_change, "{code}");
+		}
 	}
 
 	#[test]

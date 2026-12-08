@@ -26,6 +26,7 @@ mod orphans;
 mod pattern;
 mod probe;
 mod proc;
+pub(crate) use self::proc::ProgramBindings;
 pub mod quote;
 mod redir;
 mod state;
@@ -183,10 +184,8 @@ pub enum Profile {
 	/// completion system or key bindings (zsh/zle, zsh/complete,
 	/// zsh/complist, zsh/computil, zsh/compctl, zsh/zleparameter and
 	/// zsh/deltochar do not load, so `zle`, `bindkey`, `vared`, `compadd`, …
-	/// fail; bash's `complete`, `compopt` and `bind` do not exist, while
-	/// `compgen` lists names for scripts), and a nested interactive shell skips
-	/// the interactive startup files (`~/.bashrc`, `$ENV`, `/etc/zshrc`,
-	/// `.zshrc`) where completion and history are set up.
+	/// fail; bash's `complete`, `compopt` and `bind` do not exist. `compgen`
+	/// lists names for scripts. Child shells skip startup code.
 	Tool,
 }
 
@@ -199,6 +198,11 @@ pub fn is_tool(store: &mut dyn StateStore, vp: &Vproc) -> Result<bool, StoreErro
 		state::record(store, vp, Key::Misc(MiscKey::Profile))?,
 		Some(Record::Misc(v)) if v.as_slice() == b"tool"
 	))
+}
+
+pub(crate) fn child_shell_startup_var(name: &[u8]) -> bool {
+	matches!(name, b"BASH_ENV" | b"ENV" | b"BASHOPTS" | b"SHELLOPTS" | b"ZDOTDIR")
+		|| name.starts_with(b"BASH_FUNC_")
 }
 
 impl Default for ShellInit {
@@ -1601,6 +1605,9 @@ impl Shell {
 			init.cwd.clone()
 		};
 		for (name, value) in &init.env {
+			if init.profile == Profile::Tool && child_shell_startup_var(name) {
+				continue;
+			}
 			if let Some(func) = name
 				.strip_prefix(b"BASH_FUNC_")
 				.and_then(|n| n.strip_suffix(b"%%"))
@@ -1810,6 +1817,10 @@ impl Shell {
 		}
 	}
 
+	pub(crate) fn set_root_program_bindings(&mut self, bindings: Option<Arc<proc::ProgramBindings>>) {
+		self.procs[0].program_bindings = bindings;
+	}
+
 	/// Queue a script; see [`VprocSel`] for where it runs. A new subshell
 	/// starts from the shell's global state: it does not see the locals of
 	/// a function the shell is in the middle of (a host submits between
@@ -1907,6 +1918,7 @@ impl Shell {
 		let mut vp = Vproc::new(vpid, Some(parent_vpid), fds, cwd, Some(Image::default()), true);
 		vp.lineage = lineage.unwrap_or(parent_lineage);
 		vp.source_snapshot = script.source_snapshot;
+		vp.program_bindings.clone_from(&self.procs[parent].program_bindings);
 		vp.status = status;
 		vp.mode = mode;
 		vp.runs.push_back(run);
@@ -3126,6 +3138,7 @@ impl Vproc {
 			rlimits: Vec::new(),
 			lineage: crate::bash::host::Lineage::default(),
 			source_snapshot: None,
+			program_bindings: None,
 			usage: None,
 			trace_base: 0,
 			subshell: 0,
@@ -3226,6 +3239,7 @@ impl Vproc {
 		vp.rlimits.clone_from(&self.rlimits);
 		vp.lineage = self.lineage;
 		vp.source_snapshot.clone_from(&self.source_snapshot);
+		vp.program_bindings.clone_from(&self.program_bindings);
 		jobctl::inherit(k, vp.vpid, self.vpid);
 		vp.mode = self.mode;
 		vp.zle.clone_from(&self.zle);
