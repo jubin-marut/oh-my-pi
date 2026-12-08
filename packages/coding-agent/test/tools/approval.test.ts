@@ -396,6 +396,61 @@ describe("bash critical patterns", () => {
 		}
 	});
 
+	it.each([
+		'mcp__durable_send inbox "x; rm -rf ~/ removal" --idempotency-key k',
+		"echo 'rm -rf /'",
+		"echo shutdown",
+		"cat <<EOF\nrm -rf ~/\nEOF",
+		"cat<<'EOF'\nrm -rf ~/\nEOF",
+		"echo ok # ignored; rm -rf /",
+		"xargs echo 'rm -rf /'",
+		"bash -c \"echo 'rm -rf /'\"",
+		"bash -O extglob -c \"echo 'rm -rf /'\"",
+		"bash --norc -c 'printf \"%s\\n\" \"$1\"' bash 'rm -rf /'",
+		"bash -c -e \"echo 'rm -rf /'\"",
+		"bash -c -- 'printf \"%s\\n\" \"$1\"' bash 'rm -rf /'",
+		"bash -c - -e 'rm -rf /'",
+	])("does not deny command-shaped data in %j", command => {
+		for (const overrides of [{}, patterns(["*", "allow"])]) {
+			expect(resolveApproval(createBashTool(overrides), { command }, "yolo").policy).not.toBe("deny");
+		}
+	});
+
+	it.each([
+		"rm -rf ~/",
+		"ls; rm -rf /",
+		"ls | rm -rf /",
+		"bash -c 'rm -rf ~/'",
+		"bash -c -e 'rm -rf ~/'",
+		"bash -ec 'rm -rf /'",
+		"bash -ce 'rm -rf ~/'",
+		"bash -c -O extglob 'rm -rf ~/'",
+		"sh -c -- 'rm -rf /'",
+		"bash -c - 'rm -rf /'",
+		"bash -c + 'rm -rf /'",
+		"bash -c + -e 'rm -rf ~/'",
+		"bash + -c 'rm -rf /'",
+		"bash -O extglob -c 'rm -rf ~/'",
+		"bash +O nullglob -c 'rm -rf /'",
+		"bash -o pipefail -c 'rm -rf ~/'",
+		"bash +o pipefail -c 'rm -rf /'",
+		"bash --rcfile /dev/null -c 'rm -rf /'",
+		"bash --init-file /dev/null -c 'rm -rf /'",
+		"sh -e -c 'rm -rf /'",
+		"bash --norc -c 'rm -rf ~/'",
+		"bash --unrecognized-shell-option option-value -c 'rm -rf /'",
+		'sh -c "rm -rf /"',
+		"eval 'rm -rf ~'",
+		"xargs -n 1 sh -c 'rm -rf /'",
+		"rm -rf />log",
+		'echo "$(rm -rf /)"',
+		"xargs rm -rf /",
+		"rm -rf /; echo '",
+	])("keeps the critical floor for %j", command => {
+		expect(bashApproval(command)).toMatchObject({ ...CRITICAL, reason: ROOT_REASON });
+		expect(resolveApproval(createBashTool(), { command }, "yolo")).toMatchObject(CRITICAL);
+	});
+
 	it("denies compound critical commands and leaves noncritical neighbors mode-controlled", () => {
 		const bash = createBashTool(compound(["*", "allow"]));
 		for (const mode of ["yolo", "write", "always-ask"] as const) {
@@ -822,6 +877,7 @@ describe("bash reinterpretable flags and quoting", () => {
 		// shell and interpreter code flags
 		["sh -c 'id'", "bash -lc 'echo hi'", 'bash -c"ls -la; id"', "/bin/s[h] -c 'id'", "xargs sh -c"],
 		["bash -euo pipefail -c 'id'", "bash -O extglob -c 'id'", "pwsh -co 'id'", "powershell 'id'"],
+		["bash + -c 'echo hi'"],
 		["python3 -c 'import os'", "node -e 'process.exit(1)'", 'node -e"1-1"', "bun -e '1+1'"],
 		['php -r"echo 1-1;"', "python3 -uW ignore -c 'import os'", "ruby -W -e 'system(1)'"],
 		["bun -c -e '1+1'", "python3 /safe/*.missing -c 'import os'", "deno -A eval '1+1'"],

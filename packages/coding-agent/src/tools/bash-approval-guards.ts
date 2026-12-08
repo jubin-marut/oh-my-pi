@@ -679,9 +679,9 @@ interface CommandUnit {
 
 /**
  * Removes heredoc payload lines from `command`, keeping every command line and its quoting intact.
- * A heredoc opens on a word starting `<<` (not `<<<`), with the delimiter in the same word (`<<'EOF'`,
- * `<<-END`) or the next one (`<< EOF`); `<<-` allows leading tabs on the closing line. Returns
- * undefined when a delimiter is missing or never closes, so callers keep their fallback.
+ * A heredoc opens on `<<` (not `<<<`), with an optional `-` allowing leading tabs
+ * on the closing line. The delimiter may be attached to the operator or separated by whitespace.
+ * Returns undefined when a delimiter is missing or never closes.
  */
 export function stripHeredocBodies(command: string): string | undefined {
 	const kept: string[] = [];
@@ -693,17 +693,17 @@ export function stripHeredocBodies(command: string): string | undefined {
 			continue;
 		}
 		kept.push(line);
-		const words = lexShellCommand(line).filter(token => token.kind === "word");
-		for (let i = 0; i < words.length; i++) {
-			const word = words[i]!;
-			if (!word.raw.startsWith("<<") || word.raw.startsWith("<<<")) continue;
-			const stripTabs = word.raw.startsWith("<<-");
-			let delimiter = word.value.slice(stripTabs ? 3 : 2);
-			if (delimiter === "") {
-				const next = words[++i];
-				if (!next) return undefined;
-				delimiter = next.value;
-			}
+		const tokens = lexShellCommand(line, true);
+		for (let i = 0; i < tokens.length; i++) {
+			const token = tokens[i]!;
+			if (token.kind === "word" && token.raw.startsWith("#")) break;
+			if (token.kind !== "separator" || !/(?<!<)<<(?!<)/u.test(token.raw)) continue;
+			const word = tokens[++i];
+			if (word?.kind !== "word") return undefined;
+			const stripTabs = token.raw.endsWith("<<") && word.raw.startsWith("-");
+			const next = stripTabs && word.raw === "-" ? tokens[i + 2] : undefined;
+			if (next?.kind === "word") i += 2;
+			const delimiter = next?.kind === "word" ? next.value : stripTabs ? word.value.slice(1) : word.value;
 			open.push({ delimiter, stripTabs });
 		}
 	}
@@ -858,7 +858,7 @@ export function extractCommandUnits(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
 	initialDir: ApprovalDirectory,
-	options: Pick<SemanticBashGuardInput, "dialect" | "searchPath"> = {},
+	options: Pick<SemanticBashGuardInput, "dialect" | "searchPath"> & { splitRedirects?: boolean } = {},
 ): { units: CommandUnit[]; sawNonLiteralChain: boolean } {
 	const units: CommandUnit[] = [];
 	if (analysis?.valid && analysis.single && !analysis.hasComment) {
@@ -992,11 +992,12 @@ export function extractCommandUnits(
 	// Re-lexing Rust's quote-stripped `restrictionSegments` instead turns a quoted apostrophe
 	// (`"Neon's"`) into an unbalanced quote that swallows the following commands.
 	const sourceText = command.includes("<<") ? (stripHeredocBodies(command) ?? command) : command;
-	const tokens = lexShellCommand(sourceText);
+	const tokens = lexShellCommand(sourceText, options.splitRedirects);
 	const rawSegments: { text: string; words: { raw: string; value: string }[] }[] = [];
 	let curText = "";
 	let curWords: { raw: string; value: string }[] = [];
 	let skipNextWord = false;
+	let comment = false;
 	const flushSegment = () => {
 		if (curWords.length > 0) rawSegments.push({ text: curText.trim(), words: curWords });
 		curText = "";
@@ -1005,12 +1006,22 @@ export function extractCommandUnits(
 	};
 	for (const token of tokens) {
 		if (token.kind === "separator") {
-			if (/[;\n|&]/u.test(token.raw) && !/[<>]/u.test(token.raw)) {
+			if (comment && !token.raw.includes("\n")) continue;
+			comment = false;
+			const boundary = options.splitRedirects
+				? /[;\n]|(?<![<>])[|&]/u.test(token.raw)
+				: /[;\n|&]/u.test(token.raw) && !/[<>]/u.test(token.raw);
+			if (boundary) {
 				flushSegment();
+				if (options.splitRedirects && /[;\n]\s*[<>]/u.test(token.raw)) skipNextWord = true;
 				continue;
 			}
 			curText += token.raw;
 			if (/[<>]/u.test(token.raw)) skipNextWord = true;
+			continue;
+		}
+		if (options.splitRedirects && (comment || token.raw.startsWith("#"))) {
+			comment = true;
 			continue;
 		}
 		curText += token.raw;
