@@ -74,6 +74,7 @@ import {
 import { PipeTextSources, TextTap } from "../job-widgets";
 import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
 import type {
+	ClientBridge,
 	ClientBridgeTerminalExitStatus,
 	ClientBridgeTerminalHandle,
 	ClientBridgeTerminalOutput,
@@ -1201,9 +1202,18 @@ interface ApprovedBashRun {
 	readonly resolution?: ShellResolution;
 	readonly shellConfig: ShellConfig;
 	readonly script: BashExecutionScript;
+	readonly clientTerminal: boolean;
 }
 
 type BashApprovalPlan = Omit<ApprovedBashRun, "tier" | "resolution"> & { resolution?: ShellResolution };
+
+interface BashSessionLaunch {
+	readonly sessionId: string | undefined;
+	readonly sessionEnv: Record<string, string>;
+	readonly toolCommandNameList: readonly string[];
+	readonly contextToolNames: readonly string[];
+	readonly clientBridge: ClientBridge | undefined;
+}
 
 interface BashExecutionScript {
 	readonly command: string;
@@ -1211,18 +1221,13 @@ interface BashExecutionScript {
 	readonly worktreeRewrite: boolean;
 }
 
-function bindApprovalProgram(programs: Map<string, string>, spelling: string, executable: string): string | undefined {
-	try {
-		const resolved = fs.realpathSync(executable);
-		const previous = programs.get(spelling);
-		if (previous !== undefined && previous !== resolved) return undefined;
-		programs.set(spelling, resolved);
-		// The native Git tool delegates using the absolute spelling.
-		programs.set(resolved, resolved);
-		return resolved;
-	} catch {
-		return undefined;
-	}
+function bindApprovalProgram(programs: Map<string, string>, spelling: string, canonical: string): string | undefined {
+	const previous = programs.get(spelling);
+	if (previous !== undefined && previous !== canonical) return undefined;
+	programs.set(spelling, canonical);
+	// The native Git tool delegates using the absolute spelling.
+	programs.set(canonical, canonical);
+	return canonical;
 }
 
 /**
@@ -1344,11 +1349,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		]);
 	}
 
-	readonly approval = async (args: unknown, ctx?: AgentToolContext, _query?: ToolApprovalQuery): Promise<ToolApprovalDecision> => {
-		const request = (args !== null && typeof args === "object" ? args : {}) as Partial<BashToolInput>;
-		const { ready } = request;
-		const input = Object.freeze({ ...request, ready: ready && Object.freeze({ ...ready }) });
-		const identity = this.#executionIdentity(input, ctx);
+	#planApproval(input: Partial<BashToolInput>, ctx?: AgentToolContext): BashApprovalPlan {
 		const command = typeof input.command === "string" ? input.command : "";
 		const config = this.session.settings.getShellConfig();
 		const shellConfig = Object.freeze({ ...config, args: [...config.args], env: Object.freeze({ ...config.env }) });
@@ -1358,11 +1359,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			? rewriteGitWorktreeAdd(source, resolveCliEntryCmd())
 			: source;
 		const script = Object.freeze({ command: final, repaired, worktreeRewrite: final !== source });
-		const plan: BashApprovalPlan = { identity, cwd: this.session.cwd ?? process.cwd(), script, shellConfig };
+		return {
+			identity: this.#executionIdentity(input, ctx),
+			cwd: this.session.cwd ?? process.cwd(),
+			clientTerminal: this.session.getClientBridge?.()?.capabilities.terminal === true,
+			script,
+			shellConfig,
+		};
+	}
+
+	readonly approval = async (args: unknown, ctx?: AgentToolContext, _query?: ToolApprovalQuery): Promise<ToolApprovalDecision> => {
+		const request = (args !== null && typeof args === "object" ? args : {}) as Partial<BashToolInput>;
+		const { ready } = request;
+		const input = Object.freeze({ ...request, ready: ready && Object.freeze({ ...ready }) });
+		const plan = this.#planApproval(input, ctx);
 		const pending = Symbol();
 		this.#approvedRuns.set(request, pending);
 		const decision = await this.#approval(input, plan, ctx);
-		if (this.#approvedRuns.get(request) !== pending || identity !== this.#executionIdentity(request, ctx)) {
+		if (this.#approvedRuns.get(request) !== pending || plan.identity !== this.#executionIdentity(request, ctx)) {
 			if (this.#approvedRuns.get(request) === pending) this.#approvedRuns.set(request, null);
 			return { tier: "exec", override: true, policy: "deny", reason: "Bash inputs changed while approval was pending; submit the command again." };
 		}
@@ -1571,7 +1585,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				input.pty === true ||
 				(input.async !== true &&
 					!(typeof input.notify === "string" && blankToUndefined(input.notify)) &&
-					this.session.getClientBridge?.()?.capabilities.terminal === true);
+					plan.clientTerminal);
 			// These tool-side rewrites are useful after manual review, but an
 			// allow of the original script cannot approve an alternate launch.
 			const commandChanges = script.command !== command;
@@ -2597,23 +2611,39 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Only the immutable snapshot can cross an await before execution.
 		const { command, timeout, name, ready, async, notify, pty } = input;
 		const launch = Object.freeze({ command, timeout, name, ready: ready && Object.freeze({ ...ready }), async, notify, pty });
-		let approval = this.#approvedRuns.get(input);
+		// Even an internal caller without a preexisting approval can await
+		// Cedar. Capture its starting session before yielding to that check.
+		const sessionLaunch: BashSessionLaunch = {
+			sessionId: this.session.getSessionId?.() ?? undefined,
+			sessionEnv: this.#sessionEnv(toolCallId),
+			toolCommandNameList: toolCommandNames(this.session),
+			contextToolNames: [...(ctx?.toolNames ?? [])],
+			clientBridge: this.session.getClientBridge?.(),
+		};
+		const existingApproval = this.#approvedRuns.get(input);
+		let approval = existingApproval;
 		if (approval === undefined) {
-			const decision = await this.approval(input, ctx, { prompts: false });
+			const plan = this.#planApproval(launch, ctx);
+			const pending = Symbol();
+			this.#approvedRuns.set(input, pending);
+			const decision = await this.#approval(launch, plan, ctx);
+			if (this.#approvedRuns.get(input) !== pending) throw new ToolError("This bash approval is no longer valid.");
+			this.#approvedRuns.set(input, null);
 			if (typeof decision !== "string" && decision.policy === "deny") throw new ToolError(decision.reason ?? "Blocked by Bash policy");
-			approval = this.#approvedRuns.get(input);
+			approval = Object.freeze({ ...plan, tier: typeof decision === "string" ? decision : decision.tier });
+		} else {
+			if (!approval || typeof approval === "symbol") {
+				throw new ToolError("This bash approval is no longer valid or is still pending; submit the command again.");
+			}
+			this.#approvedRuns.set(input, null);
 		}
-		if (!approval || typeof approval === "symbol") {
-			throw new ToolError("This bash approval is no longer valid or is still pending; submit the command again.");
-		}
-		this.#approvedRuns.set(input, null);
 		const approvedIdentity = approval.identity;
 		const assertApprovalCurrent = () => {
 			if (approvedIdentity !== this.#executionIdentity(launch, ctx)) {
 				throw new ToolError("Bash execution inputs changed after approval; submit the command for approval again.");
 			}
 		};
-		assertApprovalCurrent();
+		if (existingApproval !== undefined) assertApprovalCurrent();
 		// The directory the command actually ran in, set once resolved. A hoisted
 		// `cd <dir>; …` runs only the remainder, so renderers drawing the executed
 		// script read the directory from here instead of re-parsing the command.
@@ -2629,6 +2659,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			approval.tier,
 			approval,
 			assertApprovalCurrent,
+			sessionLaunch,
 			signal,
 			onUpdate && (update => onUpdate({ ...update, details: stamp(update.details) })),
 			ctx,
@@ -2643,6 +2674,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		approvalTier: ToolTier,
 		approval: ApprovedBashRun,
 		assertApprovalCurrent: () => void,
+		sessionLaunch: BashSessionLaunch,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
@@ -2650,13 +2682,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const { command: rawCommand, timeout: rawTimeout, name: rawName, ready: rawReady, async: rawAsync, notify: rawNotify, pty } = input;
 		let command = approval.script.command;
 		const sessionCwd = approval.cwd;
-		// The session this call belongs to, captured before any await: a session
-		// change while the call waits must not move it into the new session's
-		// shell, nor hand it the new session's identity.
-		const sessionId = this.session.getSessionId?.() ?? undefined;
-		const sessionEnv = this.#sessionEnv(toolCallId);
-		const toolCommandNameList = toolCommandNames(this.session);
-		const contextToolNames = [...(ctx?.toolNames ?? [])];
+		const { sessionId, sessionEnv, toolCommandNameList, contextToolNames, clientBridge } = sessionLaunch;
 		// Commands run beside the batch's other commands and reads (the executor isolates overlapping runs on one
 		// shell session) but after its earlier writes (edits, writes, a `wait`). A pty takes over the terminal UI,
 		// so it follows every earlier call, an earlier `ask` or pty included.
@@ -2673,9 +2699,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// The target is a shell path: `/` is the filesystem root.
 		let cwd: string | undefined;
 		const leadingCd = extractLeadingCdTarget(command);
-		// Keep an approved script byte-for-byte; its own `cd` sees the
-		// approved HOME and participates in the same native launch proof.
-		const cd = approval.resolution ? null : leadingCd;
+		// A bound script keeps its own `cd`, but validate/report the same
+		// leading directory as the hoisted path does. Tildes belong to Bash.
+		const cd = approval.resolution && leadingCd?.path.startsWith("~") ? null : leadingCd;
 		const virtualTarget = cd !== null && InternalUrlRouter.instance().canHandle(cd.path);
 		const semicolonDirectory =
 			cd?.separator === ";" &&
@@ -2683,7 +2709,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			(await fs.promises.stat(resolveShellDirectory(cd.path, sessionCwd)).catch(() => null))?.isDirectory();
 		if (cd && (cd.separator === "&&" || semicolonDirectory === true)) {
 			cwd = cd.path;
-			command = cd.rest;
+			if (!approval.resolution) command = cd.rest;
 			if (cd.separator === ";") ran.cdSeparator = ";";
 		}
 		// Mode selection runs on normalized fields: a caller that materializes
@@ -2795,37 +2821,39 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// starts on the host and enters it, and the client terminal never runs there.
 		const approvedResolution = approval.resolution;
 		const router = InternalUrlRouter.instance();
-		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
-		const commandCwd = virtualCwd ?? (cwd ? resolveShellDirectory(cwd, sessionCwd) : sessionCwd);
-		if (cwd) ran.cwd = commandCwd;
+		const checkedVirtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;
+		const checkedCwd = checkedVirtualCwd ?? (cwd ? resolveShellDirectory(cwd, sessionCwd) : sessionCwd);
+		const virtualCwd = approvedResolution ? undefined : checkedVirtualCwd;
+		const commandCwd = approvedResolution ? sessionCwd : checkedCwd;
+		if (cwd) ran.cwd = checkedCwd;
 		// Where a process for this command starts: a URL directory has none of its own.
 		const hostCwd = virtualCwd === undefined ? commandCwd : sessionCwd;
-		if (virtualCwd !== undefined) {
+		if (checkedVirtualCwd !== undefined) {
 			const cwdStat = await this.#urlFilesystem(signal, { tier: approvalTier })
-				.stat(virtualCwd)
+				.stat(checkedVirtualCwd)
 				.catch((err: unknown) => {
 					if (err instanceof UrlFsError && err.code === "ENOENT") {
-						throw new ToolError(`Working directory does not exist: ${virtualCwd}`);
+						throw new ToolError(`Working directory does not exist: ${checkedVirtualCwd}`);
 					}
 					throw new ToolError(
-						`Working directory ${virtualCwd} is unavailable: ${err instanceof Error ? err.message : String(err)}`,
+						`Working directory ${checkedVirtualCwd} is unavailable: ${err instanceof Error ? err.message : String(err)}`,
 					);
 				});
 			if (cwdStat.type !== "directory") {
-				throw new ToolError(`Working directory is not a directory: ${virtualCwd}`);
+				throw new ToolError(`Working directory is not a directory: ${checkedVirtualCwd}`);
 			}
 		} else {
 			let cwdStat: fs.Stats;
 			try {
-				cwdStat = await fs.promises.stat(commandCwd);
+				cwdStat = await fs.promises.stat(checkedCwd);
 			} catch (err) {
 				if (isEnoent(err)) {
-					throw new ToolError(`Working directory does not exist: ${commandCwd}`);
+					throw new ToolError(`Working directory does not exist: ${checkedCwd}`);
 				}
 				throw err;
 			}
 			if (!cwdStat.isDirectory()) {
-				throw new ToolError(`Working directory is not a directory: ${commandCwd}`);
+				throw new ToolError(`Working directory is not a directory: ${checkedCwd}`);
 			}
 		}
 
@@ -2938,7 +2966,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// when available it wins over auto-backgrounding (both are opt-in, and
 		// auto-background would otherwise silently disable the terminal route).
 		// A line naming a tool command stays on the embedded shell, the only one that has them.
-		const clientBridge = this.session.getClientBridge?.();
 		const bridgeTerminalAvailable = Boolean(
 			clientBridge?.capabilities.terminal &&
 			clientBridge.createTerminal &&

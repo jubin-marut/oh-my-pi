@@ -1482,6 +1482,24 @@ mod tests {
 		}
 	}
 
+	#[tokio::test]
+	async fn approved_resolution_preserves_ordinary_child_fields() {
+		let mut owner = session();
+		assert_eq!(sh(&mut owner, "export ORDINARY_APPROVAL_FIELD=kept").await.outcome.status, 0);
+		let mut run = RunOptions::new("/usr/bin/printenv ORDINARY_APPROVAL_FIELD; /bin/pwd");
+		let cwd = tempfile::tempdir().unwrap();
+		let path = cwd.path().canonicalize().unwrap();
+		run.cwd = Some(BString::from(path.as_os_str().as_bytes()));
+		run.approved_resolution = Some(ApprovedResolution {
+			env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+			programs: Arc::from([("/usr/bin/printenv".into(), "/usr/bin/printenv".into()), ("/bin/pwd".into(), "/bin/pwd".into())]),
+			..ApprovedResolution::default()
+		});
+		let result = capture(&mut owner, run).await;
+		assert_eq!(result.outcome.status, 0, "{}", result.stderr);
+		assert_eq!(result.stdout, format!("kept\n{}\n", path.display()));
+	}
+
 	fn alive(pid: i32) -> bool {
 		// SAFETY: signal 0 only probes existence.
 		unsafe { libc::kill(pid, 0) == 0 }

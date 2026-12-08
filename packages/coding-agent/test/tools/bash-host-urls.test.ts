@@ -278,15 +278,15 @@ printf 'sum=%s %s\\n' "$(jq '.a | add' local://data.json)" "$SEEDED" > local://s
 		60_000,
 	);
 
-	it("does not reuse an embedded-shell permit for a PTY or named service", () => {
+	it("does not reuse an embedded-shell permit for a PTY or named service", async () => {
 		const tool = new BashTool({
 			...session,
 			settings: Settings.isolated({ "bash.patterns": [{ match: "printf *", approval: "allow" }] }),
 		});
 		const command = "printf hello";
-		expect(resolveApproval(tool, { command }, "yolo").policy).toBe("allow");
-		expect(resolveApproval(tool, { command, pty: true }, "yolo").policy).toBe("prompt");
-		expect(resolveApproval(tool, { command, name: "web" }, "yolo").policy).toBe("prompt");
+		expect((await resolveApproval(tool, { command }, "yolo")).policy).toBe("allow");
+		expect((await resolveApproval(tool, { command, pty: true }, "yolo")).policy).toBe("prompt");
+		expect((await resolveApproval(tool, { command, name: "web" }, "yolo")).policy).toBe("prompt");
 	});
 
 	it("hands an eval sh() external the files its URL arguments alias", async () => {

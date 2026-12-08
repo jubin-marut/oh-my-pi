@@ -14,6 +14,7 @@ import { executeBash, releaseShellSessions } from "../src/exec/bash-executor";
 import type { ToolSession } from "../src/tools";
 import { resolveApproval } from "../src/tools/approval";
 import { BashTool } from "../src/tools/bash";
+import * as bashPdp from "../src/tools/bash-approval-pdp-adapter";
 
 let tmp: TempDir;
 let cwd: string;
@@ -219,6 +220,70 @@ posixIt("honors a trusted one-shot PATH and keeps a manually approved PATH local
 	const manuallyApproved = await tool.execute("reviewed-scope", local);
 	expect(manuallyApproved.content.find(block => block.type === "text")?.text.trim()).toBe("fixture selected");
 	expect((await run(tool, 'printf "%s" "$PATH"')).text).toBe(initialPath);
+});
+
+posixIt("runs the bound executable after a PATH shim is retargeted", async () => {
+	const shim = path.join(cwd, "example-output-program");
+	const untrusted = path.join(cwd, "local-output-program");
+	await Bun.write(untrusted, "#!/bin/sh\nprintf 'local output\\n'\n");
+	await fs.chmod(untrusted, 0o700);
+	await fs.symlink("/bin/echo", shim);
+	const tool = bashTool({
+		"bash.patterns": [{ match: "example-output-program *", approval: "allow", env: ["PATH"] }],
+	});
+	const input = { command: `PATH='${cwd}' example-output-program bound-output` };
+	expect((await resolveApproval(tool, input, "yolo")).policy).toBe("allow");
+	await fs.unlink(shim);
+	await fs.symlink(untrusted, shim);
+	expect((await resolveApproval(tool, { ...input }, "yolo")).policy).toBe("prompt");
+	const result = await tool.execute("bound-shim", input);
+	expect(result.content.find(block => block.type === "text")?.text.trim()).toBe("bound-output");
+});
+
+posixIt("isolates out-of-order approval results for native, service, and interpreter launches", async () => {
+	const native = { command: "printf bound-output" };
+	const service = { command: "printf service-output", name: "never-started" };
+	const interpreter = { command: "sh -c 'printf interpreter-output'" };
+	const pending = new Map([native, service, interpreter].map(({ command }) => [
+		command, Promise.withResolvers<{ kind: "allow" }>(),
+	]));
+	using _pdp = spyOn(bashPdp, "evaluateBashApprovalViaPdp")
+		.mockImplementation(input => pending.get(input.command)!.promise);
+	const tool = bashTool();
+	const nativeDecision = resolveApproval(tool, native, "yolo");
+	const serviceDecision = resolveApproval(tool, service, "yolo");
+	const interpreterDecision = resolveApproval(tool, interpreter, "yolo");
+	await expect(tool.execute("still-pending", native)).rejects.toThrow("still pending");
+	for (const request of [interpreter, service, native]) pending.get(request.command)!.resolve({ kind: "allow" });
+	expect((await interpreterDecision).policy).toBe("prompt");
+	expect((await serviceDecision).policy).toBe("prompt");
+	expect((await nativeDecision).policy).toBe("allow");
+	Object.assign(service, native, { name: undefined });
+	interpreter.command = native.command;
+	await expect(tool.execute("reused-service", service)).rejects.toThrow("inputs changed after approval");
+	await expect(tool.execute("reused-interpreter", interpreter)).rejects.toThrow("inputs changed after approval");
+	const result = await tool.execute("bound-native", native);
+	expect(result.content.find(block => block.type === "text")?.text).toBe("bound-output");
+});
+
+it("does not publish an older verdict when the same input object has a newer pending approval", async () => {
+	const original = Promise.withResolvers<{ kind: "allow" }>();
+	const revised = Promise.withResolvers<{ kind: "allow" }>();
+	using _pdp = spyOn(bashPdp, "evaluateBashApprovalViaPdp").mockImplementation(input =>
+		input.command.startsWith("sh ") ? revised.promise : original.promise,
+	);
+	const tool = bashTool();
+	const input = { command: "printf original", pty: false };
+	const older = resolveApproval(tool, input, "yolo");
+	Object.assign(input, { command: "sh -c 'printf revised'", pty: true });
+	const newer = resolveApproval(tool, input, "yolo");
+	original.resolve({ kind: "allow" });
+	expect((await older).policy).toBe("deny");
+	await expect(tool.execute("still-pending", input)).rejects.toThrow("still pending");
+	revised.resolve({ kind: "allow" });
+	expect((await newer).policy).toBe("prompt");
+	Object.assign(input, { command: "printf original", pty: false });
+	await expect(tool.execute("cannot-cross-launch", input)).rejects.toThrow("inputs changed after approval");
 });
 
 it.each([{ pty: true }, { name: "changed" }, { async: true }, { command: "printf changed" }])(
