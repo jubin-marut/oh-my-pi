@@ -410,9 +410,15 @@ function scanOptionFlags(
  */
 export function shellCommandPayload(argv: readonly string[], startIndex: number): string | number | undefined {
 	const { valueOpts, execLong, execShort, allowPlusOptions, knownLong, knownShort } = POSIX_SHELL_SPEC;
-	for (let i = startIndex; i < argv.length; i++) {
+	let inline = false;
+	let i = startIndex;
+	for (; i < argv.length; i++) {
 		const arg = argv[i]!;
-		if (arg === "--" || arg === "-" || arg === "+" || (arg[0] !== "-" && arg[0] !== "+")) break;
+		if (arg === "--" || arg === "-" || arg === "+") {
+			i++;
+			break;
+		}
+		if (arg[0] !== "-" && arg[0] !== "+") break;
 		if (arg.startsWith("--")) {
 			if (matchesLongFlag(arg, execLong)) {
 				const eq = arg.indexOf("=");
@@ -423,11 +429,12 @@ export function shellCommandPayload(argv: readonly string[], startIndex: number)
 			continue;
 		}
 		const kind = scanShortCluster(arg, valueOpts, execShort, allowPlusOptions, knownShort);
-		if (kind === "reject") return argv[i + 1];
+		// Bash selects command-string mode with -c but still parses options.
+		if (kind === "reject") inline = true;
 		if (kind === "unknown") return i;
 		if (kind === "consume-next") i++;
 	}
-	return undefined;
+	return inline ? argv[i] : undefined;
 }
 
 export function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
