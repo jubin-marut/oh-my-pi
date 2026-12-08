@@ -543,23 +543,48 @@ function simpleCommandAllowsRule(
 	return allAssignsAllowed && commandMatchesBashApprovalPattern(simple.withoutAssignsText, rule.match);
 }
 
-function findNonCompoundBashRestrictionRule(
+const EXPLICIT_SHELL_OPERATOR = /[;&|()<>`]|(?:^|[ *])[{}](?=[ *]|$)/u;
+
+/**
+ * Preserve every full-line deny. A prompt can span command units only when
+ * its pattern explicitly names shell syntax, or there is no compound split.
+ */
+function findWholeCommandRestrictionRule(
 	command: string,
 	rules: readonly BashApprovalPatternRule[],
-	segments: readonly string[],
+	matchesUnit: (pattern: string) => boolean,
+	allowImplicitPrompt: boolean,
 ): BashApprovalPatternRule | undefined {
+	const normalizedCommand = normalizeBashApprovalPattern(command);
+	if (!normalizedCommand) return undefined;
 	let promptRule: BashApprovalPatternRule | undefined;
 	for (const rule of rules) {
 		if (
 			rule.approval !== "allow" &&
-			(rule.approval === "deny" || segments.length <= 1 || /&&|\|\||;|\|/u.test(rule.match)) &&
-			commandMatchesBashApprovalPattern(command, rule.match) &&
-			!segments.some(segment => commandMatchesBashApprovalPattern(segment, rule.match))
+			(rule.approval === "deny" || allowImplicitPrompt || EXPLICIT_SHELL_OPERATOR.test(rule.match)) &&
+			bashApprovalPatternMatches(rule.match, normalizedCommand) &&
+			!matchesUnit(rule.match)
 		) {
 			if (rule.approval === "deny") return rule;
 			promptRule ??= rule;
 		}
 	}
+	return promptRule;
+}
+
+function findNonCompoundBashRestrictionRule(
+	command: string,
+	rules: readonly BashApprovalPatternRule[],
+	segments: readonly string[],
+): BashApprovalPatternRule | undefined {
+	const wholeCommandRule = findWholeCommandRestrictionRule(
+		command,
+		rules,
+		pattern => segments.some(segment => commandMatchesBashApprovalPattern(segment, pattern)),
+		segments.length <= 1,
+	);
+	if (wholeCommandRule?.approval === "deny") return wholeCommandRule;
+	let promptRule = wholeCommandRule;
 	for (const segment of segments) {
 		const segmentRule = rules.find(
 			rule => rule.approval !== "allow" && commandMatchesBashApprovalPattern(segment, rule.match),
@@ -750,19 +775,17 @@ function resolveBashPatternDecision(
 	allowedEnvVars: readonly string[],
 ): BashPatternDecision {
 	if (compoundClauses) {
-		let promptRule: MatchedBashRule | undefined;
-		for (const rule of patternRules) {
-			if (
-				rule.approval !== "allow" &&
-				commandMatchesBashApprovalPattern(command, rule.match) &&
-				!compoundClauses.some(clause =>
-					commandSegmentMatchesBashApprovalPattern(clause.text, rule.match, clause.restrictionSegments),
-				)
-			) {
-				if (rule.approval === "deny") return { kind: "deny", rule };
-				promptRule ??= rule;
-			}
-		}
+		const wholeCommandRule = findWholeCommandRestrictionRule(
+			command,
+			patternRules,
+			pattern =>
+				compoundClauses.some(clause =>
+					commandSegmentMatchesBashApprovalPattern(clause.text, pattern, clause.restrictionSegments),
+				),
+			false,
+		);
+		if (wholeCommandRule?.approval === "deny") return { kind: "deny", rule: wholeCommandRule };
+		let promptRule: MatchedBashRule | undefined = wholeCommandRule;
 		let hasUnmatchedSegment = false;
 		for (const clause of compoundClauses) {
 			const segmentRule = matchAllowOrRestrictionRule(
