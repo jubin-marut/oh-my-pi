@@ -906,6 +906,22 @@ function appendOutputFilterUnits(
 	}
 }
 
+// A leading literal assignment can prove the next segment's expansion only.
+// Beyond that, even an ordinary-looking command may be a shell function or
+// builtin that changes shell state. Do not try to infer its effects.
+function leadingLiteralAssignments(text: string): ReadonlyMap<string, string> | undefined {
+	const bindings = new Map<string, string>();
+	for (const token of lexShellCommand(text)) {
+		if (token.kind !== "word" || rawWordIsDynamic(token.raw)) return undefined;
+		const name = /^[A-Za-z_][A-Za-z0-9_]*(?==)/u.exec(token.raw)?.[0];
+		if (!name) return undefined;
+		bindings.set(name, token.value.slice(name.length + 1));
+	}
+	return bindings;
+}
+
+const NO_LITERAL_ASSIGNMENTS: ReadonlyMap<string, string> = new Map();
+
 export function extractCommandUnits(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
@@ -937,30 +953,19 @@ export function extractCommandUnits(
 	if (analysis?.valid && clauses && !analysis.hasComment) {
 		let dir = initialDir;
 		let sawNonLiteralChain = false;
-		const literalVars = new Map<string, string>();
-		for (const clause of clauses) {
+		let leadingBindings: ReadonlyMap<string, string> | undefined;
+		for (let i = 0; i < clauses.length; i++) {
+			const clause = clauses[i]!;
 			const pipeline = clause.simple
 				? undefined
 				: (standalone ?? parseOutputFilterPipeline(clause.text, dir.directory, options));
 			const simple = clause.simple ?? pipeline?.[0];
 			if (simple) {
 				if (simple.argv.length === 0) {
-					for (const tok of lexShellCommand(clause.text)) {
-						if (tok.kind !== "word") continue;
-						const eq = tok.value.indexOf("=");
-						if (eq <= 0) continue;
-						const rawName = tok.value.slice(0, eq);
-						if (rawName.endsWith("+")) {
-							literalVars.delete(rawName.slice(0, -1));
-						} else if (!rawWordIsDynamic(tok.raw)) {
-							literalVars.set(rawName, tok.value.slice(eq + 1));
-						} else {
-							literalVars.delete(rawName);
-						}
-					}
+					if (i === 0) leadingBindings = leadingLiteralAssignments(clause.text);
 					continue;
 				}
-				const unit = simpleCommandUnit(simple, clause.text, dir, literalVars);
+				const unit = simpleCommandUnit(simple, clause.text, dir, (i === 1 && leadingBindings) || NO_LITERAL_ASSIGNMENTS);
 				units.push(unit);
 				const { argv, strictlyLiteral } = unit;
 				if (pipeline) {
@@ -1013,14 +1018,27 @@ export function extractCommandUnits(
 	const rawSegments: {
 		text: string;
 		words: { raw: string; value: string }[];
+		index: number;
 		pipeline?: { start: number; end: number; after: number };
 	}[] = [];
 	let curText = "";
 	let curWords: { raw: string; value: string }[] = [];
 	let skipNextWord = false;
 	let comment = false;
-	const flushSegment = () => {
-		if (curWords.length > 0) rawSegments.push({ text: curText.trim(), words: curWords });
+	let segmentIndex = 0;
+	let leadingBindings: ReadonlyMap<string, string> | undefined;
+	const flushSegment = (separator = "") => {
+		const text = curText.trim();
+		if (curWords.length > 0) {
+			if (segmentIndex === 0 && analysis?.valid && !analysis.hasComment) {
+				const operator = separator.trim();
+				if (operator === ";" || operator === "&&" || (operator === "" && separator.includes("\n"))) {
+					leadingBindings = leadingLiteralAssignments(text);
+				}
+			}
+			rawSegments.push({ text, words: curWords, index: segmentIndex });
+		}
+		segmentIndex++;
 		curText = "";
 		curWords = [];
 		skipNextWord = false;
@@ -1048,7 +1066,7 @@ export function extractCommandUnits(
 				? /[;\n]|(?<![<>])[|&]/u.test(token.raw)
 				: /[;\n|&]/u.test(token.raw) && !/[<>]/u.test(token.raw);
 			if (boundary) {
-				flushSegment();
+				flushSegment(token.raw);
 				if (options.splitRedirects && /[;\n]\s*[<>]/u.test(token.raw)) skipNextWord = true;
 				if (!options.splitRedirects) {
 					const separator = token.raw.trim();
@@ -1078,9 +1096,9 @@ export function extractCommandUnits(
 	flushSegment();
 	if (sawPipe) endGroup(tokens.length, true);
 	let dir = initialDir;
-	const literalVars = new Map<string, string>();
 	for (let i = 0; i < rawSegments.length; i++) {
 		const seg = rawSegments[i]!;
+		const literalVars = (seg.index === 1 && leadingBindings) || NO_LITERAL_ASSIGNMENTS;
 		if (seg.pipeline && analysis?.valid) {
 			const { start, end, after } = seg.pipeline;
 			const text = tokens.slice(start, end).map(t => t.raw).join("");
@@ -1105,23 +1123,7 @@ export function extractCommandUnits(
 			start++;
 		}
 		const cmdWords = seg.words.slice(start);
-		if (cmdWords.length === 0) {
-			for (const w of seg.words) {
-				const eq = w.value.indexOf("=");
-				if (eq <= 0) continue;
-				const rawName = w.value.slice(0, eq);
-				if (rawName.endsWith("+")) {
-					literalVars.delete(rawName.slice(0, -1));
-					continue;
-				}
-				if (!rawWordIsDynamic(w.raw)) {
-					literalVars.set(rawName, w.value.slice(eq + 1));
-				} else {
-					literalVars.delete(rawName);
-				}
-			}
-			continue;
-		}
+		if (cmdWords.length === 0) continue;
 		const unknown: number[] = [];
 		const argv: string[] = [];
 		for (let i = 0; i < cmdWords.length; i++) {

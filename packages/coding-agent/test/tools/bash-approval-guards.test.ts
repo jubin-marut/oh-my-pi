@@ -191,6 +191,8 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				[`git -C ${repo} push -q origin feat 2>&1 | tail -n 1; echo done`, "allow"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1`, "allow"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1; ${loop}`, "allow"],
+				[`W=${repo}; echo ready; ${push} 2>&1 | tail -n 1; echo done`, "prompt"],
+				[`W=${repo} && echo ready && ${push} 2>&1 | tail -n 1`, "prompt"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1; echo 'rm -rf /'`, "allow"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1; r\\m -rf '/'`, "deny"],
 				[`W=${repo}; ${push} 2>&1 | tail -n 1; gh api -X POST repos/example/example`, "prompt"],
