@@ -4,12 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
 import {
-	evaluateGithubPrBashGuard,
+	evaluateInboxMergeGuard,
 	evaluateSemanticBashGuards,
 	extractCommandUnits,
 	type SemanticBashGuardInput,
 	type SemanticBashGuardResult,
 } from "./bash-approval-guards";
+import { parseInboxMerge } from "./bash-approval-github-guard";
 
 export interface AuthzenSubject {
 	type: "durable_role" | "omp_session";
@@ -31,6 +32,7 @@ export interface AuthzenAction {
 		argv?: readonly string[];
 		baseKind: SemanticBashGuardInput["baseKind"];
 		basePromptMatch?: string;
+		baseAllowMatch?: string;
 	};
 }
 
@@ -85,6 +87,7 @@ export function buildBashAuthzenRequest(input: SemanticBashGuardInput): AuthzenR
 				argv: input.analysis?.valid && input.analysis.single ? input.analysis.single.argv : undefined,
 				baseKind: input.baseKind,
 				basePromptMatch: input.basePromptMatch,
+				baseAllowMatch: input.baseAllowMatch,
 			},
 		},
 		context: {
@@ -208,6 +211,7 @@ export function evaluateBashApprovalViaPdp(
 	if (disposition === "prompt") {
 		if (
 			fuzzyClassifier &&
+			!parseInboxMerge(request.subject.type === "durable_role" ? request.subject.id : undefined, input.analysis) &&
 			(reason_codes.includes("no_matching_allow") ||
 				(typeof reason === "string" && reason.includes("No matching Cedar allow policy")))
 		) {
@@ -309,34 +313,33 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 			{ directory: runtime.cwd, sawSymlink: false, uncertain: false },
 			runtime,
 		);
-		let response = units.length <= 1 ? evaluateRequest(request) : undefined;
-		if (units.length > 1) {
-			const rank = (result: AuthzenResponse): number =>
-				result.context.disposition === "deny" ? 2 :
-				result.decision && result.context.disposition === "allow" ? 0 : 1;
-			for (const unit of units) {
-				const result = evaluateRequest({
-					...request,
-					action: {
-						...request.action,
-						properties: {
-							...request.action.properties,
-							command: unit.text,
-							cwd: unit.directory.directory,
-							argv: unit.unknown.length === 0 ? unit.argv : undefined,
-						},
-					},
-				});
-				if (!response || rank(result) > rank(response)) response = result;
-				if (rank(result) === 2) break;
-			}
+		if (units.length <= 1) {
+			const cedar = evaluateRequest(request);
+			if (!cedar.decision || cedar.context.disposition !== "allow") return cedar;
+			const role = request.subject.type === "durable_role" ? request.subject.id : undefined;
+			const local = evaluateInboxMergeGuard(runtime, role, units);
+			return local?.kind === "prompt" || local?.kind === "deny" ? semanticResponse(request, local) : cedar;
 		}
-		const cedar = response!;
-		if (cedar.context.disposition === "deny") return cedar;
-		const role = cedar.decision && cedar.context.disposition === "allow" && request.subject.type === "durable_role"
-			? request.subject.id
-			: undefined;
-		const localPr = evaluateGithubPrBashGuard(runtime, role, units);
-		return localPr.kind === "prompt" || localPr.kind === "deny" ? semanticResponse(request, localPr) : cedar;
+		let strictest: AuthzenResponse | undefined;
+		const rank = (response: AuthzenResponse): number =>
+			response.context.disposition === "deny" ? 2 :
+			response.decision && response.context.disposition === "allow" ? 0 : 1;
+		for (const unit of units) {
+			const response = evaluateRequest({
+				...request,
+				action: {
+					...request.action,
+					properties: {
+						...request.action.properties,
+						command: unit.text,
+						cwd: unit.directory.directory,
+						argv: unit.unknown.length === 0 ? unit.argv : undefined,
+					},
+				},
+			});
+			if (!strictest || rank(response) > rank(strictest)) strictest = response;
+			if (rank(response) === 2) break;
+		}
+		return strictest!;
 	};
 }

@@ -1283,6 +1283,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			extensionRoot,
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,
+			baseAllowMatch: decision.kind === "allow" ? decision.rule?.match : undefined,
 			cliPolicies: cfgBashCliPolicies.get(this.session.settings),
 			matchesPattern: commandMatchesBashApprovalPattern,
 		});
