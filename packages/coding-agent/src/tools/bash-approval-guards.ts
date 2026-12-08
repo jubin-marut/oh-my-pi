@@ -917,16 +917,86 @@ function appendOutputFilterUnits(
 	}
 }
 
-const GIT_EXECUTION_ENV = /^(?:(?:GIT_|MARUT_|LD_|DYLD_)|(?:PATH|HOME|XDG_CONFIG_HOME|IFS|CDPATH|ENV|BASH_ENV|BASHOPTS|SHELLOPTS)$)/u;
+const GIT_EXECUTION_ENV = /^(?:(?:GIT_|MARUT_|LD_|DYLD_)|(?:PATH|path|FPATH|fpath|HOME|XDG_CONFIG_HOME|IFS|CDPATH|cdpath|ENV|BASH_ENV|BASHOPTS|SHELLOPTS|aliases|builtins|commands|functions|options|module_path)$)/u;
 
-// These literal commands leave shell resolution unchanged only while the
-// prefix has not had an opportunity to redefine them.
-function preservesGitExecution(unit: CommandUnit): boolean {
-	return (
+const VARIABLE_WRITERS = /^(?:export|declare|typeset|local|readonly|unset|read|readarray|mapfile|getopts)$/u;
+const OPAQUE_SHELL_COMMANDS = /^(?:\.|eval|source|shopt|setopt|unsetopt|alias|unalias|unfunction|functions|enable|disable|hash|unhash|trap|let|fc|history|autoload|emulate|zmodload|vared|zparseopts|zregexparse|zpty|ztcp|zsocket|sysread|print|builtin|command|exec|noglob|nocorrect|time|function|coproc|if|then|elif|else|fi|while|until|for|do|done|select|case|esac|repeat|always|in|!|\[\[)$/u;
+
+function harmlessSetOptions(argv: readonly string[], start: number): boolean {
+	if (start === argv.length) return false;
+	for (let i = start; i < argv.length; i++) {
+		if (/^-[eu]+$/u.test(argv[i]!)) continue;
+		if (/^-[eu]*o$/u.test(argv[i]!) && argv[++i] === "pipefail") continue;
+		return false;
+	}
+	return true;
+}
+
+type ParentShellEffect = "none" | "directory" | "variables" | "unknown";
+
+function parentShellEffect(argv: readonly string[], start = 0): ParentShellEffect {
+	const name = argv[start];
+	if (name === undefined) return "none";
+	if (name === "cd" || name === "pushd" || name === "popd" || name === "chdir") return "directory";
+	if (VARIABLE_WRITERS.test(name)) return "variables";
+	if (name === "set") return harmlessSetOptions(argv, start + 1) ? "none" : "unknown";
+	if (name === "printf") {
+		const format = argv[start + 1];
+		if (format?.startsWith("-v")) return "variables";
+		if (format?.startsWith("-") && format !== "--") return "unknown";
+		return "none";
+	}
+	// A static external executable runs in a child; it cannot alter the
+	// parent shell. Shell wrappers and control words need their own proof.
+	if (OPAQUE_SHELL_COMMANDS.test(name)) return "unknown";
+	return /^(?:\[|:|[A-Za-z0-9_./][A-Za-z0-9_./+@%,-]*)$/u.test(name) ? "none" : "unknown";
+}
+
+function hasUnprovenShellExpansion(raw: string, following?: ShellToken): boolean {
+	if (!rawWordIsDynamic(raw)) return false;
+	const residual = raw.replace(READ_REFERENCE, "");
+	const isCommandSub =
+		following?.kind === "separator" && /^\((?!\()/u.test(following.raw) && residual.endsWith("$");
+	return /[`$]/u.test(isCommandSub ? residual.slice(0, -1) : residual);
+}
+
+function commandShellEffect(unit: CommandUnit): ParentShellEffect {
+	if (unit.unknown.includes(0) || unit.assignNames.some(name => GIT_EXECUTION_ENV.test(name))) return "unknown";
+	const effect = parentShellEffect(unit.argv);
+	if ((effect === "none" || effect === "directory") && (!unit.strictlyLiteral || unit.assignNames.length > 0)) {
+		if (!unit.strictlyLiteral && (unit.argv[0] === "printf" || unit.argv[0] === "set")) return "unknown";
+		const tokens = lexShellCommand(unit.text);
+		for (let i = 0; i < tokens.length; i++) {
+			const token = tokens[i]!;
+			if (token.kind === "word" && hasUnprovenShellExpansion(token.raw, tokens[i + 1])) return "unknown";
+		}
+	}
+	return effect;
+}
+
+function unknownShellDirectory(dir: ApprovalDirectory): ApprovalDirectory {
+	return { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
+}
+
+function directoryAfterCd(unit: CommandUnit, dir: ApprovalDirectory): ApprovalDirectory {
+	const target = unit.argv[1];
+	return unit.argv[0] === "cd" &&
 		unit.strictlyLiteral &&
 		unit.assignNames.length === 0 &&
-		(unit.argv[0] === "cd" || unit.argv[0] === "echo" || unit.argv[0] === "git")
-	);
+		unit.argv.length === 2 &&
+		target &&
+		!/^(?:-|[+-]\d+$)/u.test(target)
+		? advanceApprovalDirectory(dir, target)
+		: unknownShellDirectory(dir);
+}
+
+function isSequentialSeparator(separator: string): boolean {
+	const operator = separator.trim();
+	return operator === ";" || (operator === "" && separator.includes("\n"));
+}
+
+function isAndSeparator(separator: string): boolean {
+	return separator.replaceAll("\\\n", "").trim() === "&&";
 }
 
 // The shell can update these without an assignment in the command text.
@@ -964,8 +1034,7 @@ const NO_LITERAL_ASSIGNMENTS: ReadonlyMap<string, string> = new Map();
 
 const ASSIGNMENT_NAME = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/u;
 const READ_REFERENCE = /\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|[0-9?@#*!$-])/gu;
-const VARIABLE_WRITERS = /^(?:export|declare|typeset|local|readonly|unset|read|readarray|mapfile|getopts)$/u;
-const STATE_FREE_COMMANDS = /^(?:git|cd|\[|test|:|true|false|echo|pwd|cp|ln|ls|unlink|timeout|bun|grep|head|tail|cat)$/u;
+const SHELL_STATE_ARG = /[`$*?[\]{}]/u;
 
 /**
  * Prove bindings installed by the unconditional preamble, using native command
@@ -985,10 +1054,20 @@ function persistentLiteralAssignments(
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i]!;
 		if (token.kind !== "separator" || /^[ \t]*$/u.test(token.raw)) continue;
-		const separator = token.raw.trim();
-		if (separator !== ";" && separator !== "" && !(separator === "&&" && analysis.andChain)) break;
+		if (!isSequentialSeparator(token.raw) && !(analysis.andChain && isAndSeparator(token.raw))) break;
 		const group = leadingLiteralAssignments(tokens, from, i);
-		if (!group?.size) break;
+		if (!group?.size) {
+			const words = tokens.slice(from, i).filter(t => t.kind === "word");
+			if (
+				words[0]?.value !== "set" ||
+				words.some(word => rawWordIsDynamic(word.raw)) ||
+				!harmlessSetOptions(words.map(word => word.value), 1)
+			) {
+				break;
+			}
+			from = i + 1;
+			continue;
+		}
 		for (const [name, value] of group) {
 			if (defined.has(name)) bindings.delete(name);
 			else bindings.set(name, value);
@@ -1016,25 +1095,23 @@ function persistentLiteralAssignments(
 			if (GIT_EXECUTION_ENV.test(assigned)) return undefined;
 			bindings.delete(assigned);
 		}
-		if (rawWordIsDynamic(raw)) {
-			const residual = raw.replace(READ_REFERENCE, "");
-			const following = tokens[i + 1];
-			const isCommandSub = following?.kind === "separator" && following.raw.startsWith("(") && residual.endsWith("$");
-			if (/[`$]/u.test(isCommandSub ? residual.slice(0, -1) : residual)) return undefined;
-		}
+		if (hasUnprovenShellExpansion(raw, tokens[i + 1])) return undefined;
 	}
 	for (const segment of analysis.restrictionSegments) {
 		const words = lexShellCommand(segment).filter(t => t.kind === "word");
 		let start = 0;
 		while (start < words.length && isShellEnvironmentAssignment(words[start]!.value)) start++;
-		const callee = words[start]?.value;
-		if (!callee || STATE_FREE_COMMANDS.test(callee)) continue;
-		if (!VARIABLE_WRITERS.test(callee) && callee !== "printf") return undefined;
+		const argv = words.map(word => word.value);
+		const callee = argv[start];
+		const effect = parentShellEffect(argv, start);
+		if (effect === "unknown") return undefined;
+		if ((effect === "variables" || callee === "set" || callee === "printf") && SHELL_STATE_ARG.test(segment)) {
+			return undefined;
+		}
+		if (effect !== "variables") continue;
 		const operands = words.slice(start + 1);
-		if (/[`$*?[\]{}]/u.test(segment)) return undefined;
 		if (callee === "printf") {
-			if (!operands[0]?.value.startsWith("-v")) continue;
-			if (operands[0].value !== "-v") return undefined;
+			if (operands[0]?.value !== "-v") return undefined;
 		} else if (operands.some(word => word.value.startsWith("-") && word.value !== "--")) {
 			// Options can introduce implicit destinations, attached variable
 			// names, or (for mapfile) arbitrary shell callbacks.
@@ -1089,7 +1166,7 @@ export function extractCommandUnits(
 		let sawNonLiteralChain = false;
 		let leadingBindings: ReadonlyMap<string, string> | undefined;
 		const persistentBindings =
-			!options.splitRedirects && clauses[0]?.simple?.argv.length === 0
+			!options.splitRedirects && analysis.andChain
 				? persistentLiteralAssignments(command, analysis, lexShellCommand(command))
 				: undefined;
 		let gitExecutionUncertain = false;
@@ -1109,18 +1186,16 @@ export function extractCommandUnits(
 				const literalVars = persistentBindings ?? ((i === 1 && leadingBindings) || NO_LITERAL_ASSIGNMENTS);
 				const unit = simpleCommandUnit(simple, clause.text, dir, literalVars);
 				unit.gitExecutionUncertain = gitExecutionUncertain;
-				gitExecutionUncertain ||= pipeline !== undefined || !preservesGitExecution(unit);
+				const effect = commandShellEffect(unit);
+				gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
 				units.push(unit);
-				const { argv, strictlyLiteral } = unit;
+				if (unit.argv[0] === "cd" && !unit.strictlyLiteral) sawNonLiteralChain = true;
 				if (pipeline) {
 					appendOutputFilterUnits(units, pipeline, clause.text, dir);
-				} else if (argv[0] === "cd") {
-					if (strictlyLiteral && argv.length === 2) {
-						dir = advanceApprovalDirectory(dir, argv[1]!);
-					} else {
-						dir = { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
-						sawNonLiteralChain = true;
-					}
+				} else if (effect === "directory") {
+					dir = directoryAfterCd(unit, dir);
+				} else if (effect === "unknown") {
+					dir = unknownShellDirectory(dir);
 				}
 			} else {
 				sawNonLiteralChain = true;
@@ -1146,7 +1221,7 @@ export function extractCommandUnits(
 				}
 				gitExecutionUncertain = true;
 				if (clause.syntacticallyStateful) {
-					dir = { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
+					dir = unknownShellDirectory(dir);
 				}
 			}
 		}
@@ -1166,6 +1241,9 @@ export function extractCommandUnits(
 		text: string;
 		words: { raw: string; value: string }[];
 		index: number;
+		start: number;
+		before: string;
+		after: string;
 		pipeline?: { start: number; end: number; after: number };
 	}[] = [];
 	let curText = "";
@@ -1173,17 +1251,25 @@ export function extractCommandUnits(
 	let skipNextWord = false;
 	let comment = false;
 	let segmentIndex = 0;
+	let segmentStart = 0;
+	let prevSeparator = "";
 	let leadingBindings: ReadonlyMap<string, string> | undefined;
 	const flushSegment = (separator = "") => {
 		const text = curText.trim();
 		if (curWords.length > 0) {
 			if (segmentIndex === 0 && analysis?.valid && !analysis.hasComment) {
-				const operator = separator.trim();
-				if (operator === ";" || operator === "&&" || (operator === "" && separator.includes("\n"))) {
+				if (isSequentialSeparator(separator) || isAndSeparator(separator)) {
 					leadingBindings = leadingLiteralAssignments(lexShellCommand(text));
 				}
 			}
-			rawSegments.push({ text, words: curWords, index: segmentIndex });
+			rawSegments.push({
+				text,
+				words: curWords,
+				index: segmentIndex,
+				start: segmentStart,
+				before: prevSeparator,
+				after: separator,
+			});
 		}
 		segmentIndex++;
 		curText = "";
@@ -1214,6 +1300,8 @@ export function extractCommandUnits(
 				: /[;\n|&]/u.test(token.raw) && !/[<>]/u.test(token.raw);
 			if (boundary) {
 				flushSegment(token.raw);
+				segmentStart = i + 1;
+				prevSeparator = token.raw;
 				if (options.splitRedirects && /[;\n]\s*[<>]/u.test(token.raw)) skipNextWord = true;
 				if (!options.splitRedirects) {
 					const separator = token.raw.trim();
@@ -1245,8 +1333,14 @@ export function extractCommandUnits(
 	let dir = initialDir;
 	let gitExecutionUncertain = false;
 	let nextSegment = 0;
+	let conditionalDirectory = false;
 	for (let i = 0; i < rawSegments.length; i++) {
 		const seg = rawSegments[i]!;
+		const afterAnd = isAndSeparator(seg.before);
+		if (conditionalDirectory && !afterAnd) {
+			dir = unknownShellDirectory(dir);
+			conditionalDirectory = false;
+		}
 		gitExecutionUncertain ||= seg.index !== nextSegment;
 		nextSegment = seg.index + 1;
 		const literalVars = persistentBindings ?? ((seg.index === 1 && leadingBindings) || NO_LITERAL_ASSIGNMENTS);
@@ -1263,7 +1357,9 @@ export function extractCommandUnits(
 					unit.gitExecutionUncertain = gitExecutionUncertain;
 					units.push(unit);
 					appendOutputFilterUnits(units, pipeline, text, dir);
-					gitExecutionUncertain = true;
+					const effect = commandShellEffect(unit);
+					gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
+					nextSegment = rawSegments[after - 1]!.index + 1;
 					i = after - 1;
 					continue;
 				}
@@ -1271,14 +1367,15 @@ export function extractCommandUnits(
 		}
 		const assignNames: string[] = [];
 		let start = 0;
-		while (start < seg.words.length && isShellEnvironmentAssignment(seg.words[start]!.value)) {
-			const eq = seg.words[start]!.value.indexOf("=");
-			if (eq > 0) assignNames.push(seg.words[start]!.value.slice(0, eq).replace(/\+$/, ""));
+		while (start < seg.words.length) {
+			const name = ASSIGNMENT_NAME.exec(seg.words[start]!.value)?.[1];
+			if (!name) break;
+			assignNames.push(name);
 			start++;
 		}
 		const cmdWords = seg.words.slice(start);
 		if (cmdWords.length === 0) {
-			gitExecutionUncertain ||= seg.index !== 0 || !leadingBindings;
+			gitExecutionUncertain ||= !leadingLiteralAssignments(lexShellCommand(seg.text))?.size;
 			continue;
 		}
 		const unknown: number[] = [];
@@ -1305,21 +1402,26 @@ export function extractCommandUnits(
 			gitExecutionUncertain,
 		};
 		units.push(unit);
-		if (!gitExecutionUncertain) {
-			// Legacy segments can omit redirect operands and split shell groups.
-			// Only a native simple command can preserve the proof for a successor.
-			if (!preservesGitExecution(unit)) {
-				gitExecutionUncertain = true;
-			} else {
-				const parsed = analyzeBashApproval(seg.text, options.dialect);
-				gitExecutionUncertain = !parsed.single || parsed.hasComment;
-			}
-		}
-		if (argv[0] === "cd") {
-			if (unknown.length === 0 && argv.length === 2) {
-				dir = advanceApprovalDirectory(dir, argv[1]!);
-			} else {
-				dir = { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
+		// The legacy view can split compound commands and omit redirect operands.
+		// Do not model a guessed argv as a statement's parent-shell effects.
+		if (!options.splitRedirects) {
+			const parsed = analyzeBashApproval(seg.text, options.dialect);
+			const effect = parsed.single && !parsed.hasComment ? commandShellEffect(unit) : "unknown";
+			gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
+			if (effect === "directory") {
+				const beforeAnd = isAndSeparator(seg.after);
+				const topLevel =
+					seg.start === 0 ||
+					((afterAnd || isSequentialSeparator(seg.before)) &&
+						analyzeBashApproval(`${tokens.slice(0, seg.start).map(t => t.raw).join("")}:`, options.dialect).valid);
+				// A cd on an && path can prove the cwd only for its successors
+				// on that path; an independent statement may run after failure.
+				conditionalDirectory = beforeAnd;
+				dir = topLevel && (beforeAnd || (!afterAnd && isSequentialSeparator(seg.after)))
+					? directoryAfterCd(unit, dir)
+					: unknownShellDirectory(dir);
+			} else if (effect === "unknown") {
+				dir = unknownShellDirectory(dir);
 			}
 		}
 	}
