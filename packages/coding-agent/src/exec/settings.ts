@@ -37,6 +37,14 @@ export interface BashCliSubcommandPolicy {
 		/** Read verbs and the number of keys each takes. */
 		verbs?: Record<string, 0 | 1>;
 	};
+	/** Opt in to configuring one literal repository-local Git identity key. */
+	allowKeyWrite?: {
+		keys: ("user.name" | "user.email")[];
+		/** Allow an explicit scope before the key as well as Git's default repository scope. */
+		scopeFlags: "--local"[];
+		/** Also allow the Git 2.46+ `set` spelling. */
+		verb?: "set";
+	};
 	/** Flags that always force a prompt even if an allow verb/flag is present (e.g. ["--allow-write"]). */
 	promptFlags?: string[];
 	/** Default decision when subcommand matches and no allow rule matched (defaults to "prompt"). */

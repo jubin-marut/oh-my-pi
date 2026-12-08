@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
 import { githubMutationApproval } from "./bash-approval-github-guard";
 import type { BashCliPolicies } from "../exec/settings";
-import { evaluateBashCliPolicies, matchesKeyRead } from "./bash-cli-policy";
+import { evaluateBashCliPolicies, isBroadGitConfigPrompt, matchesKeyRead } from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
@@ -34,6 +34,7 @@ export interface SemanticBashGuardInput {
 	allowedEnvVars: readonly string[];
 	cwd?: string;
 	searchPath?: string;
+	hasGitConfigEnvOverride?: boolean;
 	extensionRoot: string;
 	baseKind: "deny" | "prompt" | "allow" | "unmatched";
 	basePromptMatch?: string;
@@ -1519,7 +1520,30 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	const enforceOnUnmatched = cwd !== undefined || input.baseKind === "allow";
 	const initialDir: ApprovalDirectory = { directory: effectiveCwd, sawSymlink: false, uncertain: false };
 	const { units, sawNonLiteralChain } = extractCommandUnits(command, analysis, initialDir, input);
-	const cliVerdict = evaluateBashCliPolicies(units, input.cliPolicies);
+	let approvedConfigWrites: Map<CommandUnit, GitApprovalCommand> | undefined;
+	const cliVerdict = evaluateBashCliPolicies(units, input.cliPolicies, (unit, cli, sub) => {
+		if (
+			cli !== "git" ||
+			sub !== "config" ||
+			!analysis?.valid ||
+			analysis.restrictionIncomplete ||
+			unit.gitExecutionUncertain ||
+			!unit.strictlyLiteral ||
+			input.hasGitConfigEnvOverride ||
+			unit.assignNames.some(name => GIT_EXECUTION_ENV.test(name)) ||
+			// Resolved variable bindings are useful for other guards, but this write
+			// permission requires literal source arguments.
+			detectUnknownFromText(unit.text, unit.argv.length).length > 0
+		) {
+			return false;
+		}
+		const git = normalizeGitApprovalArgv(unit.argv, unit.unknown, unit.directory, searchPath);
+		if (!git || git.argv[1] !== "config" || git.configOverride || git.repositoryOverride) {
+			return false;
+		}
+		(approvedConfigWrites ??= new Map()).set(unit, git);
+		return true;
+	});
 	if (cliVerdict.kind === "deny" || cliVerdict.kind === "prompt") {
 		return cliVerdict;
 	}
@@ -1535,7 +1559,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	let gitDiscardCount = 0;
 	let allGitDiscardsInWorktree = true;
 	let gitConfigCount = 0;
-	let allGitConfigsReadOnly = true;
+	let allGitConfigsAllowed = true;
 	let gitWorktreeRemoveCount = 0;
 	let allGitWorktreeRemovesNonForce = true;
 	for (const unit of units) {
@@ -1555,7 +1579,9 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		if (argv[0] === "cd") continue;
 		nonCdUnits++;
 
-		const trustedExecutable = resolveTrustedApprovalExecutable(argv[0]!, searchPath, directory.directory);
+		const approvedConfigWrite = approvedConfigWrites?.get(unit);
+		const trustedExecutable =
+			approvedConfigWrite?.executable ?? resolveTrustedApprovalExecutable(argv[0]!, searchPath, directory.directory);
 		const trustedProgram = trustedExecutable ? path.basename(trustedExecutable) : "";
 
 		if (trustedProgram !== "git") {
@@ -1563,7 +1589,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			continue;
 		}
 
-		const git = normalizeGitApprovalArgv(argv, unknown, directory, searchPath, trustedExecutable);
+		const git = approvedConfigWrite ?? normalizeGitApprovalArgv(argv, unknown, directory, searchPath, trustedExecutable);
 		if (!git) {
 			if (enforceOnUnmatched) return { kind: "prompt", reason: "git (unresolved global options)" };
 			allUnitsSafe = false;
@@ -1587,7 +1613,11 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 				: isGitConfigRead(git.argv.slice(2)));
 		if (
 			(git.unknown && /^(?:config|push|worktree)$/u.test(sub) && !isSafeWorktreeSubcmd) ||
-			(git.pathUncertain && /^(?:config|push|worktree)$/u.test(sub) && !isSafeWorktreeSubcmd && !isReadOnlyConfig) ||
+			(git.pathUncertain &&
+				/^(?:config|push|worktree)$/u.test(sub) &&
+				!isSafeWorktreeSubcmd &&
+				!isReadOnlyConfig &&
+				!approvedConfigWrite) ||
 			(sub === "push" && (git.repositoryOverride || git.configOverride))
 		) {
 			if (enforceOnUnmatched || (sub === "push" && git.pathUncertain)) {
@@ -1661,11 +1691,11 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 
 		if (sub === "config") {
 			gitConfigCount++;
-			if (isReadOnlyConfig) {
+			if (isReadOnlyConfig || approvedConfigWrite) {
 				safeKinds.add("config");
 				continue;
 			}
-			allGitConfigsReadOnly = false;
+			allGitConfigsAllowed = false;
 		}
 		if (sub === "worktree" && git.argv[2] === "remove") {
 			gitWorktreeRemoveCount++;
@@ -1707,6 +1737,9 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		allUnitsSafe = false;
 	}
 
+	if (input.baseKind === "unmatched" && analysis?.single && approvedConfigWrites?.size) {
+		return { kind: "allow" };
+	}
 	if (cliVerdict.kind === "allow" && input.baseKind === "prompt" && /^marut\b/u.test(input.basePromptMatch ?? "")) {
 		return { kind: "allow" };
 	}
@@ -1718,7 +1751,11 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		if (gitDiscardCount > 0 && allGitDiscardsInWorktree && isBroadGitPromptRule(promptMatch, "worktree-discard")) {
 			return { kind: "allow" };
 		}
-		if (gitConfigCount > 0 && allGitConfigsReadOnly && isBroadGitPromptRule(promptMatch, "config")) {
+		if (
+			gitConfigCount > 0 &&
+			allGitConfigsAllowed &&
+			(approvedConfigWrites ? isBroadGitConfigPrompt(promptMatch) : isBroadGitPromptRule(promptMatch, "config"))
+		) {
 			return { kind: "allow" };
 		}
 		if (

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Bash CLI policies can allow literal Git config key reads and `config get`/`list` while still prompting for writes.
+- Bash CLI policies can allow repository-local Git identity setup for named keys without allowing other configuration writes.
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.
 - Proven-safe Git feature pushes no longer prompt just because tests or repository scripts run first in the same worktree.
 - Bash allow rules for `rm`, `rmdir`, and `unlink` now require approval for any path that is not individually allowed or cannot be determined before execution.

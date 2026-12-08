@@ -73,7 +73,32 @@ export function matchesKeyRead(
 	return key !== undefined && !key.includes("=") && new RegExp(read.keyPattern, "u").test(key);
 }
 
-function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPolicyVerdict {
+function matchesKeyWrite(
+	argv: readonly string[],
+	start: number,
+	write: NonNullable<BashCliSubcommandPolicy["allowKeyWrite"]>,
+): boolean {
+	if (write.verb === "set" && argv[start] === "set") start++;
+	if (argv[start] === "--local" && write.scopeFlags.includes("--local")) start++;
+	if (argv.length !== start + 2) return false;
+	const key = argv[start]!;
+	if ((key !== "user.name" && key !== "user.email") || !write.keys.includes(key)) return false;
+	const value = argv[start + 1]!;
+	return value === "-" || !value.startsWith("-");
+}
+
+/** The generic patterns this policy may supersede; narrower Git rules remain binding. */
+export function isBroadGitConfigPrompt(pattern: string): boolean {
+	return /^git (?:-C \* )?config(?: \*)?$/u.test(pattern);
+}
+
+type AuthorizeKeyWrite<Unit> = (unit: Unit, cli: string, subcommand: string) => boolean;
+
+function evaluateUnit<Unit extends ArgvCommandUnit>(
+	unit: Unit,
+	policies: BashCliPolicies,
+	authorizeKeyWrite?: AuthorizeKeyWrite<Unit>,
+): CliPolicyVerdict {
 	const unknown = new Set(unit.unknown);
 	const unwrapped = unwrapArgv(unit.argv, unknown);
 	if (!unwrapped) return { kind: "none" };
@@ -183,6 +208,11 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 	) {
 		return { kind: "allow" };
 	}
+	if (subPolicy.allowKeyWrite && unknown.size === 0 && matchesKeyWrite(argv, restStart, subPolicy.allowKeyWrite)) {
+		return authorizeKeyWrite?.(unit, unwrapped.cli, subcommand)
+			? { kind: "allow" }
+			: { kind: "prompt", reason: `${unwrapped.cli} ${subcommand} (unproven key write scope)` };
+	}
 
 	// Check allowVerbs against the first positional (non-flag) argument after the subcommand.
 	if (!subPolicy.allowKeyRead && allowVerbs.length > 0) {
@@ -241,9 +271,10 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
  *
  * Precedence across units: `deny` > `prompt` > `allow` (only when every unit matched `allow`) > `none`.
  */
-export function evaluateBashCliPolicies(
-	units: readonly ArgvCommandUnit[],
+export function evaluateBashCliPolicies<Unit extends ArgvCommandUnit>(
+	units: readonly Unit[],
 	policies: BashCliPolicies | undefined,
+	authorizeKeyWrite?: AuthorizeKeyWrite<Unit>,
 ): CliPolicyVerdict {
 	if (!policies || Object.keys(policies).length === 0 || units.length === 0) {
 		return { kind: "none" };
@@ -254,7 +285,7 @@ export function evaluateBashCliPolicies(
 
 	for (const unit of units) {
 		if (unit.argv.length === 0) continue;
-		const verdict = evaluateUnit(unit, policies);
+		const verdict = evaluateUnit(unit, policies, authorizeKeyWrite);
 		if (verdict.kind === "deny") return verdict;
 		if (verdict.kind === "prompt") {
 			promptVerdict ??= verdict;

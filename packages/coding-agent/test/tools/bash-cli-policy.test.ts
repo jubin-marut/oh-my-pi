@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { BashCliPolicies } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import type { BashApprovalPatternRule, BashCliPolicies } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -74,9 +74,14 @@ const GIT_READ_POLICIES: BashCliPolicies = {
 	},
 };
 
-function makeBash(cliPolicies: BashCliPolicies = CLI_POLICIES, cwd = "/tmp") {
+function makeBash(
+	cliPolicies: BashCliPolicies = CLI_POLICIES,
+	cwd = "/tmp",
+	patterns: BashApprovalPatternRule[] = [],
+) {
 	const settings = Settings.isolated({
 		"bash.cliPolicies": cliPolicies,
+		"bash.patterns": patterns,
 	});
 	const session = {
 		cwd,
@@ -87,6 +92,81 @@ function makeBash(cliPolicies: BashCliPolicies = CLI_POLICIES, cwd = "/tmp") {
 	} as unknown as ToolSession;
 	return new BashTool(session);
 }
+
+describe("opt-in Git identity writes", () => {
+	const git = GIT_READ_POLICIES.git!;
+	const policies: BashCliPolicies = {
+		git: {
+			...git,
+			subcommands: {
+				...git.subcommands,
+				config: {
+					...git.subcommands.config,
+					allowKeyWrite: { keys: ["user.name", "user.email"], scopeFlags: ["--local"], verb: "set" },
+				},
+			},
+		},
+	};
+	const bash = makeBash(policies, "/private/tmp", [
+		{ match: "git config *", approval: "prompt" },
+		{ match: "git -C * config *", approval: "prompt" },
+		{ match: "git tag *", approval: "prompt" },
+	]);
+	const resolve = (command: string) => resolveApproval(bash, { command }, "yolo");
+
+	it.each([
+		"git config user.email t@t",
+		"git config --local user.name 'Test User'",
+		"git config set user.email x",
+		"git config set --local user.name 'Test User'",
+		"git -C fixture config user.email x",
+		"git init -q worktree; cd worktree; git config user.email t@t; git config user.name t; git commit -m test",
+	])("allows %s", command => {
+		expect(resolve(command).policy).toBe("allow");
+	});
+
+	it.each([
+		"git config --global user.email x",
+		"git config --system user.email x",
+		"git config set --worktree user.email x",
+		"git config --file=/tmp/x user.email x",
+		"git config -f /tmp/x user.email x",
+		"git config --blob=HEAD:config user.email x",
+		"git config core.hooksPath /tmp/x",
+		"git config include.path /tmp/x",
+		"git config alias.x cmd",
+		"git config gpg.program cmd",
+		"git config credential.helper cmd",
+		"git config diff.tool.command cmd",
+		"git config --add user.email x",
+		"git config --unset user.email",
+		"git config --replace-all user.email x",
+		"git config \"$KEY\" x",
+		"git config user.name \"$VALUE\"",
+		'KEY=user.email; git config "$KEY" x',
+		'VALUE=t; git config user.name "$VALUE"',
+		"git config set user.name x y",
+		"git config user.name x --global",
+		"GIT_CONFIG=/tmp/x git config user.email x",
+		"export GIT_CONFIG=/tmp/x; git config user.email x",
+		"git -C fixture config user.email x; git config --global user.name t",
+	])("prompts for %s", command => {
+		expect(resolve(command).policy).toBe("prompt");
+	});
+
+	it("keeps another shell segment's restriction after discarding the broad config prompt", () => {
+		expect(resolve("git config user.email x; git tag release")).toMatchObject({
+			policy: "prompt",
+			reason: expect.stringContaining("git tag *"),
+		});
+	});
+
+	it("allows the scoped write without a glob or permissive mode", () => {
+		const withoutGlobs = makeBash(policies, "/private/tmp");
+		expect(resolveApproval(withoutGlobs, { command: "git config user.email x" }, "always-ask"))
+			.toMatchObject({ policy: "allow", source: "tool" });
+	});
+});
 
 describe("Git read-only argv policy", () => {
 	const bash = makeBash(GIT_READ_POLICIES);
