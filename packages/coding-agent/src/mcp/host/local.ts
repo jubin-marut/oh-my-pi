@@ -103,6 +103,7 @@ class PipeEnd implements McpTunnel, ModuleTunnel {
 interface LocalUnit {
 	endpoint: McpEndpoint;
 	leases: number;
+	custodyRevision: number;
 }
 
 /** Construction parameters of {@link LocalMcpHost}. */
@@ -151,20 +152,35 @@ export class LocalMcpHost implements McpHostAccess {
 				idleMs: request.idleMs,
 				changed: () => {},
 			});
-			unit = { endpoint, leases: 0 };
+			unit = { endpoint, leases: 0, custodyRevision: 0 };
 			this.#units.set(key, unit);
 		}
 		unit.leases++;
+		unit.custodyRevision++;
 		const [sessionEnd, unitEnd] = PipeEnd.pair();
 		unit.endpoint.attach(unitEnd);
 		const held = unit;
 		let released = false;
+		let leaseId: string | undefined;
 		return {
 			tunnel: sessionEnd,
+			ownLease: async () => {
+				const childPid = held.endpoint.stdioPid;
+				if (released || this.#units.get(key) !== held || childPid === undefined) return;
+				leaseId ??= crypto.randomUUID();
+				return {
+					leaseId,
+					childPid,
+					tunnelBound: true as const,
+					exclusive: held.leases === 1,
+					custodyRevision: held.custodyRevision,
+				};
+			},
 			release: () => {
 				if (released) return;
 				released = true;
 				held.leases--;
+				held.custodyRevision++;
 				this.#collect(key, held);
 			},
 		};

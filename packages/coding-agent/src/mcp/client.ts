@@ -21,7 +21,7 @@ import {
 	type McpUpstreamStatus,
 	OmpMeta,
 } from "./host/contract";
-import { HostLink, type HostLinkReattach } from "./link";
+import { HostLink, type HostLinkReattach, McpUpstreamChangedError } from "./link";
 import {
 	MCP_SUBSCRIPTION_ACKNOWLEDGED,
 	type MCPDiscoverResult,
@@ -406,6 +406,10 @@ function assertComplete(connection: MCPServerConnection, method: string, result:
 	});
 }
 
+function upstreamOf(connection: MCPServerConnection) {
+	return connection.transport instanceof HostLink ? connection.transport.upstreamIdentity : undefined;
+}
+
 /**
  * Ask the server what it is and record the answer on `connection`, dropping
  * the catalogs memoized from before: capabilities, instructions and server
@@ -417,11 +421,13 @@ export async function discoverServer(
 	connection: MCPServerConnection,
 	options?: { signal?: AbortSignal },
 ): Promise<void> {
+	const upstream = upstreamOf(connection);
 	const result = await connection.transport.request<MCPDiscoverResult>(
 		"server/discover",
 		catalogParams(connection),
 		options,
 	);
+	if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 	assertComplete(connection, "server/discover", result);
 	if (!isRecord(result.capabilities)) {
 		throw new MCPTransportError({
@@ -536,10 +542,12 @@ async function listAll<R extends { nextCursor?: string }, T>(
 	items: (page: R) => T[],
 	options: { signal?: AbortSignal } | undefined,
 ): Promise<T[]> {
+	const upstream = upstreamOf(connection);
 	const all: T[] = [];
 	let cursor: string | undefined;
 	do {
 		const page = await connection.transport.request<R>(method, catalogParams(connection, cursor), options);
+		if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 		assertComplete(connection, method, page);
 		all.push(...items(page));
 		cursor = typeof page.nextCursor === "string" ? page.nextCursor : undefined;
@@ -584,8 +592,11 @@ async function requestWithInput<T>(
 	for (const ask of Object.keys(resolvers) as MCPAskMethod[]) Object.assign(capabilities, MCP_ASK_CAPABILITIES[ask]);
 	const requestOptions = { ...options, capabilities };
 	let attempt = params;
+	const upstream = method === "tools/call" ? upstreamOf(connection) : undefined;
 	for (let round = 0; round < MCP_MAX_ROUND_TRIPS; round++) {
+		if (upstream?.pid !== undefined && upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 		const result = await connection.transport.request<T | MCPInputRequiredResult>(method, attempt, requestOptions);
+		if (upstream?.pid !== undefined && upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 		if (resultTypeOf(result) === "complete") return result as T;
 		const { inputRequests, requestState } = result as MCPInputRequiredResult;
 		if (inputRequests === undefined && requestState === undefined) {
@@ -647,16 +658,19 @@ function elicitRequestOf(connection: MCPServerConnection, method: string, params
  */
 export async function listTools(
 	connection: MCPServerConnection,
-	options?: { signal?: AbortSignal },
+	options?: { signal?: AbortSignal; refresh?: boolean },
 ): Promise<MCPToolDefinition[]> {
 	if (!connection.capabilities.tools) return [];
-	connection.tools ??= await listAll<MCPToolsListResult, MCPToolDefinition>(
+	if (connection.tools && !options?.refresh) return connection.tools;
+	const upstream = upstreamOf(connection);
+	const tools = await listAll<MCPToolsListResult, MCPToolDefinition>(
 		connection,
 		"tools/list",
 		page => page.tools,
 		options,
 	);
-	return connection.tools;
+	if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
+	return (connection.tools = tools);
 }
 
 /**
@@ -683,16 +697,19 @@ export function serverSupportsTools(capabilities: MCPServerCapabilities): boolea
  */
 export async function listResources(
 	connection: MCPServerConnection,
-	options?: { signal?: AbortSignal },
+	options?: { signal?: AbortSignal; refresh?: boolean },
 ): Promise<MCPResource[]> {
 	if (!connection.capabilities.resources) return [];
-	connection.resources ??= await listAll<MCPResourcesListResult, MCPResource>(
+	if (connection.resources && !options?.refresh) return connection.resources;
+	const upstream = upstreamOf(connection);
+	const resources = await listAll<MCPResourcesListResult, MCPResource>(
 		connection,
 		"resources/list",
 		page => page.resources,
 		options,
 	);
-	return connection.resources;
+	if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
+	return (connection.resources = resources);
 }
 
 /**
@@ -705,19 +722,23 @@ export async function listResources(
  */
 export async function listResourceTemplates(
 	connection: MCPServerConnection,
-	options?: { signal?: AbortSignal },
+	options?: { signal?: AbortSignal; refresh?: boolean },
 ): Promise<MCPResourceTemplate[]> {
 	if (!connection.capabilities.resources) return [];
-	if (connection.resourceTemplates) return connection.resourceTemplates;
+	if (connection.resourceTemplates && !options?.refresh) return connection.resourceTemplates;
+	const upstream = upstreamOf(connection);
 	try {
-		connection.resourceTemplates = await listAll<MCPResourceTemplatesListResult, MCPResourceTemplate>(
+		const templates = await listAll<MCPResourceTemplatesListResult, MCPResourceTemplate>(
 			connection,
 			"resources/templates/list",
 			page => page.resourceTemplates,
 			options,
 		);
+		if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
+		return (connection.resourceTemplates = templates);
 	} catch (error) {
 		if (!(error instanceof MCPTransportError) || error.code !== MCPErrorCode.MethodNotFound) throw error;
+		if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 		connection.resourceTemplates = [];
 	}
 	return connection.resourceTemplates;
@@ -783,16 +804,19 @@ export function serverSupportsResources(capabilities: MCPServerCapabilities): bo
  */
 export async function listPrompts(
 	connection: MCPServerConnection,
-	options?: { signal?: AbortSignal },
+	options?: { signal?: AbortSignal; refresh?: boolean },
 ): Promise<MCPPrompt[]> {
 	if (!connection.capabilities.prompts) return [];
-	connection.prompts ??= await listAll<MCPPromptsListResult, MCPPrompt>(
+	if (connection.prompts && !options?.refresh) return connection.prompts;
+	const upstream = upstreamOf(connection);
+	const prompts = await listAll<MCPPromptsListResult, MCPPrompt>(
 		connection,
 		"prompts/list",
 		page => page.prompts,
 		options,
 	);
-	return connection.prompts;
+	if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
+	return (connection.prompts = prompts);
 }
 
 /**

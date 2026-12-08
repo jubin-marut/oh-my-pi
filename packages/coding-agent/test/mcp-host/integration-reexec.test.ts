@@ -116,6 +116,8 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 			expect(manager.getServerRuntime(MODERN)).toMatchObject({ state: "running", pid: modernBefore.pid });
 			const unitsBefore = await mcpUnits(daemon);
 			expect(unitsBefore.map(unit => unit.pids).sort()).toEqual([[modernBefore.pid], [legacyBefore.pid]].sort());
+			const leaseBefore = await manager.ownLease(LEGACY);
+			expect(leaseBefore).toMatchObject({ childPid: legacyBefore.pid, exclusive: true });
 
 			expect(await forceDaemonReexec()).toBe(true);
 
@@ -148,6 +150,15 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 			} finally {
 				after.close();
 			}
+			const leaseAfter = await waitFor(
+				async () => {
+					const lease = await manager.ownLease(LEGACY);
+					return lease && lease.leaseId !== leaseBefore?.leaseId ? lease : undefined;
+				},
+				"the same child acquired through a fresh lease",
+				WAIT_MS,
+			);
+			expect(leaseAfter).toMatchObject({ childPid: legacyBefore.pid, exclusive: true });
 
 			// Same processes, counters continued; the handshake-era session was not initialized again.
 			const lastModernCallAt = Date.now();

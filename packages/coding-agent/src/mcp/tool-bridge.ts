@@ -21,6 +21,7 @@ import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { callTool } from "./client";
 import { elicitHandler } from "./elicitation";
 import { formatMCPToolFailure, MCPTransportError } from "./errors";
+import { HostLink, type McpUpstreamIdentity, McpUpstreamChangedError } from "./link";
 import { insufficientScopeOf } from "./oauth-discovery";
 import type {
 	MCPAuthChallenge,
@@ -874,6 +875,7 @@ export function deduplicateMCPToolsByName<T extends MCPToolOriginSource>(tools: 
  * CustomTool wrapping an MCP tool with an active connection.
  */
 export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
+	readonly #catalogUpstream: McpUpstreamIdentity | undefined;
 	readonly name: string;
 	/**
 	 * Name this tool had before digits were kept in minted names, if different.
@@ -918,6 +920,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		private readonly reconnect?: MCPReconnect,
 		private readonly observeCall?: MCPToolCallObserver,
 	) {
+		if (connection.transport instanceof HostLink) this.#catalogUpstream = connection.transport.upstreamIdentity;
 		this.name = createMCPToolName(connection.name, tool.name);
 		this.legacyName = createLegacyMCPToolName(connection.name, tool.name);
 		this.label = `${connection.name}/${tool.name}`;
@@ -936,11 +939,30 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		signal?: AbortSignal,
 	): Promise<CustomToolResult<MCPToolDetails>> {
 		const settle = this.observeCall?.(toolCallId);
+		let result: CustomToolResult<MCPToolDetails>;
 		try {
-			return await this.#call(params, onUpdate, ctx, signal);
+			result = await this.#call(params, onUpdate, ctx, signal);
 		} finally {
 			await settle?.();
 		}
+		if (this.#catalogExpired()) {
+			return buildErrorResult(
+				new McpUpstreamChangedError(),
+				this.connection.name,
+				this.tool.name,
+				this.connection._source?.provider,
+				this.connection._source?.providerName,
+			);
+		}
+		return result;
+	}
+
+	#catalogExpired(): boolean {
+		const link = this.connection.transport;
+		return (
+			this.#catalogUpstream?.pid !== undefined &&
+			(!(link instanceof HostLink) || link.upstreamIdentity !== this.#catalogUpstream)
+		);
 	}
 
 	async #call(
@@ -950,6 +972,15 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		signal?: AbortSignal,
 	): Promise<CustomToolResult<MCPToolDetails>> {
 		throwIfAborted(signal);
+		if (this.#catalogExpired()) {
+			return buildErrorResult(
+				new McpUpstreamChangedError(),
+				this.connection.name,
+				this.tool.name,
+				this.connection._source?.provider,
+				this.connection._source?.providerName,
+			);
+		}
 		const args = await prepareOutboundArgs(params, this.tool.inputSchema, ctx);
 		const provider = this.connection._source?.provider;
 		const providerName = this.connection._source?.providerName;
@@ -962,6 +993,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		};
 
 		try {
+			if (this.#catalogExpired()) throw new McpUpstreamChangedError();
 			const attempt = await callToolWithAuthRetry(this.connection, this.tool.name, args, this.reconnect, options);
 			if (attempt.error !== undefined) {
 				return buildErrorResult(attempt.error, this.connection.name, this.tool.name, provider, providerName);
@@ -995,6 +1027,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 					const retryProvider = newConn._source?.provider ?? provider;
 					const retryProviderName = newConn._source?.providerName ?? providerName;
 					try {
+						if (this.#catalogExpired()) throw new McpUpstreamChangedError();
 						const result = await callTool(newConn, this.tool.name, args, options);
 						return await buildResult(
 							result,

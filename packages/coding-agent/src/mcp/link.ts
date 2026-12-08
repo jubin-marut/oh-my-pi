@@ -24,6 +24,7 @@ import {
 	type McpServerSpec,
 	type McpUpstreamStatus,
 	mcpIdentity,
+	OmpMeta,
 } from "./host/contract";
 import { routeProgressNotification, withProgressToken } from "./progress";
 import { MCP_SUBSCRIPTION_ACKNOWLEDGED, MCPErrorCode, subscriptionIdOf, withRequestMeta } from "./protocol";
@@ -74,7 +75,19 @@ export interface HostLinkReattach {
 	identityChanged: boolean;
 }
 
+/** Native attachment identity, updated only when its actual child is replaced. */
+export interface McpUpstreamIdentity {
+	readonly pid?: number;
+}
+
+export class McpUpstreamChangedError extends Error {
+	constructor() {
+		super("MCP upstream changed; wait for its current catalog and retry");
+	}
+}
+
 interface PendingRequest {
+	upstream?: McpUpstreamIdentity;
 	resolve(value: unknown): void;
 	reject(error: Error): void;
 	onProgress?: MCPRequestOptions["onProgress"];
@@ -120,6 +133,7 @@ export class HostLink implements MCPTransport {
 	#access: McpHostAccess | undefined;
 	#offReconnect: (() => void) | undefined;
 	#attached: Attached | undefined;
+	#upstream: { pid?: number } = {};
 	/**
 	 * Bumped whenever the attachment is superseded: lost, retargeted, closed.
 	 * Whatever was started for an earlier value — an attach, a credential
@@ -191,6 +205,16 @@ export class HostLink implements MCPTransport {
 	/** The latest upstream status the host reported, if any. */
 	get status(): McpUpstreamStatus | undefined {
 		return this.#status;
+	}
+
+	get upstreamIdentity(): McpUpstreamIdentity {
+		return this.#upstream;
+	}
+
+	async ownLease() {
+		const attached = this.#attached;
+		const lease = await attached?.host.ownLease?.();
+		return this.#attached === attached ? lease : undefined;
 	}
 
 	/**
@@ -386,6 +410,7 @@ export class HostLink implements MCPTransport {
 		const attached: Attached = { host, era, backlog: [], draining: false };
 		const decoder = new JsonLineDecoder();
 		this.#attached = attached;
+		this.#upstream = {};
 		this.#everAttached = true;
 		host.tunnel.start(
 			chunk => {
@@ -458,6 +483,7 @@ export class HostLink implements MCPTransport {
 				previous?.host.tunnel.close();
 				previous?.host.release();
 			}
+			if (this.#generation !== generation) return;
 			this.#retaking = undefined;
 			// Compared after the attach: its era probe may have refreshed the credentials too.
 			const identityChanged =
@@ -523,10 +549,12 @@ export class HostLink implements MCPTransport {
 		try {
 			for (;;) {
 				await attached.host.tunnel.drained();
+				if (this.#attached !== attached) return;
 				let full = false;
 				while (!full) {
 					const next = attached.backlog.shift();
 					if (next === undefined) break;
+					if (next.id !== undefined && !this.#pending.has(next.id)) continue;
 					full = !attached.host.tunnel.send(next.line);
 				}
 				if (!full) return;
@@ -539,6 +567,9 @@ export class HostLink implements MCPTransport {
 	}
 
 	#receive(attached: Attached, line: string): void {
+		// A retired tunnel can still deliver buffered frames. Only the current attachment
+		// can resolve its owner's requests or publish child/catalog notifications.
+		if (this.#attached !== attached) return;
 		try {
 			const message: unknown = JSON.parse(line);
 			if (!isRecord(message)) return;
@@ -588,6 +619,16 @@ export class HostLink implements MCPTransport {
 			const status = UpstreamStatus(params);
 			if (status instanceof type.errors) return;
 			this.#status = status;
+			if (status.state === "running" && status.pid !== undefined) {
+				if (this.#upstream.pid !== undefined && this.#upstream.pid !== status.pid) {
+					this.#upstream = { pid: status.pid };
+					for (const request of this.#pending.values()) {
+						if (request.upstream) request.reject(new McpUpstreamChangedError());
+					}
+				} else {
+					this.#upstream.pid = status.pid;
+				}
+			}
 			this.onStatus?.(status);
 			return;
 		}
@@ -706,6 +747,7 @@ export class HostLink implements MCPTransport {
 		const attached = this.#attached;
 		if (!attached) throw this.#notConnected();
 		if (signal?.aborted) throw abortReason(signal);
+		const upstream = method === LISTEN_METHOD ? undefined : this.#upstream;
 
 		const id = ++this.#lastId;
 		const generation = this.#generation;
@@ -713,11 +755,18 @@ export class HostLink implements MCPTransport {
 		const progressSink = options?.onProgress;
 		let line: string;
 		try {
+			const wireParams = withRequestMeta(
+				progressSink ? withProgressToken(params, id) : params,
+				options?.capabilities,
+			);
+			if (method === "tools/call" && upstream?.pid !== undefined && isRecord(wireParams._meta)) {
+				wireParams._meta[OmpMeta.childPid] = upstream.pid;
+			}
 			line = encodeJsonLine({
 				jsonrpc: "2.0",
 				id,
 				method,
-				params: withRequestMeta(progressSink ? withProgressToken(params, id) : params, options?.capabilities),
+				params: wireParams,
 			});
 		} catch (error) {
 			// Nothing was sent and sending it again cannot go better.
@@ -781,6 +830,7 @@ export class HostLink implements MCPTransport {
 		};
 
 		this.#pending.set(id, {
+			upstream,
 			onProgress: progressSink
 				? progress => {
 						if (timer) armTimer();
@@ -796,7 +846,7 @@ export class HostLink implements MCPTransport {
 						}
 					: undefined,
 			resolve: value => {
-				settle(undefined, value);
+				settle(upstream && upstream !== this.#upstream ? new McpUpstreamChangedError() : undefined, value);
 			},
 			reject: error => {
 				settle(error);
@@ -807,6 +857,10 @@ export class HostLink implements MCPTransport {
 
 		try {
 			options?.onRequestId?.(id);
+			if (this.#attached !== attached || (upstream && upstream !== this.#upstream)) {
+				settle(new McpUpstreamChangedError());
+				return promise;
+			}
 			this.#writeLine(attached, line, id);
 			sent = true;
 		} catch (error) {

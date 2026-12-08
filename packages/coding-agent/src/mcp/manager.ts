@@ -39,7 +39,7 @@ import {
 } from "./config";
 import { validateServerName } from "./config-writer";
 import { type McpHostAccess, type McpUpstreamStatus, mcpIdentity } from "./host/contract";
-import type { HostLinkReattach } from "./link";
+import { type HostLinkReattach, type McpUpstreamIdentity, McpUpstreamChangedError } from "./link";
 import { setGeneratedHeader } from "./host/header-policy";
 import {
 	lookupMcpOAuthCredential,
@@ -73,6 +73,7 @@ export type MCPConfigLoader = (cwd: string, options?: LoadMCPConfigsOptions) => 
 type ToolLoadResult = {
 	connection: HostedMCPConnection;
 	serverTools: MCPToolDefinition[];
+	upstream: McpUpstreamIdentity;
 };
 
 /**
@@ -1163,8 +1164,16 @@ export class MCPManager implements MCPManagerApi {
 
 			const toolsPromise = connectionPromise.then(async connection => {
 				try {
-					const serverTools = await listTools(connection);
-					return { connection, serverTools };
+					let upstream = connection.transport.upstreamIdentity;
+					try {
+						const serverTools = await listTools(connection);
+						return { connection, serverTools, upstream };
+					} catch (error) {
+						if (!(error instanceof McpUpstreamChangedError)) throw error;
+						upstream = connection.transport.upstreamIdentity;
+						const serverTools = await listTools(connection, { refresh: true });
+						return { connection, serverTools, upstream };
+					}
 				} catch (error) {
 					// Detach and delete synchronously, then close in the background:
 					// awaiting the close here would keep
@@ -1189,11 +1198,14 @@ export class MCPManager implements MCPManagerApi {
 			};
 			let retrying = false;
 			const startupUpdate = toolsPromise
-				.then(async ({ connection, serverTools }) => {
+				.then(async ({ connection, serverTools, upstream }) => {
 					if (this.#pendingToolLoads.get(name) !== toolsPromise) return;
 					this.#pendingToolLoads.delete(name);
-					this.#publishServerTools(name, connection, serverTools);
-					await this.#notifyOwnerToolsChanged();
+					if (connection.transport.upstreamIdentity !== upstream) await this.refreshServerTools(name);
+					else {
+						this.#publishServerTools(name, connection, serverTools);
+						await this.#notifyOwnerToolsChanged();
+					}
 
 					notify({ type: "connected", serverName: name });
 					void this.#loadServerResourcesAndPrompts(name, connection);
@@ -1262,10 +1274,12 @@ export class MCPManager implements MCPManagerApi {
 				if (task.tracked.status === "fulfilled") {
 					const value = task.tracked.value;
 					if (!value) continue;
-					const { connection, serverTools } = value;
+					const { connection, serverTools, upstream } = value;
 					connectedServers.add(name);
 					// The startup update publishes them too; a disconnect in between already dropped the server.
-					if (this.#connections.get(name) === connection) this.#publishServerTools(name, connection, serverTools);
+					if (this.#connections.get(name) === connection && connection.transport.upstreamIdentity === upstream) {
+						this.#publishServerTools(name, connection, serverTools);
+					}
 				} else if (task.tracked.status === "rejected") {
 					// disconnectAll aborted this handshake inside the startup window: torn down, not failed.
 					if (isAbortedHandshake(task.connectSignal, task.tracked.reason)) continue;
@@ -1577,6 +1591,13 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	getConnection(name: string): MCPServerConnection | undefined {
 		return this.#connections.get(name);
+	}
+
+	async ownLease(name: string) {
+		if (!this.#ready.has(name)) return;
+		const connection = this.#connections.get(name);
+		const lease = await connection?.transport.ownLease();
+		return this.#connections.get(name) === connection && this.#ready.has(name) ? lease : undefined;
 	}
 
 	/**
@@ -2180,10 +2201,22 @@ export class MCPManager implements MCPManagerApi {
 		signal?: AbortSignal,
 	): Promise<{ catalog: Promise<void> }> {
 		this.#ready.delete(name);
-		await discoverServer(connection, { signal });
-		const serverTools = await listTools(connection, { signal });
-		if (this.#connections.get(name) !== connection) return { catalog: Promise.resolve() };
-		this.#publishServerTools(name, connection, serverTools);
+		for (;;) {
+			const upstream = connection.transport.upstreamIdentity;
+			try {
+				await discoverServer(connection, { signal });
+				const serverTools = await listTools(connection, { signal });
+				if (this.#connections.get(name) !== connection) return { catalog: Promise.resolve() };
+				if (connection.transport.upstreamIdentity !== upstream) continue;
+				this.#publishServerTools(name, connection, serverTools);
+				break;
+			} catch (error) {
+				if (!(error instanceof McpUpstreamChangedError) || connection.transport.upstreamIdentity === upstream) {
+					throw error;
+				}
+				if (this.#connections.get(name) !== connection) return { catalog: Promise.resolve() };
+			}
+		}
 		this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		// A listing begun before the reload describes what the server offered then.
 		this.#pendingResourceRefresh.delete(name);
@@ -2219,6 +2252,7 @@ export class MCPManager implements MCPManagerApi {
 		resolvedConfig: MCPServerConfig,
 		scope: ServerScope,
 	): Promise<HostedMCPConnection> {
+		let lastChildPid: number | undefined;
 		return connectToServer(name, resolvedConfig, {
 			signal: scope.signal,
 			cwd: this.cwd,
@@ -2227,13 +2261,28 @@ export class MCPManager implements MCPManagerApi {
 			access: this.hostAccess,
 			roots: () => projectRoots(this.cwd),
 			onNotification: (method, params) => {
-				this.#handleServerNotification(name, method, params);
+				if (this.#serverScopes.get(name) === scope) this.#handleServerNotification(name, method, params);
 			},
 			// A connect given up on may still attach and report; only the registered one speaks for the server.
 			onStatus: status => {
-				if (this.#serverScopes.get(name) === scope) this.#runtimes.set(name, status);
+				if (this.#serverScopes.get(name) !== scope) return;
+				this.#runtimes.set(name, status);
+				if (status.state !== "running" || status.pid === undefined) return;
+				const changed = lastChildPid !== undefined && lastChildPid !== status.pid;
+				lastChildPid = status.pid;
+				// A modern stdio child can restart inside the existing tunnel with a different catalog.
+				if (changed && this.#ready.has(name)) {
+					// Do not join an in-flight catalog lookup for the superseded child.
+					this.#pendingResourceRefresh.delete(name);
+					void Promise.allSettled([
+						this.refreshServerTools(name),
+						this.refreshServerResources(name),
+						this.refreshServerPrompts(name),
+					]);
+				}
 			},
-			onReattach: change => this.#linkReattached(name, change),
+			onReattach: change =>
+				this.#serverScopes.get(name) === scope ? this.#linkReattached(name, change) : undefined,
 			// From the first attach on: the era probe is where a stale token is refused first.
 			onAuthError: this.#authRefreshHook(config),
 		});
@@ -2319,7 +2368,11 @@ export class MCPManager implements MCPManagerApi {
 		this.#connections.set(name, connection);
 		this.#wireLink(name, connection);
 		try {
+			const upstream = connection.transport.upstreamIdentity;
 			const serverTools = await listTools(connection, { signal: scope.signal });
+			if (this.#connections.get(name) !== connection || connection.transport.upstreamIdentity !== upstream) {
+				throw new McpUpstreamChangedError();
+			}
 			this.#publishServerTools(name, connection, serverTools);
 			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 			void this.#loadServerResourcesAndPrompts(name, connection);
@@ -2400,8 +2453,7 @@ export class MCPManager implements MCPManagerApi {
 		const connection = this.#connections.get(name);
 		if (!connection) return;
 
-		// Clear cached tools
-		connection.tools = undefined;
+		const upstream = connection.transport.upstreamIdentity;
 
 		// Claimed before the request: only a list requested after a call's notice
 		// can hold the tools that call made the server add. A pass already in
@@ -2409,17 +2461,20 @@ export class MCPManager implements MCPManagerApi {
 		const callProvoked = this.#callProvokedToolRefreshes.delete(name);
 		let serverTools: MCPToolDefinition[];
 		try {
-			serverTools = await listTools(connection);
+			serverTools = await listTools(connection, { refresh: true });
 		} catch (error) {
-			if (callProvoked) this.#callProvokedToolRefreshes.add(name);
+			if (connection.transport.upstreamIdentity !== upstream) return;
+			if (callProvoked && this.#connections.get(name) === connection) this.#callProvokedToolRefreshes.add(name);
 			throw error;
 		}
+		if (this.#connections.get(name) !== connection || connection.transport.upstreamIdentity !== upstream) return;
 		const reconnect: MCPReconnect = options => this.reconnectServer(name, options);
 		const customTools = MCPTool.fromTools(connection, serverTools, reconnect, this.#observeToolCall(name));
 		if (callProvoked) this.#scopeAddedTools(name, customTools);
 
 		// Replace tools from this server
 		this.#replaceServerTools(name, customTools);
+		this.#ready.add(name);
 		await this.#notifyOwnerToolsChanged();
 	}
 
@@ -2441,17 +2496,17 @@ export class MCPManager implements MCPManagerApi {
 		const existing = this.#pendingResourceRefresh.get(name);
 		if (existing && existing.connection === connection) return existing.promise;
 
+		const upstream = connection.transport.upstreamIdentity;
+		const current = () =>
+			this.#connections.get(name) === connection && connection.transport.upstreamIdentity === upstream;
 		const doRefresh = async (): Promise<void> => {
-			// Clear cached resources
-			connection.resources = undefined;
-			connection.resourceTemplates = undefined;
-
 			// Reload. Template listing failures must not discard a successful
 			// resources/list — let both settle, then continue without templates.
 			const [resourcesResult, templatesResult] = await Promise.allSettled([
-				listResources(connection),
-				listResourceTemplates(connection),
+				listResources(connection, { refresh: true }),
+				listResourceTemplates(connection, { refresh: true }),
 			]);
+			if (!current()) return;
 			if (templatesResult.status === "rejected") {
 				logger.debug("Failed to list MCP resource templates", {
 					path: `mcp:${name}`,
@@ -2481,6 +2536,7 @@ export class MCPManager implements MCPManagerApi {
 				try {
 					const allUris = [...newUris];
 					await subscribeToResources(connection, allUris);
+					if (!current()) return;
 					const action = resolveSubscriptionPostAction(
 						this.#notificationsEnabled,
 						this.#notificationsEpoch,
@@ -2504,7 +2560,7 @@ export class MCPManager implements MCPManagerApi {
 
 		const promise = doRefresh()
 			.then(() => {
-				this.#emitCatalogChange({ serverName: name, kind: "resources" });
+				if (current()) this.#emitCatalogChange({ serverName: name, kind: "resources" });
 			})
 			.finally(() => {
 				const pending = this.#pendingResourceRefresh.get(name);
@@ -2552,8 +2608,9 @@ export class MCPManager implements MCPManagerApi {
 		const connection = this.#connections.get(name);
 		if (!connection || !serverSupportsPrompts(connection.capabilities)) return;
 
-		connection.prompts = undefined;
-		await listPrompts(connection);
+		const upstream = connection.transport.upstreamIdentity;
+		await listPrompts(connection, { refresh: true });
+		if (this.#connections.get(name) !== connection || connection.transport.upstreamIdentity !== upstream) return;
 
 		this.#onPromptsChanged?.(name);
 		this.#emitCatalogChange({ serverName: name, kind: "prompts" });

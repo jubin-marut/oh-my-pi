@@ -855,6 +855,22 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+export interface ExtensionMcpAccess {
+	/** Only the named server's live stdio lease held by this session. Never opens a connection. */
+	ownLease(serverName: string): Promise<
+		| {
+				serverName: string;
+				hostSessionId: string;
+				leaseId: string;
+				childPid: number;
+				tunnelBound: true;
+				exclusive: boolean;
+				custodyRevision: number;
+		  }
+		| undefined
+	>;
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -877,6 +893,8 @@ export interface ExtensionContext {
 	cwd: string;
 	/** Session manager (read-only) */
 	sessionManager: ReadonlySessionManager;
+	/** Read-only custody of this session's own MCP links, not inherited tool scopes. */
+	mcp?: ExtensionMcpAccess;
 	/** Model registry for API key resolution */
 	modelRegistry: ModelRegistry;
 	/** Calling session's `local://` root mapping for external tool bridges. */

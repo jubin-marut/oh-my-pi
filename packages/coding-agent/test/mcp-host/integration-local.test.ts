@@ -165,7 +165,7 @@ describe("MCP through the in-process host", () => {
 	);
 
 	it(
-		"an unused modern server stops after the idle window and the next call starts a new process",
+		"restarts an idle modern server without replaying the old catalog's tool call",
 		async () => {
 			const manager = await connected({ [MODERN]: modernConfig() }, IDLE_MS);
 			const firstPid = await whoami(manager);
@@ -173,8 +173,20 @@ describe("MCP through the in-process host", () => {
 			await waitFor(() => manager.getServerRuntime(MODERN)?.state === "idle", "idle stop");
 			await waitFor(() => !isAlive(firstPid), "idle server exit");
 			expect(manager.getServerRuntime(MODERN)?.pid).toBeUndefined();
+			const staleTool = manager.getTools().find(tool => tool.mcpToolName === "whoami");
+			if (!staleTool) throw new Error("missing idle child catalog");
+			const staleResult = await staleTool.execute(`call-${++callSeq}`, {}, noop, noCtx);
+			expect(staleResult.details?.isError).toBe(true);
+			await waitFor(
+				() => manager.getTools().some(tool => tool.mcpToolName === "whoami" && tool !== staleTool),
+				"replacement child's catalog",
+			);
 
-			const secondPid = await whoami(manager);
+			const { pid: secondPid, calls } = JSON.parse(await call(manager, MODERN, "whoami")) as {
+				pid: number;
+				calls: number;
+			};
+			expect(calls).toBe(1); // The rejected stale tool never ran on the replacement process.
 			expect(secondPid).not.toBe(firstPid);
 			expect(isAlive(secondPid)).toBe(true);
 		},

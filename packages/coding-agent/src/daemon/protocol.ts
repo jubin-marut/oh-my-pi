@@ -100,6 +100,15 @@ export interface OpenResult {
 	created: boolean;
 }
 
+export interface McpLeaseSnapshot {
+	leaseId: string;
+	childPid: number;
+	tunnelBound: true;
+	exclusive: boolean;
+	/** Changes when unit membership changes, even if it returns to one lease between observations. */
+	custodyRevision: number;
+}
+
 /** Control-mode operations. */
 export type DaemonOp =
 	| { op: "ping" }
@@ -109,6 +118,7 @@ export type DaemonOp =
 	| { op: "watch" }
 	| ({ op: "open" } & OpenRequest)
 	| { op: "release"; lease: string }
+	| { op: "mcp-own-lease"; lease: string }
 	| { op: "stop"; unit: UnitRef; timeoutMs: number; generation?: string }
 	/** Remove an adopted `proc` unit from the board without signalling its process. */
 	| { op: "detach"; unit: UnitRef }
@@ -173,6 +183,7 @@ export interface DaemonResults {
 	watch: Record<string, never>;
 	open: OpenResult;
 	release: Record<string, never>;
+	"mcp-own-lease": { lease?: McpLeaseSnapshot };
 	stop: { unit: UnitSnapshot };
 	/** The removed unit's last snapshot, not a process exit. */
 	detach: { unit: UnitSnapshot };
