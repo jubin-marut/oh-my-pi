@@ -974,6 +974,26 @@ function commandShellEffect(unit: CommandUnit): ParentShellEffect {
 	return effect;
 }
 
+// Native clause analysis admits a single simple command with literal
+// redirects, but rejects redirects that assign a variable or expand a word.
+function redirectedCommandPreservesShell(text: string, stages: readonly (readonly string[])[]): boolean {
+	const argv = stages.length === 1 ? stages[0] : undefined;
+	if (!argv || argv[0] === "set" || argv[0] === "printf" || parentShellEffect(argv) !== "none") return false;
+	const first = lexShellCommand(text).find(token => token.kind === "word");
+	return first?.value === argv[0];
+}
+
+function standaloneRedirectPreservesShell(text: string, dialect: SemanticBashGuardInput["dialect"]): boolean {
+	const parsed = analyzeBashApproval(`${text} && :`, dialect);
+	const clauses = parsed.andChain;
+	return (
+		clauses?.length === 2 &&
+		!parsed.hasComment &&
+		!parsed.restrictionIncomplete &&
+		redirectedCommandPreservesShell(text, clauses[0]!.stageCommands)
+	);
+}
+
 function unknownShellDirectory(dir: ApprovalDirectory): ApprovalDirectory {
 	return { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
 }
@@ -1219,8 +1239,9 @@ export function extractCommandUnits(
 						gitExecutionUncertain,
 					});
 				}
-				gitExecutionUncertain = true;
-				if (clause.syntacticallyStateful) {
+				const preservesShell = redirectedCommandPreservesShell(clause.text, clause.stageCommands);
+				gitExecutionUncertain ||= !preservesShell;
+				if (!preservesShell) {
 					dir = unknownShellDirectory(dir);
 				}
 			}
@@ -1295,6 +1316,10 @@ export function extractCommandUnits(
 		if (token.kind === "separator") {
 			if (comment && !token.raw.includes("\n")) continue;
 			comment = false;
+			if (!options.splitRedirects && isLiteralFdDuplication(tokens, i - 1)) {
+				curText += token.raw;
+				continue;
+			}
 			const boundary = options.splitRedirects
 				? /[;\n]|(?<![<>])[|&]/u.test(token.raw)
 				: /[;\n|&]/u.test(token.raw) && !/[<>]/u.test(token.raw);
@@ -1307,7 +1332,7 @@ export function extractCommandUnits(
 					const separator = token.raw.trim();
 					if (separator === "|") {
 						sawPipe = true;
-					} else if (!isLiteralFdDuplication(tokens, i - 1)) {
+					} else {
 						endGroup(i, separator === "" || separator === ";" || separator === "&&" || separator === "||");
 					}
 				}
@@ -1406,7 +1431,14 @@ export function extractCommandUnits(
 		// Do not model a guessed argv as a statement's parent-shell effects.
 		if (!options.splitRedirects) {
 			const parsed = analyzeBashApproval(seg.text, options.dialect);
-			const effect = parsed.single && !parsed.hasComment ? commandShellEffect(unit) : "unknown";
+			const effect = parsed.single && !parsed.hasComment
+				? commandShellEffect(unit)
+				: parsed.valid &&
+						!parsed.hasComment &&
+						/[<>]/u.test(seg.text) &&
+						standaloneRedirectPreservesShell(seg.text, options.dialect)
+					? "none"
+					: "unknown";
 			gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
 			if (effect === "directory") {
 				const beforeAnd = isAndSeparator(seg.after);
@@ -1414,8 +1446,8 @@ export function extractCommandUnits(
 					seg.start === 0 ||
 					((afterAnd || isSequentialSeparator(seg.before)) &&
 						analyzeBashApproval(`${tokens.slice(0, seg.start).map(t => t.raw).join("")}:`, options.dialect).valid);
-				// A cd on an && path can prove the cwd only for its successors
-				// on that path; an independent statement may run after failure.
+				// The left side of && can fail even under errexit. Only
+				// successors on that && path are guaranteed to see this cwd.
 				conditionalDirectory = beforeAnd;
 				dir = topLevel && (beforeAnd || (!afterAnd && isSequentialSeparator(seg.after)))
 					? directoryAfterCd(unit, dir)

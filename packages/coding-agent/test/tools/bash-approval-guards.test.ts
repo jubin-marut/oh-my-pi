@@ -242,6 +242,21 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			}
 		});
 	});
+	it("preserves cwd across redirected commands only on paths where cd succeeded", () => {
+		withGitRepo(repo => {
+			const bash = createBashTool({ "bash.patterns": [{ match: "git push *", approval: "prompt" }] }, { cwd: "/tmp" });
+			const publish = 'git add a b && git commit -q -m "x" && git push -u origin feature/topic 2>&1 | tail -n 2';
+			for (const [setup, policy] of [
+				[`cd ${repo} && ls .github 2>/dev/null &&`, "allow"],
+				[`set -e; cd ${repo}; ls .github 2>/dev/null;`, "allow"],
+				[`cd ${repo} && ls .github 2>&1 &&`, "allow"],
+				[`cd ${repo} && ls .github 2>/dev/null;`, "prompt"],
+				[`set -e; cd ${repo}/file.txt && ls .github 2>/dev/null;`, "prompt"],
+			] as const) {
+				expect(resolveApproval(bash, { command: `${setup} ${publish}` }, "yolo").policy, setup).toBe(policy);
+			}
+		});
+	});
 	it("proves scratch-worktree paths across loops, substitutions, and directory changes", () => {
 		withGitRepo(repo => {
 			const bash = createBashTool({ "bash.patterns": allowAll }, { cwd: "/tmp" });
