@@ -18,7 +18,7 @@
  * state and stays up until the unit stops. A restarted upstream starts clean.
  */
 import { isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
-import type { ChildSpawn, ManagedChild, ManagedChildState, ModuleTunnel, ModuleUnit } from "../../daemon/module";
+import type { ChildSpawn, ManagedChild, ManagedChildState, ModuleUnit } from "../../daemon/module";
 import { type MCPTransportKind, MCPTransportError, normalizeMCPTransportError } from "../errors";
 import {
 	hasResourceSubscriptions,
@@ -36,12 +36,15 @@ import {
 	encodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	matchesMcpLease,
 	MCP_NO_STORE,
+	MCP_OWN_TOOL_LEASE_CHANGED,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STALE_OK,
 	MCP_STATUS_METHOD,
 	type McpEra,
+	type McpLeasedTunnel,
 	type McpServerSpec,
 	type McpUpstreamExit,
 	type McpUpstreamStatus,
@@ -184,7 +187,7 @@ interface HostWork {
 
 /** One attached session: its tunnel, in-flight requests, subscriptions and roots. */
 class Link {
-	readonly tunnel: ModuleTunnel;
+	readonly tunnel: McpLeasedTunnel;
 	readonly decoder = new JsonLineDecoder();
 	/** Requests being served, by the link's own id. Removing an entry suppresses its response. */
 	readonly requests = new Map<RequestId, AbortController>();
@@ -194,7 +197,7 @@ class Link {
 	#queue: string[] = [];
 	#blocked = false;
 
-	constructor(tunnel: ModuleTunnel) {
+	constructor(tunnel: McpLeasedTunnel) {
 		this.tunnel = tunnel;
 	}
 
@@ -562,7 +565,7 @@ export class McpEndpoint implements ModuleUnit {
 		return this.#links.size > 0 && (this.#starting !== undefined || this.#hostWork.size > 0);
 	}
 
-	attach(tunnel: ModuleTunnel): void {
+	attach(tunnel: McpLeasedTunnel): void {
 		if (this.#stopped) {
 			tunnel.close();
 			return;
@@ -609,6 +612,10 @@ export class McpEndpoint implements ModuleUnit {
 
 	get stdioPid(): number | undefined {
 		return this.#spec.transport === "stdio" && this.#state === "running" ? this.#current?.peer.pid : undefined;
+	}
+
+	get exclusiveTunnel(): boolean {
+		return this.#links.size === 1;
 	}
 
 	// ── links ────────────────────────────────────────────────────────────────
@@ -716,6 +723,21 @@ export class McpEndpoint implements ModuleUnit {
 			link.send(errorResponse(id, { code: INVALID_REQUEST, message: `Request id ${id} is already in use` }));
 			return;
 		}
+		const expectedLease = method === "tools/call" ? meta[OmpMeta.ownToolLease] : undefined;
+		let ownedPeer: PeerRecord | undefined;
+		if (expectedLease !== undefined) {
+			ownedPeer = this.#current;
+			const lease = link.tunnel.ownMcpLease?.();
+			if (
+				!ownedPeer ||
+				link.closed ||
+				lease?.childPid !== this.stdioPid ||
+				!matchesMcpLease(lease, expectedLease)
+			) {
+				link.send(errorResponse(id, { code: MCP_OWN_TOOL_LEASE_CHANGED, message: "MCP tool lease changed" }));
+				return;
+			}
+		}
 		const token = meta[MCPMeta.progressToken];
 		const forwarded = { ...params, _meta: upstreamMeta(meta) };
 		this.#meta = forwarded._meta;
@@ -743,6 +765,7 @@ export class McpEndpoint implements ModuleUnit {
 				controller.signal,
 				onProgress,
 				method === "tools/call" && typeof childPid === "number" ? childPid : undefined,
+				ownedPeer,
 			);
 			response = { jsonrpc: "2.0", id, result };
 		} catch (error) {
@@ -762,6 +785,7 @@ export class McpEndpoint implements ModuleUnit {
 		signal: AbortSignal,
 		onProgress: ((progress: Record<string, unknown>) => void) | undefined,
 		expectedPid?: number,
+		ownedPeer?: PeerRecord,
 	): Promise<Record<string, unknown>> {
 		// The store is bypassed for results that are not cacheable, for stateful units,
 		// for MRTR retries, and on request.
@@ -774,9 +798,9 @@ export class McpEndpoint implements ModuleUnit {
 		) {
 			this.#served = link;
 			try {
-				return await this.#call(method, params, { signal, onProgress, expectedPid });
+				return await this.#call(method, params, { signal, onProgress, expectedPid, ownedPeer });
 			} catch (error) {
-				this.#noteUnknownTool(method, error);
+				if (!ownedPeer) this.#noteUnknownTool(method, error);
 				throw error;
 			}
 		}
@@ -813,13 +837,19 @@ export class McpEndpoint implements ModuleUnit {
 	async #call(
 		method: string,
 		params: Record<string, unknown>,
-		options: { signal: AbortSignal; onProgress?: (progress: Record<string, unknown>) => void; expectedPid?: number },
+		options: {
+			signal: AbortSignal;
+			onProgress?: (progress: Record<string, unknown>) => void;
+			expectedPid?: number;
+			ownedPeer?: PeerRecord;
+		},
 	): Promise<Record<string, unknown>> {
 		this.#inflight++;
 		this.#armIdle();
 		let record: PeerRecord | undefined;
 		try {
-			record = await this.#awaitPeer(options.signal);
+			// A guarded dispatch reaches the checked peer without starting or awaiting another child.
+			record = options.ownedPeer ?? (await this.#awaitPeer(options.signal));
 			options.signal.throwIfAborted();
 			if (
 				options.expectedPid !== undefined &&

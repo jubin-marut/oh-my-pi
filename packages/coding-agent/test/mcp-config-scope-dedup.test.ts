@@ -65,12 +65,27 @@ describe("MCP scope filtering precedes connection-equivalence deduplication", ()
 		},
 	);
 
+	test("preserves exact extension tool opt-ins from native and standalone config, but ignores malformed lists", async () => {
+		await writeMcpJson(dirs.agent, {
+			native: { command: "native-mcp", extensionCallable: ["raw.tool"] },
+		});
+		await writeMcpJson(dirs.project, {
+			standalone: { command: "standalone-mcp", extensionCallable: ["raw-tool"] },
+			malformed: { command: "malformed-mcp", extensionCallable: ["raw.tool", 123] },
+		});
+		const { configs } = await loadAllMCPConfigs(dirs.project, { filterExa: false });
+		expect(configs.native).toMatchObject({ extensionCallable: ["raw.tool"] });
+		expect(configs.standalone).toMatchObject({ extensionCallable: ["raw-tool"] });
+		expect(configs.malformed).toBeDefined();
+		expect(configs.malformed).not.toHaveProperty("extensionCallable");
+	});
+
 	test("effective extension roots survive scopeless MCP rediscovery", async () => {
 		await using extension = await TempDir.create("@omp-mcp-extension-");
 		const extensionDir = extension.path();
 		await fs.writeFile(
 			path.join(extensionDir, ".mcp.json"),
-			JSON.stringify({ mcpServers: { extensionserver: { command: "extension-mcp" } } }),
+			JSON.stringify({ mcpServers: { extensionserver: { command: "extension-mcp", extensionCallable: ["raw.tool"] } } }),
 		);
 
 		const withEffectiveRoots = await loadAllMCPConfigs(dirs.project, {
@@ -78,6 +93,7 @@ describe("MCP scope filtering precedes connection-equivalence deduplication", ()
 			extensionRoots: { explicit: [extensionDir], mode: "merge", configured: [], configuredLevel: "user" },
 		});
 		expect(withEffectiveRoots.configs.extensionserver).toMatchObject({ command: "extension-mcp" });
+		expect(withEffectiveRoots.configs.extensionserver).not.toHaveProperty("extensionCallable");
 
 		const diskOnly = await loadAllMCPConfigs(dirs.project, { filterExa: false });
 		expect(diskOnly.configs.extensionserver).toBeUndefined();

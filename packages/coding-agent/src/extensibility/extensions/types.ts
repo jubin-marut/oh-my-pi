@@ -52,6 +52,8 @@ import type {
 	ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
+import type { McpLeaseIdentity, McpLeaseSnapshot } from "../../daemon/protocol";
+import type { McpOwnToolRefusal, MCPToolCallResult } from "../../mcp/types";
 import type { ContextUsage } from "../../modes/view-model/status-line/types";
 import type { LoopConditionConfig } from "../../modes/view-model/status-line/loop";
 import type { LivePhase } from "../../modes/view-model/apps/live-visualizer";
@@ -240,6 +242,8 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
 export interface ExtensionUIDialogOptions {
 	signal?: AbortSignal;
 	timeout?: number;
+	/** Close a timed-out form without submitting its current values. */
+	discardFormOnTimeout?: boolean;
 	/** Invoked when the UI times out while waiting for a selection/input */
 	onTimeout?: () => void;
 	/** Invoked when the UI-managed timeout countdown starts */
@@ -855,19 +859,31 @@ export interface ExtensionLiveSession {
 	stop(): Promise<void>;
 }
 
+/** Snapshot of the stdio lease bound to this session's MCP tunnel. */
+export interface ExtensionMcpLease extends McpLeaseSnapshot {
+	serverName: string;
+	hostSessionId: string;
+}
+
 export interface ExtensionMcpAccess {
 	/** Only the named server's live stdio lease held by this session. Never opens a connection. */
-	ownLease(serverName: string): Promise<
-		| {
-				serverName: string;
-				hostSessionId: string;
-				leaseId: string;
-				childPid: number;
-				tunnelBound: true;
-				exclusive: boolean;
-				custodyRevision: number;
-		  }
-		| undefined
+	ownLease(serverName: string): Promise<ExtensionMcpLease | undefined>;
+	/**
+	 * Call a tool advertised by the current, exclusively held stdio child and listed in that server's
+	 * `extensionCallable` config. The agent tool approval policy must allow it without a prompt.
+	 * Pass a fresh {@link ownLease} snapshot as `expect`. Never connects, reattaches, starts a child,
+	 * retries, or prompts, and withholds the result if the lease or session changes before completion.
+	 * Ordinary MCP request failures reject the promise.
+	 */
+	callOwnTool(
+		serverName: string,
+		toolName: string,
+		args: Record<string, unknown>,
+		expect: McpLeaseIdentity & { hostSessionId: string },
+		opts?: { signal?: AbortSignal },
+	): Promise<
+		| { ok: true; result: MCPToolCallResult; leaseAfter: ExtensionMcpLease }
+		| { ok: false; refused: McpOwnToolRefusal }
 	>;
 }
 
@@ -893,7 +909,7 @@ export interface ExtensionContext {
 	cwd: string;
 	/** Session manager (read-only) */
 	sessionManager: ReadonlySessionManager;
-	/** Read-only custody of this session's own MCP links, not inherited tool scopes. */
+	/** Available only to main sessions with their own MCP manager, not inherited tool scopes. */
 	mcp?: ExtensionMcpAccess;
 	/** Model registry for API key resolution */
 	modelRegistry: ModelRegistry;

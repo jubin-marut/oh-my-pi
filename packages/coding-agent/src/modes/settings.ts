@@ -1680,7 +1680,7 @@ export const cfgAskTimeout = register({
 		group: "Notifications",
 		label: "Ask Timeout",
 		description:
-			"Submit an ask form's current values (your preselected answers) after this many seconds (0 disables). Also bounds cfg:// approval prompts; an unanswered approval denies the write instead of auto-submitting",
+			"Seconds before an idle ask form times out (0 disables; ignored in plan mode). Submits current values unless Route Ask Timeouts to Inbox is on. Also bounds cfg:// approval prompts, which deny the write on timeout.",
 		options: [
 			{ value: "0", label: "Disabled" },
 			{ value: "15", label: "15 seconds" },
@@ -1688,6 +1688,18 @@ export const cfgAskTimeout = register({
 			{ value: "60", label: "60 seconds" },
 			{ value: "120", label: "120 seconds" },
 		],
+	},
+});
+
+export const cfgAskTimeoutRouteToInbox = register({
+	id: "ask.timeoutRouteToInbox",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Notifications",
+		label: "Route Ask Timeouts to Inbox",
+		description: "Leave timed-out ask forms unanswered and steer the agent to send Inbox a durable ask.",
 	},
 });
 

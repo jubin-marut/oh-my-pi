@@ -1443,7 +1443,7 @@ function parseFormDialogResponse(
 }
 
 /**
- * Sends an `ask` tool's HTML form as one RPC `form` dialog; a timeout submits the form's defaults.
+ * Sends an `ask` tool's HTML form as one RPC `form` dialog.
  * Fails without sending when the frame exceeds `maxFrameBytes`, the largest frame the negotiated protocol delivers intact.
  */
 export async function requestRpcFormDialog(
@@ -1475,7 +1475,7 @@ export async function requestRpcFormDialog(
 	const result = await requestRpcDialog(pendingRequests, output, opts, undefined, request, response =>
 		parseFormDialogResponse(response, form, opts),
 	);
-	return timedOut ? { data: defaultFormData(form), timedOut: true } : result;
+	return timedOut ? { data: dialogOptions?.discardFormOnTimeout ? {} : defaultFormData(form), timedOut: true } : result;
 }
 
 export function requestRpcEditor(

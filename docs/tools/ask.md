@@ -52,7 +52,7 @@ A `<booldeck>` deck asks rapid-fire yes/no questions, one `<card name>` each. A 
    - empty single-line input: `input` with the placeholder
    - textarea or prefilled input: `editor` with the current text
    - text answers are re-asked with the validation error until valid
-8. A timeout submits the form's current values: in the fallback the unanswered fields keep their defaults and a checkbox group keeps what was checked so far. `details.timedOut` is set.
+8. On timeout, `details.timedOut` is set. With `ask.timeoutRouteToInbox` enabled, no values are submitted. Otherwise the form submits its current values: in the fallback the unanswered fields keep their defaults and a checkbox group keeps what was checked so far.
 9. A user cancel aborts the tool context and throws `ToolAbortError("Ask tool was cancelled by the user")`.
 
 ## Side Effects
@@ -71,7 +71,8 @@ A `<booldeck>` deck asks rapid-fire yes/no questions, one `<card name>` each. A 
 
 - Unknown parameters are rejected because `AskTool.strict=true`.
 - `ask.timeout` defaults to `0` seconds (disabled). Plan mode always disables it.
-- In the fallback, `editor` prompts (textareas, prefilled inputs) have no timeout; `select` and `input` prompts do. Prompt surfaces that report presentation/reset events start or re-arm the deadline at those events; otherwise the timer starts when the prompt is requested.
+- With `ask.timeoutRouteToInbox: true`, a timed-out form or swipe deck returns the questions, field constraints, options and preselected recommendations without submitting answers. Sensitive defaults are omitted. Ask and tool approval prompts share one recovery steer per genuine user turn, until the user answers a prompt. The setting defaults to `false`, which keeps timeout submission of current values.
+- In the fallback, `select` and `input` prompts time out; editor prompts (textareas, prefilled inputs) time out only when routing to Inbox. Surfaces that report presentation/reset events start or re-arm the deadline at those events; otherwise the timer starts when the prompt is requested.
 - `execute` first waits for every earlier call of its batch (`ctx.toolCall.earlierSettled`), an earlier `ask` included, because the dialog surface is shared.
 - A `<booldeck>` form holds only cards (hidden inputs aside); a deck beside other named controls, a card without a `name`, or two cards sharing one returns an error text result naming each problem, before anything is shown.
 - Pictures load in the background while the form is open: at most 10 MiB each, remote ones within 10 s; PNG, JPEG, GIF, WebP and SVG. One that fails shows its `alt` and the reason. Only the interactive TUI/Tern form draws them; the fallback prompts and ACP show none.

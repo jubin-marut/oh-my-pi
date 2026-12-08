@@ -7498,6 +7498,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#isDisposed;
 	}
 
+	/** Fences async work against a conversation change, even if the same session is reopened. */
+	get sessionGeneration(): number {
+		return this.#sessionGeneration;
+	}
+
 	markMovedFromEmptySessionFile(sessionFile: string): void {
 		this.#movedFromEmptySessionFile = path.resolve(sessionFile);
 	}

@@ -22,8 +22,9 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { UnitPolicy } from "../../daemon/daemon-types";
+import type { ModuleTunnel } from "../../daemon/module";
 import type { McpLeaseSnapshot } from "../../daemon/protocol";
-import { stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import { MCPTransportError } from "../errors";
 import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
@@ -201,6 +202,8 @@ export const OmpMeta = {
 	stale: "omp/stale",
 	/** A published tool bound to a stdio child must not be dispatched on its successor. */
 	childPid: "omp/child-pid",
+	/** Require an exact, exclusive lease on this tunnel; never start a child for the call. */
+	ownToolLease: "omp/own-tool-lease",
 } as const;
 
 /**
@@ -269,6 +272,20 @@ export const MCP_STDERR_TAIL_BYTES = 4_096;
  * through with their code, message and data untouched.
  */
 export const MCP_HOST_ERROR_CODE = 1001;
+
+/** The host refused a guarded tool call before forwarding it to the child. */
+export const MCP_OWN_TOOL_LEASE_CHANGED = 1002;
+
+export function matchesMcpLease(lease: McpLeaseSnapshot | undefined, expected: unknown): boolean {
+	return (
+		lease?.exclusive === true &&
+		lease.tunnelBound === true &&
+		isRecord(expected) &&
+		lease.leaseId === expected.leaseId &&
+		lease.childPid === expected.childPid &&
+		lease.custodyRevision === expected.custodyRevision
+	);
+}
 
 const HostErrorData = type({
 	transport: "'http' | 'stdio' | 'unknown'",
@@ -364,6 +381,11 @@ export interface McpTunnel {
 	close(): void;
 }
 
+/** Host-side custody lookup for this exact tunnel, synchronous at upstream dispatch. */
+export interface McpLeasedTunnel extends ModuleTunnel {
+	ownMcpLease?(): McpLeaseSnapshot | undefined;
+}
+
 /** What a session asks of the host to reach one server. */
 export interface McpAttachRequest {
 	spec: McpServerSpec;
@@ -379,8 +401,8 @@ export interface McpAttachRequest {
 /** A session's hold on a unit. */
 export interface McpAttachment {
 	tunnel: McpTunnel;
-	/** Read only the live stdio lease of this attachment. */
-	ownLease?(): Promise<McpLeaseSnapshot | undefined>;
+	/** Read the live stdio lease. In guarded mode, older hosts that cannot enforce custody return no lease. */
+	ownLease?(guarded?: boolean): Promise<McpLeaseSnapshot | undefined>;
 	/** Drop the unit lease; the unit stops once nothing else holds it. Idempotent. */
 	release(): void;
 }

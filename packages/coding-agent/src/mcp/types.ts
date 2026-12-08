@@ -134,6 +134,8 @@ export interface MCPStdioServerConfig extends MCPServerConfigBase {
 	/** Env keys whose values are final package data; auth resolution keeps them verbatim. */
 	envLiteralKeys?: string[];
 	cwd?: string;
+	/** Exact server-advertised tool names extensions may call. Defaults to none; agent approval still applies. */
+	extensionCallable?: string[];
 }
 
 /** HTTP server configuration (Streamable HTTP transport) */
@@ -291,6 +293,19 @@ export interface MCPToolCallResult {
 	structuredContent?: unknown;
 	_meta?: Record<string, unknown>;
 }
+
+/** Refusals from a call fenced to a session's own mounted stdio child. */
+export type McpOwnToolRefusal =
+	| "not-ready"
+	| "detached"
+	| "reattaching"
+	| "lease-changed"
+	| "session-changed"
+	| "unknown-tool"
+	| "not-extension-callable"
+	| "approval-required"
+	| "denied"
+	| "cancelled";
 
 // =============================================================================
 // Transport Types

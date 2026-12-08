@@ -9,12 +9,15 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import type { McpLeaseIdentity, McpLeaseSnapshot } from "../daemon/protocol";
 import { createMCPJsonRpcError, MCPTransportError, type MCPTransportKind } from "./errors";
 import { mcpHostAccess } from "./host/access";
 import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	matchesMcpLease,
+	MCP_OWN_TOOL_LEASE_CHANGED,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
@@ -32,8 +35,10 @@ import { isMCPTimeoutEnabled, type MCPRequestDeadline, resolveMCPRequestDeadline
 import {
 	type JsonRpcError,
 	MCPNotificationMethods,
+	type McpOwnToolRefusal,
 	type MCPRequestOptions,
 	type MCPRoot,
+	type MCPToolCallResult,
 	type MCPTransport,
 } from "./types";
 
@@ -95,12 +100,29 @@ interface PendingRequest {
 	acknowledged?: () => void;
 }
 
+export type McpOwnToolResult =
+	| { ok: true; result: MCPToolCallResult; leaseAfter: McpLeaseSnapshot }
+	| { ok: false; refused: McpOwnToolRefusal };
+
+class OwnToolRefused extends Error {
+	constructor(readonly reason: McpOwnToolRefusal) {
+		super(reason);
+	}
+}
+
+interface OwnToolDispatch {
+	attached: Attached;
+	expect: McpLeaseIdentity;
+	/** At dispatch, check the decoded arguments from the exact request line being sent. */
+	check(params?: { arguments?: unknown }): McpOwnToolRefusal | undefined;
+}
+
 /** One attachment and the lines waiting for its tunnel to drain. */
 interface Attached {
 	host: McpAttachment;
 	era: McpEra;
 	/** Unwritten lines in order; `id` names the request a line carries, so it can still be withdrawn. */
-	backlog: { line: string; id?: number }[];
+	backlog: { line: string; id?: number; beforeSend?: () => boolean }[];
 	draining: boolean;
 }
 
@@ -215,6 +237,56 @@ export class HostLink implements MCPTransport {
 		const attached = this.#attached;
 		const lease = await attached?.host.ownLease?.();
 		return this.#attached === attached ? lease : undefined;
+	}
+
+	/** One call on this attachment only: no wait for recovery, no refresh, no retry. */
+	async callOwnTool(
+		toolName: string,
+		args: Record<string, unknown>,
+		expect: McpLeaseIdentity,
+		check: OwnToolDispatch["check"],
+		signal?: AbortSignal,
+	): Promise<McpOwnToolResult> {
+		const refused = check();
+		if (refused) return { ok: false, refused };
+		const attached = this.#attached;
+		if (!attached) return { ok: false, refused: "detached" };
+		if (this.#spec.transport !== "stdio") return { ok: false, refused: "not-ready" };
+
+		const lease = await attached.host.ownLease?.(true);
+		const preflight = check();
+		if (preflight) return { ok: false, refused: preflight };
+		if (this.#attached !== attached) return { ok: false, refused: "lease-changed" };
+		if (!lease) return { ok: false, refused: "not-ready" };
+		if (!matchesMcpLease(lease, expect)) return { ok: false, refused: "lease-changed" };
+
+		const method = "tools/call";
+		const params = { name: toolName, arguments: args };
+		const deadline = resolveMCPRequestDeadline(this.#timeout, method, params);
+		let reply: { result: MCPToolCallResult } | { error: unknown };
+		try {
+			const result = await this.#exchange<MCPToolCallResult>(method, params, { signal }, deadline, undefined, {
+				attached,
+				expect,
+				check,
+			});
+			reply = { result };
+		} catch (error) {
+			if (error instanceof OwnToolRefused) return { ok: false, refused: error.reason };
+			if (error instanceof MCPTransportError && error.rpc?.code === MCP_OWN_TOOL_LEASE_CHANGED) {
+				return { ok: false, refused: "lease-changed" };
+			}
+			reply = { error };
+		}
+
+		if (signal?.aborted) return { ok: false, refused: "cancelled" };
+		const leaseAfter = this.#attached === attached ? await attached.host.ownLease?.(true) : undefined;
+		if (signal?.aborted) return { ok: false, refused: "cancelled" };
+		if (this.#attached !== attached || !leaseAfter || !matchesMcpLease(leaseAfter, expect)) {
+			return { ok: false, refused: "lease-changed" };
+		}
+		if ("error" in reply) throw reply.error;
+		return { ok: true, result: reply.result, leaseAfter };
 	}
 
 	/**
@@ -536,11 +608,12 @@ export class HostLink implements MCPTransport {
 	 * mark. A line that has to wait keeps `id`, the request it carries, so the
 	 * request can be withdrawn before the host ever sees it.
 	 */
-	#writeLine(attached: Attached, line: string, id?: number): void {
+	#writeLine(attached: Attached, line: string, id?: number, beforeSend?: () => boolean): void {
 		if (attached.draining) {
-			attached.backlog.push({ line, id });
+			attached.backlog.push({ line, id, beforeSend });
 			return;
 		}
+		if (beforeSend && !beforeSend()) return;
 		if (!attached.host.tunnel.send(line)) void this.#drain(attached);
 	}
 
@@ -555,6 +628,7 @@ export class HostLink implements MCPTransport {
 					const next = attached.backlog.shift();
 					if (next === undefined) break;
 					if (next.id !== undefined && !this.#pending.has(next.id)) continue;
+					if (next.beforeSend && !next.beforeSend()) continue;
 					full = !attached.host.tunnel.send(next.line);
 				}
 				if (!full) return;
@@ -738,28 +812,33 @@ export class HostLink implements MCPTransport {
 		params: Record<string, unknown> | undefined,
 		options: MCPRequestOptions | undefined,
 		deadline: MCPRequestDeadline,
-		ran: { generation: number },
+		ran?: { generation: number },
+		owned?: OwnToolDispatch,
 	): Promise<T> {
 		const signal = options?.signal;
 		const startedAt = Date.now();
 		// A newer attachment may start being taken while this one is awaited.
-		while (this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
-		const attached = this.#attached;
+		while (!owned && this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+		const attached = owned?.attached ?? this.#attached;
 		if (!attached) throw this.#notConnected();
 		if (signal?.aborted) throw abortReason(signal);
 		const upstream = method === LISTEN_METHOD ? undefined : this.#upstream;
 
 		const id = ++this.#lastId;
 		const generation = this.#generation;
-		ran.generation = generation;
+		if (ran) ran.generation = generation;
 		const progressSink = options?.onProgress;
 		let line: string;
+		let serializedParams: { arguments?: unknown } | undefined;
 		try {
 			const wireParams = withRequestMeta(
 				progressSink ? withProgressToken(params, id) : params,
 				options?.capabilities,
 			);
-			if (method === "tools/call" && upstream?.pid !== undefined && isRecord(wireParams._meta)) {
+			if (owned && isRecord(wireParams._meta)) {
+				wireParams._meta[OmpMeta.ownToolLease] = owned.expect;
+				wireParams._meta[OmpMeta.childPid] = owned.expect.childPid;
+			} else if (method === "tools/call" && upstream?.pid !== undefined && isRecord(wireParams._meta)) {
 				wireParams._meta[OmpMeta.childPid] = upstream.pid;
 			}
 			line = encodeJsonLine({
@@ -768,6 +847,11 @@ export class HostLink implements MCPTransport {
 				method,
 				params: wireParams,
 			});
+			if (owned) {
+				const wire: unknown = JSON.parse(line);
+				if (!isRecord(wire) || !isRecord(wire.params)) throw new Error("Missing guarded MCP request parameters");
+				serializedParams = wire.params;
+			}
 		} catch (error) {
 			// Nothing was sent and sending it again cannot go better.
 			throw new MCPTransportError({
@@ -816,6 +900,15 @@ export class HostLink implements MCPTransport {
 			if (signal && settle(abortReason(signal))) sendCancellation("Request cancelled by the client");
 		};
 
+		const beforeSend = owned
+			? () => {
+					const refused = owned.check(serializedParams) ?? (this.#attached !== attached ? "lease-changed" : undefined);
+					if (!refused) return true;
+					settle(new OwnToolRefused(refused));
+					return false;
+				}
+			: undefined;
+
 		// Progress restarts the deadline, never past the request's hard cap.
 		const armTimer = (): void => {
 			const now = Date.now();
@@ -861,7 +954,7 @@ export class HostLink implements MCPTransport {
 				settle(new McpUpstreamChangedError());
 				return promise;
 			}
-			this.#writeLine(attached, line, id);
+			this.#writeLine(attached, line, id, beforeSend);
 			sent = true;
 		} catch (error) {
 			settle(
@@ -880,6 +973,7 @@ export class HostLink implements MCPTransport {
 			return await promise;
 		} catch (error) {
 			if (
+				owned ||
 				attached.era !== "modern" ||
 				!(error instanceof MCPTransportError) ||
 				error.rpc?.code !== MCPErrorCode.UnsupportedProtocolVersion

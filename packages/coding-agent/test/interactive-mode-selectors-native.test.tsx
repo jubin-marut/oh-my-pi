@@ -116,7 +116,7 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(has(ui, "editor")).toBe(true);
 	});
 
-	it("/logout lists the signed-in provider, then its accounts, each as a hoisted picker", async () => {
+	it("/logout replaces the provider picker with accounts, then Escape restores the editor", async () => {
 		await signInTwoAccounts();
 		await using ui = await nativeShell(h.mode.shell);
 		await h.mode.showOAuthSelector("logout");
@@ -130,6 +130,10 @@ describe("inline selectors in a Tern terminal", () => {
 		ui.type(ESCAPE);
 		expect(has(ui, "picker")).toBe(false);
 		expect(has(ui, "editor")).toBe(true);
+		expect(h.authStorage.oauth.accounts("anthropic", h.session.sessionId).map(account => account.orgId)).toEqual([
+			"org-a",
+			"org-b",
+		]);
 	});
 
 	it("/session pin picks an account of the model's provider from a hoisted picker", async () => {

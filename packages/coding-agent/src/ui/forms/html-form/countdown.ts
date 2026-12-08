@@ -1,6 +1,6 @@
 /**
  * The idle countdown of an ask dialog (the HTML form, the swipe deck): any key or pointer action restarts it,
- * and when it runs out the dialog sends what it holds.
+ * and when it runs out the dialog closes.
  */
 import { effect, signal, untrack } from "@oh-my-pi/pi-tui";
 
@@ -37,4 +37,8 @@ export function idleCountdown(timeout: number | undefined, now: () => number, ex
 			if (timeout !== undefined && !untrack(expired)) deadline.set(untrack(now) + timeout);
 		},
 	};
+}
+
+export function timeoutLabel(remaining: number, discard?: boolean): string {
+	return `${discard ? "Closes unanswered" : "Submits these answers"} in ${Math.ceil(remaining / 1000)}s`;
 }

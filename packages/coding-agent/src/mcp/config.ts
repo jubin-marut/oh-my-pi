@@ -98,6 +98,7 @@ function convertToLegacyConfig(server: MCPServer): MCPServerConfig {
 		if (server.envPolicy) config.envPolicy = server.envPolicy;
 		if (server.envLiteralKeys) config.envLiteralKeys = server.envLiteralKeys;
 		if (server.cwd) config.cwd = server.cwd;
+		if (server.extensionCallable) config.extensionCallable = server.extensionCallable;
 		return config;
 	}
 
@@ -128,6 +129,7 @@ function convertToLegacyConfig(server: MCPServer): MCPServerConfig {
 		...shared,
 		type: "stdio" as const,
 		command: server.command ?? "",
+		extensionCallable: server.extensionCallable,
 	};
 }
 

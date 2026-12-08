@@ -38,6 +38,7 @@ import type { ExtensionUiHost } from "../../extensibility/extensions/render-type
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { promptTimeoutRecovery } from "../../session/prompt-timeout-recovery";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import {
 	APPROVAL_TIMEOUT_INBOX_STEER,
@@ -211,8 +212,6 @@ export class ExtensionUiController {
 	 * and does not answer it.
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
-	#timeoutRecoveryUsed = false;
-	#timeoutRecoveryUserMessage: AgentMessage | undefined;
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -595,7 +594,7 @@ export class ExtensionUiController {
 			if (event.steering.length > steeringBaseline) {
 				const added = current.filter(message => !knownSteering.has(message));
 				const userAdded = added.filter(
-					message => message.role === "user" && !message.synthetic && message.attribution !== "agent",
+					message => message.role === "user" && !message.synthetic && !message.parentIrc && message.attribution !== "agent",
 				);
 				if (userAdded.length === 0) {
 					steeringBaseline = event.steering.length;
@@ -603,7 +602,7 @@ export class ExtensionUiController {
 					return;
 				}
 				// Only genuine user-attributed input restarts the timeout recovery episode.
-				this.#timeoutRecoveryUsed = false;
+				promptTimeoutRecovery.reset(session);
 				this.#denyingSteering = userAdded;
 				// One-at-a-time delivery takes the oldest steer at the batch boundary; the
 				// message that denied this call must be the one that lands after the denial.
@@ -700,32 +699,26 @@ export class ExtensionUiController {
 					this.ctx.approvalOwnsComposer = true;
 					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
+						const focused = this.ctx.shell.focused();
+						const held = node && focused && (focused === node || within(focused, node));
 						this.ctx.approvalOwnsComposer = false;
 						releaseComposerOwner();
 						slot.clear();
-						this.#focusComposer();
+						if (held) this.#focusComposer();
 					};
 				}),
 			);
 			if (timedOut && !dialogOptions?.signal?.aborted && !steered.signal.aborted) {
-				// Check delivered turns too: genuine input can arrive while no approval dialog is open.
-				const latestUserMessage = session.messages.findLast(
-					message => message.role === "user" && !message.synthetic && message.attribution !== "agent",
+				const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
+				promptTimeoutRecovery.queue(
+					session,
+					routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER,
+					() => this.ctx.showWarning("Tool approval timeout recovery could not be queued."),
 				);
-				if (!this.#timeoutRecoveryUsed || latestUserMessage !== this.#timeoutRecoveryUserMessage) {
-					this.#timeoutRecoveryUsed = true;
-					this.#timeoutRecoveryUserMessage = latestUserMessage;
-					const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
-					const steerText = routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER;
-					// Decouple settlement from recovery enqueue: denial must settle immediately even if steer stalls.
-					void Promise.resolve()
-						.then(() => session.steer(steerText, undefined, { attribution: "agent" }))
-						.catch(() => this.ctx.showWarning("Tool approval timeout recovery could not be queued."));
-				}
 				throw new ToolApprovalTimeoutError();
 			}
 			if (choice !== undefined) {
-				this.#timeoutRecoveryUsed = false;
+				promptTimeoutRecovery.reset(session);
 			}
 			return approvalAnswerForChoice(prompt, choice);
 		} finally {
@@ -867,10 +860,10 @@ export class ExtensionUiController {
 		return true;
 	}
 
-	/** Gives the keys to the composer (Tab past an ask's last stop, the ask closing). */
+	/** Gives the keys back to the composer or the surface standing in for it. */
 	#focusComposer(): void {
 		this.#ask.peek()?.setFocused?.(false);
-		this.ctx.shell.focus(this.ctx.composer.field);
+		this.ctx.shell.focus(null);
 	}
 
 	#composerFocused(): boolean {
@@ -959,7 +952,10 @@ export class ExtensionUiController {
 					onAction: id => settle(id === "decline" ? "decline" : undefined),
 					onTimeout: (data, notes) => {
 						dialogOptions.onTimeout?.();
-						settle({ ...withNotes(data, notes), timedOut: true });
+						settle({
+							...(dialogOptions.discardFormOnTimeout ? { data: {} } : withNotes(data, notes)),
+							timedOut: true,
+						});
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -988,6 +984,7 @@ export class ExtensionUiController {
 						media,
 						now: askClock(timeout),
 						timeout,
+						discardOnTimeout: dialogOptions.discardFormOnTimeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
 						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
@@ -1047,7 +1044,7 @@ export class ExtensionUiController {
 					onCancel: () => settle(undefined),
 					onTimeout: data => {
 						dialogOptions.onTimeout?.();
-						settle({ data, timedOut: true });
+						settle({ data: dialogOptions.discardFormOnTimeout ? {} : data, timedOut: true });
 					},
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
@@ -1063,6 +1060,7 @@ export class ExtensionUiController {
 						media,
 						now: askClock(timeout),
 						timeout,
+						discardOnTimeout: dialogOptions.discardFormOnTimeout,
 						terminalRows: () => this.ctx.shell.size().rows,
 						skipNotice: () => this.#skipNotice(),
 					}),
@@ -1618,6 +1616,7 @@ export class ExtensionUiController {
 					}),
 				focusKind("editor"),
 			);
+			if (dialogOptions?.timeout !== undefined) dialogOptions.onTimeoutStart?.();
 			return () => this.hideHookEditor();
 		});
 	}
