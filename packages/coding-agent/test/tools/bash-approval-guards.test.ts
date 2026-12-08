@@ -157,6 +157,50 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		).toBe("allow");
 		expect(resolveApproval(bash, { command: 'git -C "$r" worktree remove foo' }, "yolo").policy).toBe("prompt");
 	});
+	it("does not take a push ref from a different command unit", () => {
+		withGitRepo((repo, git) => {
+			const feature = "da/work-task-unblock";
+			git(["branch", feature]);
+			const bash = createBashTool(
+				{
+					"bash.allowCompoundCommands": true,
+					"bash.patterns": [{ match: "git -C * push * HEAD", approval: "prompt" }],
+				},
+				{ cwd: repo },
+			);
+			const push = `git -C ${repo} push origin`;
+			const read = `git -C ${repo} rev-parse HEAD`;
+			for (const separator of [" && ", " || ", " | ", "; ", "\n"]) {
+				const command = `${push} ${feature}${separator}${read}`;
+				expect(resolveApproval(bash, { command }, "yolo").policy, command).toBe("allow");
+			}
+			for (const command of [
+				`${push} HEAD`,
+				`${push} HEAD:main`,
+				`${push} main && ${read}`,
+				`${read} && ${push} HEAD`,
+			]) {
+				expect(resolveApproval(bash, { command }, "yolo").policy, command).toBe("prompt");
+			}
+		});
+	});
+
+	it("keeps full-line denies and prompts that name a shell operator", () => {
+		for (const operator of ["&&", "||", "|", ";", "&"]) {
+			const bash = createBashTool({
+				"bash.allowCompoundCommands": true,
+				"bash.patterns": [{ match: `echo * ${operator} printf *`, approval: "prompt" }],
+			});
+			const command = `echo start ${operator} printf done`;
+			expect(resolveApproval(bash, { command }, "yolo").policy, operator).toBe("prompt");
+		}
+		const bash = createBashTool({
+			"bash.allowCompoundCommands": true,
+			"bash.patterns": [{ match: "echo * done", approval: "deny" }],
+		});
+		expect(resolveApproval(bash, { command: "echo start && printf done" }, "yolo").policy).toBe("deny");
+	});
+
 	it("allows safe feature push in multiline && \\ chain with $() under git push * rule", () => {
 		withGitRepo(cwd => {
 			const bash = createBashTool({ "bash.patterns": [{ match: "git push *", approval: "prompt" }] }, { cwd: "/tmp" });
