@@ -1419,6 +1419,8 @@ export interface ApprovalSimpleCommand {
   withoutAssignsText: string
   assignNames: Array<string>
   argv: Array<string>
+  rawWords: Array<string>
+  unknownWordIndices: Array<number>
   globWordIndices: Array<number>
   expansionFree: boolean
   strictlyLiteral: boolean

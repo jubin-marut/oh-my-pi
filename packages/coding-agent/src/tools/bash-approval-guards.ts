@@ -7,7 +7,7 @@ import { evaluateBashCliPolicies } from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
-import { isShellEnvironmentAssignment, lexShellCommand } from "./shell-tokenize";
+import { isShellEnvironmentAssignment, lexShellCommand, rawWordIsDynamic } from "./shell-tokenize";
 
 interface ApprovalDirectory {
 	directory: string | undefined;
@@ -72,37 +72,6 @@ function advanceApprovalDirectory(state: ApprovalDirectory, target: string): App
 	}
 	if (sawSymlink && components.includes("..")) uncertain = true;
 	return { directory: path.resolve(raw), sawSymlink, uncertain };
-}
-
-function rawWordIsDynamic(raw: string): boolean {
-	let inSingle = false;
-	let inDouble = false;
-	let escaped = false;
-	for (let i = 0; i < raw.length; i++) {
-		const ch = raw[i]!;
-		if (escaped) {
-			escaped = false;
-			continue;
-		}
-		if (!inSingle && ch === "\\") {
-			escaped = true;
-			continue;
-		}
-		if (!inDouble && ch === "'") {
-			inSingle = !inSingle;
-			continue;
-		}
-		if (!inSingle && ch === '"') {
-			inDouble = !inDouble;
-			continue;
-		}
-		if (!inSingle && (ch === "$" || ch === "`")) return true;
-		if (!inSingle && !inDouble) {
-			if (i === 0 && ch === "~") return true;
-			if (ch === "*" || ch === "?" || ch === "[" || ch === "{") return true;
-		}
-	}
-	return inSingle || inDouble || escaped;
 }
 
 function detectUnknownArgvIndices(simple: ApprovalSimpleCommand): number[] {

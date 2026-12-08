@@ -30,6 +30,10 @@ pub struct ApprovalSimpleCommand {
 	pub assign_names:         Vec<String>,
 	/// Quote-decoded command words (`argv[0]` is the executable).
 	pub argv:                 Vec<String>,
+	/// Source spellings of the leading assignments followed by each `argv` word.
+	pub raw_words:            Vec<String>,
+	/// Indices into `argv` that cannot be treated as known literals.
+	pub unknown_word_indices: Vec<u32>,
 	/// Indices into `argv` whose source word contained an unquoted glob
 	/// metacharacter.
 	pub glob_word_indices:    Vec<u32>,
@@ -460,11 +464,13 @@ fn analyze_simple_parts(
 	let first_word_lo = simple.words().first().map(|w| w.span().lo);
 	let (leading, ordered) = partition_simple_args(simple);
 
+	let mut raw_words = Vec::with_capacity(leading.len() + ordered.len());
 	let mut assign_names = Vec::with_capacity(leading.len());
 	let mut assigns_expansion_free = true;
 	let mut assigns_strictly_literal = true;
 	for assign in leading {
 		assign_names.push(String::from_utf8_lossy(assign.name()).into_owned());
+		raw_words.push(span_text(src, assign.span()).into());
 		let d = decode_assign_word(assign, src);
 		if !d.expansion_free || d.has_unquoted_cr {
 			assigns_expansion_free = false;
@@ -475,20 +481,27 @@ fn analyze_simple_parts(
 	}
 
 	let mut argv = Vec::with_capacity(ordered.len());
+	let mut unknown_word_indices = Vec::new();
 	let mut glob_word_indices = Vec::new();
 	let mut words_expansion_free = true;
 	let mut words_strictly_literal = true;
 
 	for (idx, item) in ordered.into_iter().enumerate() {
-		let d = match item {
-			SimpleArg::Word(word) => WordDecoder::decode(word, src, false),
-			SimpleArg::Assign(assign) => decode_assign_word(assign, src),
+		let (d, span) = match item {
+			SimpleArg::Word(word) => (WordDecoder::decode(word, src, false), word.span()),
+			SimpleArg::Assign(assign) => (decode_assign_word(assign, src), assign.span()),
 		};
+		raw_words.push(span_text(src, span).into());
 		if !d.expansion_free || d.has_unquoted_cr {
 			words_expansion_free = false;
 		}
 		if !d.strictly_literal {
 			words_strictly_literal = false;
+		}
+		if (!d.expansion_free || !d.strictly_literal || d.has_unquoted_cr)
+			&& let Ok(index) = u32::try_from(idx)
+		{
+			unknown_word_indices.push(index);
 		}
 		if d.has_unquoted_glob {
 			if idx == 0 {
@@ -522,6 +535,8 @@ fn analyze_simple_parts(
 		without_assigns_text,
 		assign_names,
 		argv,
+		raw_words,
+		unknown_word_indices,
 		glob_word_indices,
 		expansion_free,
 		strictly_literal,

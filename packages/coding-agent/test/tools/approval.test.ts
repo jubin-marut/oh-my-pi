@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import * as natives from "@oh-my-pi/pi-natives";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { Settings } from "../../src/config/settings";
 import { EditTool } from "../../src/edit";
@@ -455,6 +456,103 @@ describe("bash.patterns", () => {
 		expect(bashApproval("rm -rf build", overrides)).toEqual(denied("rm -rf *"));
 		expect(bashApproval("git status && rm file.txt", overrides)).toEqual(prompted("*"));
 		expect(bashApproval("echo hello", overrides)).toEqual(prompted("*"));
+	});
+
+	it("requires pattern coverage for every removal operand", () => {
+		const overrides = compound(
+			["ls", "allow"],
+			["rm -f /tmp/oath-*", "allow"],
+			["rm -rf /tmp/*", "allow"],
+			["rm -rf -- /tmp/*", "allow"],
+			["rmdir /tmp/*", "allow"],
+			["unlink /tmp/*", "allow"],
+		);
+		for (const command of [
+			"rm -rf /tmp/oath-x /nix/store/abc",
+			"rm -rf /tmp/oath-x ../../other",
+			"rm -rf /tmp/oath-x /Volumes/Data",
+			"rm -rf /tmp/oath-x ~/Documents",
+			"rm -rf /tmp/oath-*",
+			'rm -rf /tmp/oath-x "$target"',
+			'rm -rf /tmp/oath-x "$(printf other)"',
+			"rm -rf -- /tmp/oath-x -other",
+			"rmdir /tmp/oath-x ../../other",
+			"unlink /tmp/oath-x ../../other",
+			"ls && rm -rf /tmp/oath-x /nix/store/abc",
+		]) {
+			expect(bashApproval(command, overrides)).toMatchObject({ policy: "prompt" });
+		}
+		for (const command of [
+			"rm -rf /tmp/oath-a /tmp/oath-b",
+			"rm -f /tmp/oath-a",
+			"rm -rf -- /tmp/oath-a /tmp/oath-b",
+			"rm -rf /tmp/oath-a /tmp/oath-b\\ with\\ spaces",
+			"ls && rm -rf /tmp/oath-a /tmp/oath-b",
+		]) {
+			expect(bashApproval(command, overrides)).toEqual(ALLOW);
+		}
+		expect(bashApproval("rm -rf /tmp/oath-x /", overrides)).toEqual(CRITICAL);
+	});
+
+	it("prefers a removal operand's deny to another operand's prompt", () => {
+		const overrides = patterns(
+			["rm -f /opt/blocked", "deny"],
+			["rm -f /Volumes/Data", "prompt"],
+			["rm -f /tmp/*", "allow"],
+		);
+		expect(bashApproval("rm -f /tmp/oath-x /Volumes/Data", overrides)).toEqual(prompted("rm -f /Volumes/Data"));
+		expect(bashApproval("rm -f /tmp/oath-x /Volumes/Data /opt/blocked", overrides)).toEqual(
+			denied("rm -f /opt/blocked"),
+		);
+		expect(bashApproval("rm -f /tmp/oath-x /tmp/oath-* /opt/blocked", overrides)).toEqual(
+			denied("rm -f /opt/blocked"),
+		);
+	});
+
+	it("does not allow an unquoted tilde operand by its source spelling", () => {
+		const overrides = patterns(["rm -rf ~/scratch*", "allow"], ["rm -rf '~/scratch*'", "allow"]);
+		expect(bashApproval("rm -rf ~/scratch-x", overrides)).toMatchObject({ policy: "prompt" });
+		expect(bashApproval("rm -rf '~/scratch-x'", overrides)).toEqual(ALLOW);
+	});
+
+	it("still denies literal operands alongside an expansion", () => {
+		const overrides = patterns(["rm -rf /", "deny"], ["rm -rf /opt/blocked", "deny"], ["rm -rf *", "allow"]);
+		expect(bashApproval("rm -rf $X /", overrides)).toEqual(denied("rm -rf /"));
+		expect(bashApproval('rm -rf "$X" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(bashApproval('rm -rf "$(printf other)" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(bashApproval("rm -rf $X /tmp/oath-a", overrides)).toMatchObject({ policy: "prompt" });
+	});
+
+	it.skipIf(!natives.analyzeBashApproval("echo literal", "bash").single?.rawWords)(
+		"uses native word boundaries to check literal operands after an unquoted substitution",
+		() => {
+			const overrides = patterns(["rm -rf /", "deny"], ["rm -rf *", "allow"]);
+			expect(bashApproval("rm -rf $(echo a b) /", overrides)).toEqual(denied("rm -rf /"));
+		},
+	);
+
+	it("keeps per-operand approval decisions with legacy native analysis", () => {
+		const analyze = natives.analyzeBashApproval;
+		const legacy = (simple: natives.ApprovalSimpleCommand | undefined) => {
+			if (!simple) return undefined;
+			const { rawWords: _rawWords, unknownWordIndices: _unknownWordIndices, ...rest } = simple;
+			return rest as natives.ApprovalSimpleCommand;
+		};
+		using _analysis = spyOn(natives, "analyzeBashApproval").mockImplementation((command, dialect) => {
+			const analysis = analyze(command, dialect);
+			return {
+				...analysis,
+				single: legacy(analysis.single),
+				andChain: analysis.andChain?.map(clause => ({ ...clause, simple: legacy(clause.simple) })),
+			};
+		});
+		const overrides = compound(["ls", "allow"], ["rm -rf /opt/blocked", "deny"], ["rm -rf /tmp/*", "allow"]);
+		expect(bashApproval("rm -rf /tmp/oath-a /tmp/oath-b", overrides)).toEqual(ALLOW);
+		expect(bashApproval("rm -rf /tmp/oath-a /opt/blocked", overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(bashApproval("rm -rf /tmp/oath-a /other", overrides)).toMatchObject({ policy: "prompt" });
+		expect(bashApproval("ls && rm -rf /tmp/oath-a /tmp/oath-b", overrides)).toEqual(ALLOW);
+		expect(bashApproval("ls && rm -rf /tmp/oath-a /opt/blocked", overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(bashApproval("rm -rf /tmp/oath-a $(pwd)", overrides)).toMatchObject({ policy: "prompt" });
 	});
 
 	it("matches multi-wildcard bash patterns in linear time on long commands", () => {
