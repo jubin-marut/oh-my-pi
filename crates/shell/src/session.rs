@@ -136,6 +136,46 @@ pub struct ApprovedResolution {
 	pub env: Vec<(BString, BString)>,
 	/// Absolute executables already selected during authorization.
 	pub programs: Arc<[(BString, BString)]>,
+	/// Literal scalar assignments used by authorization to resolve quoted operands.
+	pub literals: Arc<[(BString, BString)]>,
+	/// Exact quoted operands whose fully expanded value was used by approval.
+	pub literal_operands: Arc<[ApprovedLiteralOperand]>,
+}
+
+impl ApprovedResolution {
+	fn accepts_literal_operands(
+		&self,
+		source: &[u8],
+		store: &MemStore,
+		env: &[(BString, BString)],
+	) -> bool {
+		if self.literals.is_empty() || self.literal_operands.is_empty() {
+			return self.literals.is_empty() && self.literal_operands.is_empty();
+		}
+		self.literals.iter().all(|(name, _)| {
+			env.iter().all(|(key, _)| key != name)
+				&& store.record(Key::Var(name.as_bstr())).is_none_or(|record| {
+					matches!(record, Record::Var(Var { attrs, value: VarValue::Str(_) }) if *attrs == Attrs::default())
+				})
+		}) && self.literal_operands.iter().all(|operand| {
+			source
+				.len()
+				.checked_sub(operand.from_end)
+				.is_some_and(|start| source[start..].starts_with(&operand.raw))
+		})
+	}
+}
+
+/// A literal proof operand in the approved script. Byte distance from the end
+/// stays fixed if the executor prepends its trusted environment setup.
+#[derive(Clone, Debug)]
+pub struct ApprovedLiteralOperand {
+	/// Byte distance from the first byte of the operand to the end of the script.
+	pub from_end: usize,
+	/// Exact shell word, including its quotes.
+	pub raw: BString,
+	/// The full expanded field, including any literal suffix.
+	pub value: BString,
 }
 
 /// One command of a [`Session`].
@@ -276,6 +316,14 @@ pub enum SessionError {
 	/// [`RunOptions::cwd`] is not absolute.
 	#[error("working directory {0} is not absolute")]
 	RelativeCwd(BString),
+	/// The persisted shell cannot honor the approved literal assignments.
+	/// No part of the command was submitted.
+	#[error("the shell could not verify the approved literal operands; explicit approval is required")]
+	ApprovalRejected,
+	/// A guarded expansion differed from the value authorization inspected.
+	/// An earlier part of the command may have already run; do not replay.
+	#[error("an approved shell variable changed during execution; the command was stopped")]
+	ApprovedLiteralMismatch,
 }
 
 /// The live externals of the run in flight (pi's `Shell::pids()`). Cheap to
@@ -832,7 +880,7 @@ impl Session {
 		guard.armed = false;
 		drop(guard);
 		match outcome {
-			Some(Ok(outcome)) => Ok(outcome),
+			Some(Ok(outcome)) => outcome,
 			Some(Err(_)) => {
 				self.close();
 				Err(SessionError::Closed)
@@ -918,7 +966,7 @@ struct Job {
 	options: RunOptions,
 	stdio:   RunStdio,
 	cancel:  Arc<CancelLevel>,
-	reply:   flume::Sender<RunOutcome>,
+	reply:   flume::Sender<Result<RunOutcome, SessionError>>,
 }
 
 /// The driver task's state: the shell and everything it is stepped with.
@@ -983,18 +1031,35 @@ impl Driver {
 			reset_errexit,
 			approved_resolution,
 		} = options;
+		if approved_resolution.as_ref().is_some_and(|approved| {
+			!approved.accepts_literal_operands(command.as_bytes(), &self.store, &env)
+		})
+		{
+			let _ = reply.send(Err(SessionError::ApprovalRejected));
+			return;
+		}
 		if reset_errexit {
 			self
 				.shell
 				.set_root_option(&mut self.store, OptId::Errexit, false);
 		}
+		let mut program_bindings = None;
 		let resolution = approved_resolution.map(|approved| {
 			let path = approved.env.iter().find(|(name, _)| name.as_slice() == b"PATH")
 				.map_or_else(BString::default, |(_, value)| value.clone());
-			self.shell.set_root_program_bindings(Some(Arc::new(ProgramBindings {
+			let bindings = Arc::new(ProgramBindings {
 				path,
 				programs: approved.programs.clone(),
-			})));
+				literal_source: if approved.literal_operands.is_empty() {
+					BString::default()
+				} else {
+					command.as_str().into()
+				},
+				literal_operands: Arc::clone(&approved.literal_operands),
+				literal_mismatch: AtomicBool::new(false),
+			});
+			self.shell.set_root_program_bindings(Some(bindings.clone()));
+			program_bindings = Some(bindings);
 			ResolutionView::apply(&mut self.store, approved, &mut env)
 		});
 		self.host.set_speech(speech);
@@ -1030,7 +1095,14 @@ impl Driver {
 		self.shell.reset_root_stdio(&mut self.host);
 		self.children.set_active(true);
 		let mut applied = 0;
+		let mut literal_mismatch = false;
 		let status = loop {
+			if !literal_mismatch && program_bindings.as_ref().is_some_and(|bindings| {
+				bindings.literal_mismatch.load(Ordering::Relaxed)
+			}) {
+				literal_mismatch = true;
+				self.shell.control().cancel(Signal::Kill);
+			}
 			let wanted = cancel.get();
 			if wanted > applied {
 				applied = wanted;
@@ -1083,7 +1155,14 @@ impl Driver {
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).
-		let _ = reply.send(RunOutcome { status, cancelled: applied > 0, exited, cwd, errexit });
+		let outcome = if program_bindings.as_ref().is_some_and(|bindings| {
+			bindings.literal_mismatch.load(Ordering::Relaxed)
+		}) {
+			Err(SessionError::ApprovedLiteralMismatch)
+		} else {
+			Ok(RunOutcome { status, cancelled: applied > 0, exited, cwd, errexit })
+		};
+		let _ = reply.send(outcome);
 	}
 
 	/// Let the background work a command started reach its first wait (an
@@ -1263,7 +1342,11 @@ mod tests {
 			("/bin/echo recorded", false),
 		] {
 			let mut run = RunOptions::new(command);
-			run.approved_resolution = Some(ApprovedResolution { env: env.clone(), programs: Arc::clone(&programs) });
+			run.approved_resolution = Some(ApprovedResolution {
+				env: env.clone(),
+				programs: Arc::clone(&programs),
+				..ApprovedResolution::default()
+			});
 			let result = capture(&mut owner, run).await;
 			if succeeded {
 				assert_eq!(result.outcome.status, 0, "{command}: {}", result.stderr);
@@ -1297,6 +1380,7 @@ mod tests {
 		run.approved_resolution = Some(ApprovedResolution {
 			env: vec![("PATH".into(), "/usr/bin:/bin".into()), ("HOME".into(), "/approved".into())],
 			programs: Arc::from([("demo_program".into(), "/bin/echo".into())]),
+			..ApprovedResolution::default()
 		});
 		let checked = capture(&mut owner, run).await;
 		assert_eq!(checked.outcome.status, 0, "{}", checked.stderr);
@@ -1307,6 +1391,67 @@ mod tests {
 		let in_temp = sh(&mut owner, "cd /tmp; pwd").await;
 		assert_eq!(in_temp.outcome.status, 0, "{}", in_temp.stderr);
 		assert_eq!(sh(&mut owner, "pwd").await.stdout, in_temp.stdout);
+	}
+
+	fn guarded_literal(command: &str) -> RunOptions {
+		let mut run = RunOptions::new(command);
+		let raw = "\"$revision\"";
+		let start = command.rfind(raw).unwrap();
+		run.approved_resolution = Some(ApprovedResolution {
+			literals: Arc::from([("revision".into(), "literal".into())]),
+			literal_operands: Arc::from([ApprovedLiteralOperand {
+				from_end: command.len() - start,
+				raw: raw.into(),
+				value: "literal".into(),
+			}]),
+			..ApprovedResolution::default()
+		});
+		run
+	}
+
+	#[tokio::test]
+	async fn approved_literal_rejects_attributes_before_any_statement() {
+		for setup in [
+			"readonly revision=before",
+			"declare -i revision=4",
+			"declare -n revision=target",
+			"declare -a revision=(before earlier)",
+			"declare -u revision=before",
+			"export revision=before",
+		] {
+			let mut owner = session();
+			assert_eq!(sh(&mut owner, setup).await.outcome.status, 0, "{setup}");
+			let outcome = owner
+				.run_with(
+					guarded_literal("ran=first; revision=literal; printf '%s' \"$revision\""),
+					RunStdio::default(),
+					CancellationToken::new(),
+				)
+				.await;
+			assert!(matches!(outcome, Err(SessionError::ApprovalRejected)), "{setup}: {outcome:?}");
+			assert_eq!(sh(&mut owner, "printf '%s' \"${ran-unset}\"").await.stdout, "unset");
+		}
+	}
+
+	#[tokio::test]
+	async fn approved_literal_overwrites_plain_variable_and_rejects_wrong_value_at_use() {
+		let mut owner = session();
+		sh(&mut owner, "revision=before").await;
+		let checked = capture(
+			&mut owner,
+			guarded_literal("printf '%s:' \"$revision\"; revision=literal; printf '%s' \"$revision\""),
+		).await;
+		assert_eq!(checked.outcome.status, 0, "{}", checked.stderr);
+		assert_eq!(checked.stdout, "before:literal");
+
+		let mismatch = owner
+			.run_with(
+				guarded_literal("revision=unexpected; printf '%s' \"$revision\""),
+				RunStdio::default(),
+				CancellationToken::new(),
+			)
+			.await;
+		assert!(matches!(mismatch, Err(SessionError::ApprovedLiteralMismatch)), "{mismatch:?}");
 	}
 
 	#[tokio::test]
@@ -1348,6 +1493,7 @@ mod tests {
 		run.approved_resolution = Some(ApprovedResolution {
 			env: vec![("PATH".into(), "/usr/bin:/bin".into())],
 			programs: Arc::from([("/usr/bin/printenv".into(), "/usr/bin/printenv".into()), ("/bin/pwd".into(), "/bin/pwd".into())]),
+			..ApprovedResolution::default()
 		});
 		let result = capture(&mut owner, run).await;
 		assert_eq!(result.outcome.status, 0, "{}", result.stderr);

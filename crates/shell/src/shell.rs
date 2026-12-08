@@ -257,6 +257,9 @@ pub struct ShellRunResult {
 	pub exit_code:   Option<i32>,
 	pub cancelled:   bool,
 	pub timed_out:   bool,
+	/// The guard rejected persistent state before any script was submitted.
+	#[serde(default)]
+	pub approval_rejected: bool,
 	/// The command ended through `exit` or `set -e`: the termination path,
 	/// not a claim about what was left; a trailing `exit` sets it too.
 	pub exited:      bool,
@@ -652,6 +655,7 @@ impl CommandResult {
 			exit_code:   Some(self.status),
 			cancelled:   false,
 			timed_out:   false,
+			approval_rejected: false,
 			exited:      self.exited,
 			minimized:   self.minimized,
 			working_dir: Some(self.working_dir),
@@ -667,6 +671,7 @@ const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 		exit_code:   None,
 		cancelled:   matches!(reason, AbortReason::Signal),
 		timed_out:   matches!(reason, AbortReason::Timeout),
+		approval_rejected: false,
 		exited:      false,
 		minimized:   None,
 		working_dir: None,
@@ -745,7 +750,20 @@ async fn run_shell_session(
 	// `exit`, errexit, or a stray top-level `return`/`break` ends this command,
 	// not the session: the next run keeps the variables, functions, and options
 	// built so far. Only a failed run leaves the shell in an unknown state.
-	if res.is_err() {
+	if res.as_ref().is_err_and(|err| matches!(
+		err.downcast_ref::<SessionError>(),
+		Some(SessionError::ApprovalRejected)
+	)) {
+		return Ok(ShellRunResult {
+			approval_rejected: true,
+			cancelled: false,
+			..cancelled_result(AbortReason::Signal)
+		});
+	}
+	if res.as_ref().is_err_and(|err| !matches!(
+		err.downcast_ref::<SessionError>(),
+		Some(SessionError::ApprovedLiteralMismatch)
+	)) {
 		*session.lock().await = None;
 		*active.lock() = None;
 	}
@@ -1191,7 +1209,7 @@ async fn run_process_command(
 		{
 			report_close_failure(&mut stderr, &err, &mut result);
 		}
-		let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
+		let outcome = result.map_err(|err| Error::new(err).context("Shell execution failed"))?;
 		Ok(CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None))
 	}
 	.await;
@@ -1489,7 +1507,10 @@ async fn run_shell_command_in_filesystem(
 	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
 	let scope = CommandScope::new(options, cancel_token);
 
-	let minimizer_mode = if let Some(config) = options.minimizer.as_ref() {
+	// A guard preflight describes the whole submitted script. Splitting it
+	// would let a later segment reject after earlier ones already executed.
+	let guarded = options.approved_resolution.as_ref().is_some_and(|guard| !guard.literals.is_empty());
+	let minimizer_mode = if let Some(config) = options.minimizer.as_ref().filter(|_| !guarded) {
 		minimizer::engine::mode_for(&options.command, config)
 	} else {
 		minimizer::engine::MinimizerMode::None
@@ -1878,7 +1899,7 @@ async fn run_shell_command_once(
 	cancel_bridge.abort();
 	let _ = cancel_bridge.await;
 
-	let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
+	let outcome = result.map_err(|err| Error::new(err).context("Shell execution failed"))?;
 	let buffered = match reader_output {
 		Some(OutputRead::Buffered(output)) => Some(output),
 		Some(OutputRead::Streaming) | None => None,

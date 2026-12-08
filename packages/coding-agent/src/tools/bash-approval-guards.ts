@@ -47,6 +47,7 @@ export interface SemanticBashGuardInput {
 		onGuardedProgram(): void;
 		onExecutable(spelling: string, executable: string): string | undefined;
 		onStandardPath(): void;
+		onLiteralAssignment?(name: string, value: string, operand: { fromEnd: number; raw: string; value: string }): void;
 	};
 }
 
@@ -725,14 +726,30 @@ export function stripHeredocBodies(command: string): string | undefined {
 	return open.length === 0 ? kept.join("\n") : undefined;
 }
 
-const SIMPLE_VAR_REF = /^("?)\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(\/[A-Za-z0-9_./-]*)?\1$/u;
+const SIMPLE_VAR_REF = /^"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(\/[A-Za-z0-9_./-]*)?"$/u;
 
-function literalVariableArgument(raw: string, bindings: ReadonlyMap<string, string>): string | undefined {
+interface LiteralAssignment {
+	value: string;
+	wordIndex: number;
+	visibleFrom: number;
+}
+
+type LiteralUse = (name: string, value: string, start: number, raw: string, expanded: string) => void;
+
+function literalVariableArgument(
+	raw: string,
+	bindings: ReadonlyMap<string, LiteralAssignment>,
+	record: LiteralUse | undefined,
+	start: number,
+): string | undefined {
 	const match = SIMPLE_VAR_REF.exec(raw);
-	if (!match) return undefined;
-	const value = bindings.get(match[2] ?? match[3]!);
-	if (value === undefined || (!match[1] && !/^[A-Za-z0-9_./:@%+=,-]+$/u.test(value))) return undefined;
-	return match[4] ? value + match[4] : value;
+	if (!match || start < 0) return undefined;
+	const name = match[1] ?? match[2]!;
+	const binding = bindings.get(name);
+	if (!binding || binding.visibleFrom > start) return undefined;
+	const expanded = match[3] ? binding.value + match[3] : binding.value;
+	record?.(name, binding.value, start, raw, expanded);
+	return expanded;
 }
 const GREP_SWITCHES = /^[EFGPabchiHILlnoqsvwxyzZ]+$/u;
 const GREP_LONG_SWITCHES = /^--(?:extended-regexp|fixed-strings|basic-regexp|perl-regexp|ignore-case|invert-match|word-regexp|line-regexp|count|quiet|silent|only-matching|line-number|no-filename|with-filename|text|color(?:=.*)?|colour(?:=.*)?)$/u;
@@ -893,17 +910,22 @@ function simpleCommandUnit(
 	simple: ApprovalSimpleCommand,
 	text: string,
 	directory: ApprovalDirectory,
-	literalVars: ReadonlyMap<string, string>,
+	literalVars: ReadonlyMap<string, LiteralAssignment>,
+	record?: LiteralUse,
+	sourceStart = -1,
 ): CommandUnit {
 	let unknown = detectUnknownArgvIndices(simple);
 	let argv = simple.argv;
+	const simpleOffset = sourceStart < 0 || literalVars.size === 0 ? -1 : text.indexOf(simple.text);
 	if (unknown.length > 0 && literalVars.size > 0) {
 		const rawWords = lexShellCommand(simple.text).filter(t => t.kind === "word");
 		const resolvedArgv = [...argv];
 		const remainingUnknown: number[] = [];
 		for (const idx of unknown) {
-			const raw = rawWords[idx + simple.assignNames.length]?.raw ?? "";
-			const value = idx > 0 ? literalVariableArgument(raw, literalVars) : undefined;
+			const word = rawWords[idx + simple.assignNames.length];
+			const value = idx > 0 && argv[idx - 1] !== "--git-dir" && word && simpleOffset >= 0
+				? literalVariableArgument(word.raw, literalVars, record, sourceStart + simpleOffset + word.start)
+				: undefined;
 			if (value !== undefined) {
 				resolvedArgv[idx] = value;
 			} else {
@@ -1046,8 +1068,10 @@ function leadingLiteralAssignments(
 	tokens: readonly ShellToken[],
 	start = 0,
 	end = tokens.length,
-): ReadonlyMap<string, string> | undefined {
-	const bindings = new Map<string, string>();
+): ReadonlyMap<string, LiteralAssignment> | undefined {
+	const bindings = new Map<string, LiteralAssignment>();
+	const last = tokens[end - 1];
+	const visibleFrom = last ? last.start + last.raw.length : 0;
 	for (let i = start; i < end; i++) {
 		const token = tokens[i]!;
 		if (token.kind === "separator" && /^[ \t]*$/u.test(token.raw)) continue;
@@ -1062,59 +1086,54 @@ function leadingLiteralAssignments(
 		) {
 			return undefined;
 		}
-		bindings.set(name, token.value.slice(name.length + 1));
+		bindings.set(name, { value: token.value.slice(name.length + 1), wordIndex: i, visibleFrom });
 	}
 	return bindings;
 }
 
-const NO_LITERAL_ASSIGNMENTS: ReadonlyMap<string, string> = new Map();
+const NO_LITERAL_ASSIGNMENTS: ReadonlyMap<string, LiteralAssignment> = new Map();
 
 const ASSIGNMENT_NAME = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=/u;
 const READ_REFERENCE = /\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\}|[0-9?@#*!$-])/gu;
 const SHELL_STATE_ARG = /[`$*?[\]{}]/u;
+// Stay within printf directives and escapes that cannot turn data arguments
+// into assignment destinations (`%n`). The native argv preserves the entire
+// format, including spaces that the restriction view has dequoted.
+const NON_WRITING_PRINTF_FORMAT = /^(?:[^%\\]|\\[\\abefnrtv]|%%|%[diouxXfFeEgGaAcsbq])*$/u;
 
 /**
- * Prove bindings installed by the unconditional preamble, using native command
- * coverage for nested invocations and raw tokens for writes that are not
- * commands (loop control variables and expanding syntax). Unknown shell
- * effects lose the whole-list proof rather than being treated as harmless.
+ * Prove literal assignments from top-level statements. Retain the definition
+ * position, and discard it when there is another write or opaque shell effect.
  */
 function persistentLiteralAssignments(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
 	tokens: readonly ShellToken[],
-): ReadonlyMap<string, string> | undefined {
+	dialect: SemanticBashGuardInput["dialect"],
+): ReadonlyMap<string, LiteralAssignment> | undefined {
 	if (!analysis?.valid || analysis.restrictionIncomplete || analysis.hasComment || command.includes("<<")) return undefined;
-	const bindings = new Map<string, string>();
-	const defined = new Set<string>();
+	const bindings = new Map<string, LiteralAssignment>();
 	let from = 0;
 	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i]!;
 		if (token.kind !== "separator" || /^[ \t]*$/u.test(token.raw)) continue;
-		if (!isSequentialSeparator(token.raw) && !(analysis.andChain && isAndSeparator(token.raw))) break;
-		const group = leadingLiteralAssignments(tokens, from, i);
-		if (!group?.size) {
-			const words = tokens.slice(from, i).filter(t => t.kind === "word");
-			if (
-				words[0]?.value !== "set" ||
-				words.some(word => rawWordIsDynamic(word.raw)) ||
-				!harmlessSetOptions(words.map(word => word.value), 1)
-			) {
-				break;
+		const before = tokens[from - 1]?.raw ?? "";
+		const sequential = (from === 0 || isSequentialSeparator(before)) && isSequentialSeparator(token.raw);
+		const firstAnd = from === 0 && analysis.andChain && isAndSeparator(token.raw);
+		if (sequential || firstAnd) {
+			const group = leadingLiteralAssignments(tokens, from, i);
+			if (group?.size && (from === 0 || analyzeBashApproval(
+				`${tokens.slice(0, from).map(t => t.raw).join("")}:`,
+				dialect,
+			).valid)) {
+				for (const [name, binding] of group) bindings.set(name, binding);
 			}
-			from = i + 1;
-			continue;
-		}
-		for (const [name, value] of group) {
-			if (defined.has(name)) bindings.delete(name);
-			else bindings.set(name, value);
-			defined.add(name);
 		}
 		from = i + 1;
 	}
 	if (bindings.size === 0) return undefined;
 
-	for (let i = from; i < tokens.length; i++) {
+	for (let i = 0; i < tokens.length; i++) {
 		const token = tokens[i]!;
 		if (token.kind === "separator") {
 			if (/\(\s*[()]/u.test(token.raw)) return undefined; // arithmetic or a function definition
@@ -1130,9 +1149,16 @@ function persistentLiteralAssignments(
 		const assigned = ASSIGNMENT_NAME.exec(value)?.[1];
 		if (assigned) {
 			if (GIT_EXECUTION_ENV.test(assigned)) return undefined;
-			bindings.delete(assigned);
+			if (bindings.get(assigned)?.wordIndex !== i) bindings.delete(assigned);
 		}
 		if (hasUnprovenShellExpansion(raw, tokens[i + 1])) return undefined;
+	}
+	for (const { argv, unknownWordIndices, globWordIndices } of analysis.invocations) {
+		if (argv[0] !== "printf" || argv[1] === "-v") continue;
+		const index = argv[1] === "--" ? 2 : 1;
+		if (argv[index] !== undefined &&
+			(unknownWordIndices.includes(index) || globWordIndices.includes(index) ||
+				!NON_WRITING_PRINTF_FORMAT.test(argv[index]!))) return undefined;
 	}
 	for (const segment of analysis.restrictionSegments) {
 		const words = lexShellCommand(segment).filter(t => t.kind === "word");
@@ -1142,7 +1168,7 @@ function persistentLiteralAssignments(
 		const callee = argv[start];
 		const effect = parentShellEffect(argv, start);
 		if (effect === "unknown") return undefined;
-		if ((effect === "variables" || callee === "set" || callee === "printf") && SHELL_STATE_ARG.test(segment)) {
+		if ((effect === "variables" || callee === "set") && SHELL_STATE_ARG.test(segment)) {
 			return undefined;
 		}
 		if (effect !== "variables") continue;
@@ -1174,9 +1200,12 @@ export function extractCommandUnits(
 	command: string,
 	analysis: BashApprovalAnalysis | null,
 	initialDir: ApprovalDirectory,
-	options: Pick<SemanticBashGuardInput, "dialect" | "searchPath"> & { splitRedirects?: boolean } = {},
-): { units: CommandUnit[]; sawNonLiteralChain: boolean } {
+	options: Pick<SemanticBashGuardInput, "dialect" | "searchPath" | "resolution"> & { splitRedirects?: boolean } = {},
+): { units: CommandUnit[]; sawNonLiteralChain: boolean; literalAssignmentList?: boolean } {
 	const units: CommandUnit[] = [];
+	const onLiteral = options.resolution?.onLiteralAssignment;
+	const recordSite: LiteralUse | undefined = onLiteral && ((name, value, start, raw, expanded) =>
+		onLiteral(name, value, { fromEnd: Buffer.byteLength(command.slice(start)), raw, value: expanded }));
 	if (analysis?.valid && analysis.single && !analysis.hasComment) {
 		const simple = analysis.single;
 		units.push({
@@ -1201,14 +1230,17 @@ export function extractCommandUnits(
 	if (analysis?.valid && clauses && !analysis.hasComment) {
 		let dir = initialDir;
 		let sawNonLiteralChain = false;
-		let leadingBindings: ReadonlyMap<string, string> | undefined;
+		let leadingBindings: ReadonlyMap<string, LiteralAssignment> | undefined;
 		const persistentBindings =
 			!options.splitRedirects && analysis.andChain
-				? persistentLiteralAssignments(command, analysis, lexShellCommand(command))
+				? persistentLiteralAssignments(command, analysis, lexShellCommand(command), options.dialect)
 				: undefined;
 		let gitExecutionUncertain = false;
+		let nextClauseStart = 0;
 		for (let i = 0; i < clauses.length; i++) {
 			const clause = clauses[i]!;
+			const sourceStart = command.indexOf(clause.text, nextClauseStart);
+			if (sourceStart >= 0) nextClauseStart = sourceStart + clause.text.length;
 			const pipeline = clause.simple
 				? undefined
 				: (standalone ?? parseOutputFilterPipeline(clause.text, dir.directory, options));
@@ -1221,7 +1253,12 @@ export function extractCommandUnits(
 					continue;
 				}
 				const literalVars = persistentBindings ?? ((i === 1 && leadingBindings) || NO_LITERAL_ASSIGNMENTS);
-				const unit = simpleCommandUnit(simple, pipeline ? simple.text : clause.text, dir, literalVars);
+				const unitText = pipeline ? simple.text : clause.text;
+				const offset = clause.text.indexOf(unitText);
+				const unit = simpleCommandUnit(
+					simple, unitText, dir, literalVars, recordSite,
+					sourceStart >= 0 && offset >= 0 ? sourceStart + offset : -1,
+				);
 				unit.gitExecutionUncertain = gitExecutionUncertain;
 				const effect = commandShellEffect(unit);
 				gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
@@ -1279,10 +1316,12 @@ export function extractCommandUnits(
 	// (`"Neon's"`) into an unbalanced quote that swallows the following commands.
 	const sourceText = command.includes("<<") ? (stripHeredocBodies(command) ?? command) : command;
 	const tokens = lexShellCommand(sourceText, options.splitRedirects);
-	const persistentBindings = options.splitRedirects ? undefined : persistentLiteralAssignments(command, analysis, tokens);
+	const persistentBindings = options.splitRedirects
+		? undefined
+		: persistentLiteralAssignments(command, analysis, tokens, options.dialect);
 	const rawSegments: {
 		text: string;
-		words: { raw: string; value: string }[];
+		words: Extract<ShellToken, { kind: "word" }>[];
 		index: number;
 		start: number;
 		before: string;
@@ -1291,18 +1330,18 @@ export function extractCommandUnits(
 		pipeline?: { start: number; end: number; after: number };
 	}[] = [];
 	let curText = "";
-	let curWords: { raw: string; value: string }[] = [];
+	let curWords: Extract<ShellToken, { kind: "word" }>[] = [];
 	let skipNextWord = false;
 	let comment = false;
 	let segmentIndex = 0;
 	let segmentStart = 0;
 	let prevSeparator = "";
 	let unprovenPipelineInput = false;
-	let leadingBindings: ReadonlyMap<string, string> | undefined;
+	let leadingBindings: ReadonlyMap<string, LiteralAssignment> | undefined;
 	const flushSegment = (separator = "") => {
 		const text = curText.trim();
 		if (curWords.length > 0) {
-			if (segmentIndex === 0 && analysis?.valid && !analysis.hasComment) {
+			if (segmentIndex === 0 && analysis?.valid && !analysis.hasComment && sourceText === command) {
 				if (isSequentialSeparator(separator) || isAndSeparator(separator)) {
 					leadingBindings = leadingLiteralAssignments(lexShellCommand(text));
 				}
@@ -1379,7 +1418,7 @@ export function extractCommandUnits(
 			skipNextWord = false;
 			continue;
 		}
-		curWords.push({ raw: token.raw, value: token.value });
+		curWords.push(token);
 	}
 	flushSegment();
 	if (sawPipe) endGroup(tokens.length, true);
@@ -1388,6 +1427,10 @@ export function extractCommandUnits(
 	let nextSegment = 0;
 	let conditionalDirectory = false;
 	let errexit = false;
+	// Only a complete list of top-level simple statements can use a literal
+	// assignment to reach the read-only Git exception from the raw view.
+	let literalAssignmentList = !!persistentBindings?.size;
+	let usedLiteral = false;
 	for (let i = 0; i < rawSegments.length; i++) {
 		const seg = rawSegments[i]!;
 		const afterAnd = isAndSeparator(seg.before);
@@ -1399,6 +1442,7 @@ export function extractCommandUnits(
 		nextSegment = seg.index + 1;
 		const literalVars = persistentBindings ?? ((seg.index === 1 && leadingBindings) || NO_LITERAL_ASSIGNMENTS);
 		if (seg.pipeline && analysis?.valid) {
+			literalAssignmentList = false;
 			const { start, end, after } = seg.pipeline;
 			const text = tokens.slice(start, end).map(t => t.raw).join("");
 			const pipeline = parseOutputFilterPipeline(text, dir.directory, options);
@@ -1407,7 +1451,12 @@ export function extractCommandUnits(
 			if (pipeline) {
 				const prefix = tokens.slice(0, start).map(t => t.raw).join("");
 				if (start === 0 || analyzeBashApproval(`${prefix}:`, options.dialect).valid) {
-					const unit = simpleCommandUnit(pipeline[0]!, pipeline[0]!.text, dir, literalVars);
+					const stage = pipeline[0]!;
+					const offset = text.indexOf(stage.text);
+					const unit = simpleCommandUnit(
+						stage, stage.text, dir, literalVars, recordSite,
+						offset < 0 ? -1 : tokens[start]!.start + offset,
+					);
 					unit.gitExecutionUncertain = gitExecutionUncertain;
 					units.push(unit);
 					appendOutputFilterUnits(units, pipeline, dir);
@@ -1429,7 +1478,10 @@ export function extractCommandUnits(
 		}
 		const cmdWords = seg.words.slice(start);
 		if (cmdWords.length === 0 && !seg.unprovenPipelineInput) {
-			gitExecutionUncertain ||= !leadingLiteralAssignments(lexShellCommand(seg.text))?.size;
+			const assignments = leadingLiteralAssignments(lexShellCommand(seg.text));
+			gitExecutionUncertain ||= !assignments?.size;
+			literalAssignmentList &&= strictlySequentialSegment(seg) &&
+				!!assignments?.size && [...assignments.keys()].every(name => persistentBindings!.has(name));
 			continue;
 		}
 		const unknown: number[] = [];
@@ -1437,8 +1489,11 @@ export function extractCommandUnits(
 		for (let i = 0; i < cmdWords.length; i++) {
 			const w = cmdWords[i]!;
 			if (rawWordIsDynamic(w.raw)) {
-				const value = i > 0 && literalVars.size > 0 ? literalVariableArgument(w.raw, literalVars) : undefined;
+				const value = i > 0 && literalVars.size > 0 && argv[i - 1] !== "--git-dir"
+					? literalVariableArgument(w.raw, literalVars, recordSite, w.start)
+					: undefined;
 				if (value !== undefined) {
+					usedLiteral = true;
 					argv.push(value);
 					continue;
 				}
@@ -1461,6 +1516,7 @@ export function extractCommandUnits(
 		// Do not model a guessed argv as a statement's parent-shell effects.
 		if (!options.splitRedirects) {
 			const parsed = analyzeBashApproval(seg.text, options.dialect);
+			literalAssignmentList &&= !!parsed.single && !parsed.hasComment && strictlySequentialSegment(seg);
 			const effect = parsed.single && !parsed.hasComment
 				? commandShellEffect(unit)
 				: parsed.valid &&
@@ -1496,7 +1552,12 @@ export function extractCommandUnits(
 			}
 		}
 	}
-	return { units, sawNonLiteralChain: true };
+	return { units, sawNonLiteralChain: true, literalAssignmentList: literalAssignmentList && usedLiteral };
+}
+
+function strictlySequentialSegment(segment: { start: number; before: string; after: string }): boolean {
+	return (segment.start === 0 || isSequentialSeparator(segment.before)) &&
+		(segment.after === "" || isSequentialSeparator(segment.after));
 }
 
 function isBroadGitPromptRule(
@@ -1547,7 +1608,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	const effectiveCwd = cwd ?? process.cwd();
 	const enforceOnUnmatched = cwd !== undefined || input.baseKind === "allow";
 	const initialDir: ApprovalDirectory = { directory: effectiveCwd, sawSymlink: false, uncertain: false };
-	const { units, sawNonLiteralChain } = extractCommandUnits(command, analysis, initialDir, input);
+	const { units, sawNonLiteralChain, literalAssignmentList } = extractCommandUnits(command, analysis, initialDir, input);
 	const cliVerdict = evaluateBashCliPolicies(units, input.cliPolicies);
 	if (cliVerdict.kind === "deny" || cliVerdict.kind === "prompt") {
 		return cliVerdict;
@@ -1733,7 +1794,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			}
 		}
 		if (
-			semanticEligible &&
+			(semanticEligible || (literalAssignmentList && strictlyLiteral && cleanEnv && !unit.gitExecutionUncertain)) &&
 			!git.configOverride &&
 			!git.repositoryOverride &&
 			!git.unknown &&

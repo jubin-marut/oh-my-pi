@@ -31,10 +31,11 @@ import {
 	repairHeredocContinuations,
 	type ShellCommands,
 	type ShellResolution,
+	type ShellLiteralOperand,
 	ShellDeadline,
 	shellBuiltins,
 } from "@oh-my-pi/pi-natives";
-import { $which, isEnoent, logger, prompt, spillUrl } from "@oh-my-pi/pi-utils";
+import { $which, isEnoent, logger, prompt, spillUrl, untilAborted } from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import type { ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import {
@@ -51,7 +52,14 @@ import { toolApprovalScope } from "./approval-scope";
 import { BashRunAccess } from "./bash-access";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
-import { applyDirenvPreflight, type BashResult, executeBash, sessionShellEnv, shellApprovalEnv } from "../exec/bash-executor";
+import {
+	applyDirenvPreflight,
+	type BashExecutorOptions,
+	type BashResult,
+	executeBash,
+	sessionShellEnv,
+	shellApprovalEnv,
+} from "../exec/bash-executor";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -78,7 +86,7 @@ import { appendImageLinks } from "../utils/image-temp";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
-import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
+import { canToolAllowAvoidPrompt, requestApproval, truncateForPrompt } from "./approval";
 import { type BashInteractiveResult, runInteractiveBashPty } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
@@ -1478,6 +1486,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const env = shellApprovalEnv(shellConfig.env);
 		const cwd = this.session.cwd;
 		const programs = new Map<string, string>();
+		const literals = new Map<string, string>();
+		const literalOperands = new Map<number, ShellLiteralOperand>();
 		let guardedProgram = false;
 		let standardPath = false;
 		let conflictingResolution = false;
@@ -1509,6 +1519,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				},
 				onStandardPath: () => {
 					standardPath = true;
+				},
+				onLiteralAssignment: (name, value, operand) => {
+					const previous = literals.get(name);
+					if (previous !== undefined && previous !== value) conflictingResolution = true;
+					literals.set(name, value);
+					const prior = literalOperands.get(operand.fromEnd);
+					if (prior && (prior.raw !== operand.raw || prior.value !== operand.value)) conflictingResolution = true;
+					literalOperands.set(operand.fromEnd, Object.freeze(operand));
 				},
 			},
 		});
@@ -1587,7 +1605,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 			}
 			if (reason) return { tier: "exec", override: true, policy: "prompt", reason };
-			plan.resolution = Object.freeze({ env: Object.freeze(env), programs: Object.freeze(Object.fromEntries(programs)) });
+			plan.resolution = Object.freeze({
+				env: Object.freeze(env),
+				programs: Object.freeze(Object.fromEntries(programs)),
+				...(literals.size > 0 && {
+					literals: Object.freeze(Object.fromEntries(literals)),
+					literalOperands: Object.freeze([...literalOperands.values()]) as NonNullable<ShellResolution["literalOperands"]>,
+				}),
+			});
 		}
 		return hasPolicyPermit ? { tier: "write", policy: "allow" } : "exec";
 	}
@@ -2234,6 +2259,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		approvalTier: ToolTier;
 		approvedResolution: ShellResolution | undefined;
 		approvedShellConfig: ShellConfig | undefined;
+		assertApprovalCurrent: () => void;
 		/** Session the call started in; its shell, even if the session changes before the job runs. */
 		sessionId: string | undefined;
 		/** That session's identity for the command (see {@link BashTool.#sessionEnv}). */
@@ -2365,7 +2391,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
 				const wallTimeStart = performance.now();
 				try {
-					const result = await executeBash(options.command, {
+					const result = await this.#runWithLiteralApproval(options.command, toolContext, options.assertApprovalCurrent, {
 						cwd: options.commandCwd,
 						env: options.sessionEnv,
 						approvedResolution: options.approvedResolution,
@@ -2533,6 +2559,48 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		};
 	}
 
+	async #runWithLiteralApproval(
+		command: string,
+		context: AgentToolContext | undefined,
+		assertApprovalCurrent: () => void,
+		options: BashExecutorOptions,
+	): Promise<BashResult> {
+		const result = await executeBash(command, options);
+		if (!result.approvalRejected) return result;
+		const resolution = options.approvedResolution;
+		if (!resolution?.literals || !context?.hasUI || !context.ui) {
+			throw new ToolError("The persistent shell could not honor the approved variable assignments; explicit approval is required.");
+		}
+		const ui = context.ui;
+		if (options.signal?.aborted) throw new ToolAbortError("[aborted]");
+		const release = context.awaitingVerdict?.() ?? verdictWait(options.deadline);
+		try {
+			context.onApprovalPrompt?.();
+			const answer = await untilAborted(options.signal, () =>
+				requestApproval(ui, this, { command }, {
+					reason: "The persistent shell could not verify the literal variable values checked by automatic approval. This run may use different values.",
+					intent: context.toolCall?.intent,
+					appendix: options.cwd ? [`Working directory: ${options.cwd}`] : [],
+					sanitizeText: options.sanitizeOutput,
+					signal: options.signal,
+				}),
+			);
+			if (options.signal?.aborted) throw new ToolAbortError("[aborted]");
+			if (answer !== "once") throw new ToolError("Bash call denied by user.");
+		} finally {
+			release();
+		}
+		assertApprovalCurrent();
+		// Submission was rejected atomically. Keep the ticket's executable
+		// bindings; the one-time answer replaces only its literal assumptions.
+		const retried = await executeBash(command, {
+			...options,
+			approvedResolution: { ...resolution, literals: undefined, literalOperands: undefined },
+		});
+		if (retried.approvalRejected) throw new ToolError("The shell execution no longer matches its approval.");
+		return retried;
+	}
+
 	async execute(
 		toolCallId: string,
 		input: BashToolInput,
@@ -2552,7 +2620,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			contextToolNames: [...(ctx?.toolNames ?? [])],
 			clientBridge: this.session.getClientBridge?.(),
 		};
-		let approval = this.#approvedRuns.get(input);
+		const existingApproval = this.#approvedRuns.get(input);
+		let approval = existingApproval;
 		if (approval === undefined) {
 			const plan = this.#planApproval(launch, ctx);
 			const pending = Symbol();
@@ -2567,10 +2636,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				throw new ToolError("This bash approval is no longer valid or is still pending; submit the command again.");
 			}
 			this.#approvedRuns.set(input, null);
-			if (approval.identity !== this.#executionIdentity(launch, ctx)) {
+		}
+		const approvedIdentity = approval.identity;
+		const assertApprovalCurrent = () => {
+			if (approvedIdentity !== this.#executionIdentity(launch, ctx)) {
 				throw new ToolError("Bash execution inputs changed after approval; submit the command for approval again.");
 			}
-		}
+		};
+		if (existingApproval !== undefined) assertApprovalCurrent();
 		// The directory the command actually ran in, set once resolved. A hoisted
 		// `cd <dir>; …` runs only the remainder, so renderers drawing the executed
 		// script read the directory from here instead of re-parsing the command.
@@ -2585,6 +2658,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			ran,
 			approval.tier,
 			approval,
+			assertApprovalCurrent,
 			sessionLaunch,
 			signal,
 			onUpdate && (update => onUpdate({ ...update, details: stamp(update.details) })),
@@ -2599,6 +2673,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		ran: { cwd?: string; cdSeparator?: ";" },
 		approvalTier: ToolTier,
 		approval: ApprovedBashRun,
+		assertApprovalCurrent: () => void,
 		sessionLaunch: BashSessionLaunch,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
@@ -2871,6 +2946,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				approvalTier,
 				approvedResolution,
 				approvedShellConfig: approval.shellConfig,
+				assertApprovalCurrent,
 				sessionId,
 				sessionEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
@@ -2929,6 +3005,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				approvalTier,
 				approvedResolution,
 				approvedShellConfig: approval.shellConfig,
+				assertApprovalCurrent,
 				sessionId,
 				sessionEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
@@ -3359,7 +3436,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				})
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
 				// command here so the unset prefix is not applied twice.
-				await executeBash(command, {
+				await this.#runWithLiteralApproval(command, ctx, assertApprovalCurrent, {
 					cwd: commandCwd,
 					env: sessionEnv,
 					approvedResolution,

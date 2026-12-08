@@ -186,6 +186,8 @@ export interface BashPtyOptions {
 export interface BashResult extends OutputSummary {
 	exitCode: number | undefined;
 	cancelled: boolean;
+	/** The guard rejected before any part of the shell command ran. */
+	approvalRejected?: boolean;
 	/** True when the command was killed by its timeout deadline (not a user abort). */
 	timedOut?: boolean;
 	/** The command ended through `exit` or `set -e`: the termination path, not a claim about what was left; a trailing `exit` sets it too. */
@@ -1157,6 +1159,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (timeoutTimer) {
 			clearTimeout(timeoutTimer);
 			timeoutTimer = undefined;
+		}
+		if (winner.result.approvalRejected) {
+			return {
+				exitCode: undefined,
+				cancelled: false,
+				approvalRejected: true,
+				...settleTrace(),
+				...(await dump()),
+			};
 		}
 
 		// Handle timeout

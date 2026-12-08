@@ -1,12 +1,16 @@
 //! Virtual processes, scripts, frames and per-op scratch.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+	collections::VecDeque,
+	sync::{Arc, atomic::AtomicBool},
+};
 
 use bstr::{BStr, BString};
 use serde::{Deserialize, Serialize};
 
 use super::state::Scope;
 pub use crate::bash::store::{Job, JobState};
+use crate::session::ApprovedLiteralOperand;
 use crate::bash::{
 	Image,
 	event::{OriginChain, ResolvedKind, WaitKey},
@@ -24,6 +28,9 @@ use crate::bash::{
 pub(crate) struct ProgramBindings {
 	pub path: BString,
 	pub programs: Arc<[(BString, BString)]>,
+	pub literal_source: BString,
+	pub literal_operands: Arc<[ApprovedLiteralOperand]>,
+	pub literal_mismatch: AtomicBool,
 }
 
 /// A green thread: its scripts, frames, fds, cwd and global state.
