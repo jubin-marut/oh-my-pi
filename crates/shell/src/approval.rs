@@ -6,8 +6,8 @@ use alloc::{string::String, vec::Vec};
 use crate::bash::{
 	decode_zsh_dollar_quote,
 	syntax::{
-		AndOrOp, Assign, AssignValue, Command, CommandKind, Features, List, ListItem, Param, ParamOp,
-		Part, Pipeline, Program, Redir, RedirFd, RedirTarget, Sep, Simple, Span, Word, WordPart,
+		AndOrOp, Assign, AssignValue, Command, CommandKind, Features, List, ListItem, Param, ParamName,
+		ParamOp, Part, Pipeline, Program, Redir, RedirFd, RedirTarget, Sep, Simple, Span, Word, WordPart,
 		ansi_decode_all, parse_all, tree::Seq, zsh::tok,
 	},
 };
@@ -70,6 +70,9 @@ pub struct BashApprovalAnalysis {
 	/// True when nested substitution scanning hit its depth limit or an unparsed
 	/// body; callers must merge fallback segments.
 	pub restriction_incomplete: bool,
+	/// The script defines a function/alias, changes command lookup variables,
+	/// or sources another script whose effects are not in this AST.
+	pub resolution_state_change: bool,
 }
 
 struct DecodedWord {
@@ -643,15 +646,81 @@ fn analyze_and_clause(
 	}
 }
 
+fn resolution_variable(name: &[u8]) -> bool {
+	matches!(
+		name,
+		b"PATH" | b"path" | b"HOME" | b"CDPATH" | b"cdpath" | b"PATHEXT" | b"BASH_ENV" | b"ENV"
+			| b"BASH_ALIASES"
+	) || name.starts_with(b"BASH_FUNC_")
+}
+
+// A dynamic RHS is still one assignment operand. Its bytes cannot select
+// another variable when the assignment name is literal.
+fn has_literal_assignment_name(word: &str) -> bool {
+	let Some((name, _)) = word.strip_prefix('"').unwrap_or(word).split_once('=') else {
+		return false;
+	};
+	let mut bytes = name.strip_suffix('+').unwrap_or(name).bytes();
+	bytes.next().is_some_and(|b| b == b'_' || b.is_ascii_alphabetic())
+		&& bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+fn resolution_operand(operand: &str) -> bool {
+	let name = operand
+		.strip_prefix('"')
+		.unwrap_or(operand)
+		.split(['=', '+', '['])
+		.next()
+		.unwrap_or_default();
+	resolution_variable(name.as_bytes())
+}
+
+fn changes_resolution_state(words: &[String], dynamic_operand: bool) -> bool {
+	let mut args = words;
+	while let Some((name, rest)) = args.split_first() {
+		args = match name.as_str() {
+			"command" => {
+				let mut rest = rest;
+				while let Some((flag, next)) = rest.split_first() {
+					match flag.as_str() {
+						"-p" => rest = next,
+						"--" => {
+							rest = next;
+							break;
+						},
+						other if other.starts_with('-') => return false,
+						_ => break,
+					}
+				}
+				rest
+			},
+			"builtin" if rest.first().is_some_and(|arg| arg == "--") => &rest[1..],
+			"builtin" => rest,
+			"source" | "." | "eval" => return !rest.is_empty(),
+			"alias" => return dynamic_operand || rest.iter().any(|arg| arg.contains('=')),
+			"export" | "declare" | "typeset" | "local" | "readonly" | "unset" => {
+				return dynamic_operand
+					|| rest.iter().any(|arg| resolution_operand(arg))
+					|| (name == "export"
+						&& rest.iter().any(|arg| arg.starts_with('-') && arg.contains('f'))
+						&& rest.iter().any(|arg| !arg.starts_with('-')));
+			},
+			_ => return false,
+		};
+	}
+	false
+}
+
 struct SegmentCollector {
 	features:   Features,
 	out:        Vec<String>,
 	incomplete: bool,
+	resolution_state_change: bool,
 }
 
 impl SegmentCollector {
 	const fn new(features: Features) -> Self {
-		Self { features, out: Vec::new(), incomplete: false }
+		Self { features, out: Vec::new(), incomplete: false, resolution_state_change: false }
 	}
 
 	fn collect_program(&mut self, program: &Program, src: &str, depth: usize) {
@@ -678,6 +747,9 @@ impl SegmentCollector {
 		match cmd.kind() {
 			CommandKind::Simple(simple) => {
 				let (leading, ordered) = partition_simple_args(simple);
+				if ordered.is_empty() && leading.iter().any(|assign| resolution_variable(assign.name())) {
+					self.resolution_state_change = true;
+				}
 				let mut raw_assigns = Vec::new();
 				let mut decoded_assigns = Vec::new();
 				for assign in leading {
@@ -692,10 +764,14 @@ impl SegmentCollector {
 					self.collect_assign_nested(assign, src, depth);
 				}
 				let mut word_tokens = Vec::new();
+				let mut dynamic_operand = false;
 				for item in ordered {
 					match item {
 						SimpleArg::Word(word) => {
 							let d = WordDecoder::decode(word, src, false);
+							dynamic_operand |= !word_tokens.is_empty()
+								&& !d.expansion_free
+								&& !has_literal_assignment_name(&d.text);
 							if !d.text.is_empty() {
 								word_tokens.push(d.text);
 							}
@@ -709,6 +785,9 @@ impl SegmentCollector {
 							self.collect_assign_nested(assign, src, depth);
 						},
 					}
+				}
+				if !self.resolution_state_change {
+					self.resolution_state_change = changes_resolution_state(&word_tokens, dynamic_operand);
 				}
 				if !cmd.redirs().is_empty() {
 					let raw_cmd = span_text(src, cmd.span()).trim();
@@ -759,6 +838,8 @@ impl SegmentCollector {
 				self.collect_list(while_cmd.body(), src, depth);
 			},
 			CommandKind::For(for_cmd) => {
+				self.resolution_state_change |= resolution_variable(for_cmd.var())
+					|| for_cmd.extra_vars().any(resolution_variable);
 				if let Some(words) = for_cmd.words() {
 					for word in words {
 						self.collect_word_nested(word, src, depth);
@@ -773,6 +854,7 @@ impl SegmentCollector {
 				self.collect_list(arith_for.body(), src, depth);
 			},
 			CommandKind::Select(sel) => {
+				self.resolution_state_change |= resolution_variable(sel.var());
 				if let Some(words) = sel.words() {
 					for word in words {
 						self.collect_word_nested(word, src, depth);
@@ -789,7 +871,10 @@ impl SegmentCollector {
 					self.collect_list(arm.body(), src, depth);
 				}
 			},
-			CommandKind::FuncDef(func) => self.collect_command(func.body(), src, depth),
+			CommandKind::FuncDef(func) => {
+				self.resolution_state_change = true;
+				self.collect_command(func.body(), src, depth);
+			},
 			CommandKind::Coproc(coproc) => self.collect_command(coproc.body(), src, depth),
 			CommandKind::Repeat(repeat) => {
 				self.collect_word_nested(repeat.count(), src, depth);
@@ -926,6 +1011,9 @@ impl SegmentCollector {
 	}
 
 	fn collect_param_nested(&mut self, param: Param<'_>, src: &str, depth: usize) {
+		if let (ParamName::Var(name), ParamOp::Assign { .. }) = (param.name(), param.op()) {
+			self.resolution_state_change |= resolution_variable(name);
+		}
 		for (_, word) in param.words().into_iter().flatten() {
 			self.collect_word_nested(word, src, depth);
 		}
@@ -1192,6 +1280,7 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 			and_chain: None,
 			restriction_segments: Vec::new(),
 			restriction_incomplete: false,
+			resolution_state_change: false,
 		};
 	};
 
@@ -1235,6 +1324,7 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 		and_chain,
 		restriction_segments: collector.out,
 		restriction_incomplete: collector.incomplete || chain_incomplete,
+		resolution_state_change: collector.resolution_state_change,
 	}
 }
 
@@ -1409,6 +1499,38 @@ mod tests {
 		assert!(s.expansion_free);
 		assert!(s.strictly_literal);
 		assert_eq!(s.argv, ["go", "test", "-coverprofile=cov.out", "-run", "Test(A|B)"]);
+	}
+
+	#[test]
+	fn approval_reports_resolution_changes_without_treating_data_as_code() {
+		for (code, expected) in [
+			("helper() { :; }", true),
+			("if true; then alias ll='ls -l'; fi", true),
+			("echo ready; PATH=/usr/bin", true),
+			("true && export HOME=/tmp", true),
+			("command . ./settings.sh", true),
+			("export BASH_ENV=./settings.sh", true),
+			("printf '%s\\n' \"${HOME:=/tmp}\"", true),
+			("for PATH in /usr/bin; do :; done", true),
+			("PATH=/usr/bin printf '%s\\n' done", false),
+			("HOME=/tmp printf '%s\\n' done", false),
+			("printf '%s\\n' 'source ./settings.sh' 'HOME=/tmp'", false),
+			("command -v source; alias -p; export APP_PORT=8080", false),
+			("export APP_PORT=\"$PORT\"", false),
+		] {
+			let analysis = analyze_approval(code, ApprovalDialect::Bash);
+			assert!(analysis.valid, "{code}");
+			assert_eq!(analysis.resolution_state_change, expected, "{code}");
+		}
+	}
+
+	#[test]
+	fn zsh_approval_reports_resolution_changes() {
+		for code in ["function helper { :; }", "typeset -x HOME=/tmp", "source ./settings.zsh"] {
+			let analysis = analyze_approval(code, ApprovalDialect::Zsh);
+			assert!(analysis.valid, "{code}");
+			assert!(analysis.resolution_state_change, "{code}");
+		}
 	}
 
 	#[test]

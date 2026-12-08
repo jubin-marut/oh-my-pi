@@ -1217,14 +1217,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// `bash.patterns` and critical patterns would only match data. Each tool command passes
 		// its own approval when it runs; the line itself only reads.
 		if (isToolCommandLine(command, toolCommands)) return "read";
+		const resolutionStateChange = (analysis ?? analyzeBashApproval(command)).resolutionStateChange;
+		const resolutionPrompt = {
+			tier: "exec",
+			override: true,
+			policy: "prompt",
+			reason: "Changing shell command resolution or sourcing another script requires approval",
+		} as const;
 		const { session: policy, authority } = this.#patternPolicies();
 		if (query?.prompts === false && policy.rules.length === 0 && authority.rules.length === 0 && !this.session.cwd) {
 			const critical = criticalBashRule(command, analysis, dialect);
-			return critical ? { tier: "exec", override: true, policy: "deny", reason: critical.reason } : "exec";
+			if (critical) return { tier: "exec", override: true, policy: "deny", reason: critical.reason };
+			return resolutionStateChange ? resolutionPrompt : "exec";
 		}
 		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
 		const repaired = dialect ? repairHeredocContinuations(command) : null;
-		const extraRestrictionSegments = repaired ? analyzeBashApproval(repaired, dialect!).restrictionSegments : [];
+		const repairedAnalysis = repaired ? analyzeBashApproval(repaired, dialect!) : undefined;
+		const extraRestrictionSegments = repairedAnalysis?.restrictionSegments ?? [];
 		const compoundSegments =
 			extraRestrictionSegments.length === 0 ? extractLiteralAndChainFromAnalysis(analysis, allowCompound) : null;
 		const compoundClauses =
@@ -1332,6 +1341,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
 			};
 		}
+		if (resolutionStateChange || repairedAnalysis?.resolutionStateChange) return resolutionPrompt;
 		if (semantic.kind === "allow") return { tier: "write", policy: "allow" };
 		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
 		return "exec";

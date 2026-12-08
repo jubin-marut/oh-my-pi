@@ -135,6 +135,25 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		expect(resolveApproval(bash, { command }, "yolo").policy).toBe(policy);
 	});
 
+	it.each([
+		["helper() { :; }", "prompt"],
+		["true; function helper { :; }", "prompt"],
+		["if true; then alias ll='ls -l'; fi", "prompt"],
+		["echo ready; PATH=/usr/bin", "prompt"],
+		["true && export HOME=/tmp", "prompt"],
+		["true; command . ./settings.sh", "prompt"],
+		["export BASH_ENV=./settings.sh", "prompt"],
+		["PATH=/usr/bin printf '%s\\n' done", "allow"],
+		["HOME=/tmp printf '%s\\n' done", "allow"],
+		["command -v source; alias -p; export APP_PORT=8080", "allow"],
+		["printf '%s\\n' 'source ./settings.sh' 'HOME=/tmp'", "allow"],
+	] as const)("classifies resolution effects in %s -> %s", (command, policy) => {
+		for (const rules of [[], [{ match: "*", approval: "allow" }]]) {
+			const bash = createBashTool({ "bash.patterns": rules });
+			expect(resolveApproval(bash, { command }, "yolo").policy).toBe(policy);
+		}
+	});
+
 	it("preserves deny precedence over semantic mutation guards", () => {
 		const bash = createBashTool({
 			"bash.patterns": [...allowAll, { match: "gh * PATCH *", approval: "deny" }],

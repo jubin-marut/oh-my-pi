@@ -1764,6 +1764,7 @@ export interface BashApprovalAnalysis {
   andChain?: Array<ApprovalAndClause>
   restrictionSegments: Array<string>
   restrictionIncomplete: boolean
+  resolutionStateChange: boolean
 }
 
 export interface BlockParseOptions {

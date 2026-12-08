@@ -266,6 +266,7 @@ pub struct BashApprovalAnalysis {
 	pub and_chain:              Option<Vec<ApprovalAndClause>>,
 	pub restriction_segments:   Vec<String>,
 	pub restriction_incomplete: bool,
+	pub resolution_state_change: bool,
 }
 
 impl From<CoreBashApprovalAnalysis> for BashApprovalAnalysis {
@@ -278,6 +279,7 @@ impl From<CoreBashApprovalAnalysis> for BashApprovalAnalysis {
 			and_chain:              v.and_chain.map(|c| c.into_iter().map(Into::into).collect()),
 			restriction_segments:   v.restriction_segments,
 			restriction_incomplete: v.restriction_incomplete,
+			resolution_state_change: v.resolution_state_change,
 		}
 	}
 }
