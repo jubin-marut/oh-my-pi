@@ -508,10 +508,9 @@ export interface InteractiveModeContext {
 	/** The terminal's busy indicator (OSC 9;4 progress) on or off. */
 	setTerminalProgress(busy: boolean): void;
 	/**
-	 * Mount `factory` in the composer's place (an extension select/input/editor/custom view, an
-	 * approval or login prompt); focus moves into it unless `options.focus` is false. Closing the
-	 * handle returns to the underlying surface. A newer dialog replaces the older one, but a
-	 * `fallback` stays mounted beneath dialogs and takes the composer's place when they close.
+	 * Mount `factory` in the composer's place; focus moves into it unless `options.focus` is false.
+	 * Closing it returns to the prior surface and restores its focus if still visible.
+	 * A `fallback` stays beneath the dialogs and takes the composer's place when they close.
 	 */
 	showEditorAreaDialog(
 		factory: () => JSXNode,

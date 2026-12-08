@@ -700,10 +700,12 @@ export class ExtensionUiController {
 					this.ctx.approvalOwnsComposer = true;
 					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
+						const focused = this.ctx.shell.focused();
+						const held = node && focused && (focused === node || within(focused, node));
 						this.ctx.approvalOwnsComposer = false;
 						releaseComposerOwner();
 						slot.clear();
-						this.#focusComposer();
+						if (held) this.#focusComposer();
 					};
 				}),
 			);

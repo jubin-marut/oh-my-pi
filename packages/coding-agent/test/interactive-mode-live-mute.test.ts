@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LiveSessionController } from "@oh-my-pi/pi-coding-agent/live/controller";
+import { jsx, type KeyEvent } from "@oh-my-pi/pi-tui";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 const approvalPrompt = { full: "Allow tool: bash\nCommand: echo hello", compact: "Allow tool: bash" };
@@ -42,6 +43,76 @@ describe("Space in an active /live call", () => {
 
 		h.term.press("escape");
 		expect(await pending).toBe("deny");
+		await pressSpace();
+		expect(LiveSessionController.prototype.toggleMute).toHaveBeenCalledTimes(1);
+	});
+
+	function showDirectDialog(label: string) {
+		const space = vi.fn();
+		const handle = h.mode.showEditorAreaDialog(
+			() =>
+				jsx("col", {
+					children: jsx("text", {
+						spans: [{ t: label }],
+						onKey: (key: KeyEvent) => {
+							if (key.id !== "space") return false;
+							space();
+							return true;
+						},
+					}),
+				}),
+			{ focus: root => root.children()[0]! },
+		);
+		return { handle, space };
+	}
+
+	it.each(["single", "nested", "out of order"] as const)(
+		"returns Space to the pending approval after direct dialogs close (%s)",
+		async order => {
+			await h.mode.handleLiveCommand();
+			const pending = h.mode.getToolUIContext()!.approve!(approvalPrompt);
+			await h.term.waitFor(screen => screen.some(row => row.includes(approvalPrompt.compact)));
+			const first = showDirectDialog("First dialog");
+			if (order === "single") {
+				first.handle.close();
+			} else {
+				const second = showDirectDialog("Second dialog");
+				if (order === "nested") {
+					second.handle.close();
+					await pressSpace();
+					expect(first.space).toHaveBeenCalledTimes(1);
+					first.handle.close();
+				} else {
+					first.handle.close();
+					await pressSpace();
+					expect(second.space).toHaveBeenCalledTimes(1);
+					second.handle.close();
+				}
+			}
+			await h.term.waitFor(screen => screen.some(row => row.includes(approvalPrompt.compact)));
+			await pressSpace();
+			expect(h.mode.composer.text()).toBe(" ");
+			expect(LiveSessionController.prototype.toggleMute).not.toHaveBeenCalled();
+
+			h.term.press("escape");
+			expect(await pending).toBe("deny");
+			await pressSpace();
+			expect(LiveSessionController.prototype.toggleMute).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("keeps the covering dialog's keys when the underlying approval is cancelled", async () => {
+		await h.mode.handleLiveCommand();
+		const abort = new AbortController();
+		const pending = h.mode.getToolUIContext()!.approve!(approvalPrompt, { signal: abort.signal });
+		await h.term.waitFor(screen => screen.some(row => row.includes(approvalPrompt.compact)));
+		const dialog = showDirectDialog("Covering dialog");
+		abort.abort();
+		expect(await pending).toBe("deny");
+		await pressSpace();
+		expect(dialog.space).toHaveBeenCalledTimes(1);
+		expect(LiveSessionController.prototype.toggleMute).not.toHaveBeenCalled();
+		dialog.handle.close();
 		await pressSpace();
 		expect(LiveSessionController.prototype.toggleMute).toHaveBeenCalledTimes(1);
 	});
