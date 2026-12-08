@@ -30,6 +30,38 @@ export function tokenizeShellSegments(command: string): string[][] {
 /** One lexical piece of a shell command: a word, or the whitespace/operator run between words. */
 export type ShellToken = { kind: "word"; raw: string; value: string } | { kind: "separator"; raw: string };
 
+/** Conservatively identifies a shell word whose value is not known before execution. */
+export function rawWordIsDynamic(raw: string): boolean {
+	let inSingle = false;
+	let inDouble = false;
+	let escaped = false;
+	for (let i = 0; i < raw.length; i++) {
+		const ch = raw[i]!;
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (!inSingle && ch === "\\") {
+			escaped = true;
+			continue;
+		}
+		if (!inDouble && ch === "'") {
+			inSingle = !inSingle;
+			continue;
+		}
+		if (!inSingle && ch === '"') {
+			inDouble = !inDouble;
+			continue;
+		}
+		if (!inSingle && (ch === "$" || ch === "`")) return true;
+		if (!inSingle && !inDouble) {
+			if (i === 0 && ch === "~") return true;
+			if (ch === "*" || ch === "?" || ch === "[" || ch === "{") return true;
+		}
+	}
+	return inSingle || inDouble || escaped;
+}
+
 /**
  * Lex a command into words and separators with their source text, so callers can rewrite words
  * and reassemble the command. Word boundaries match {@link tokenizeShellSegments}: `value` is the
