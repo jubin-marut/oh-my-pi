@@ -104,6 +104,8 @@ export interface McpLeaseSnapshot {
 	leaseId: string;
 	childPid: number;
 	exclusive: boolean;
+	/** Changes when unit membership changes, even if it returns to one lease between observations. */
+	custodyRevision: number;
 }
 
 /** Control-mode operations. */

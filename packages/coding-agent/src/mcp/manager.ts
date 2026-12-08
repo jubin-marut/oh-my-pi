@@ -2226,6 +2226,7 @@ export class MCPManager implements MCPManagerApi {
 		resolvedConfig: MCPServerConfig,
 		scope: ServerScope,
 	): Promise<HostedMCPConnection> {
+		let lastChildPid: number | undefined;
 		return connectToServer(name, resolvedConfig, {
 			signal: scope.signal,
 			cwd: this.cwd,
@@ -2238,7 +2239,17 @@ export class MCPManager implements MCPManagerApi {
 			},
 			// A connect given up on may still attach and report; only the registered one speaks for the server.
 			onStatus: status => {
-				if (this.#serverScopes.get(name) === scope) this.#runtimes.set(name, status);
+				if (this.#serverScopes.get(name) !== scope) return;
+				this.#runtimes.set(name, status);
+				if (status.state !== "running" || status.pid === undefined) return;
+				const changed = lastChildPid !== undefined && lastChildPid !== status.pid;
+				lastChildPid = status.pid;
+				// A modern stdio child can restart inside the existing tunnel with a different catalog.
+				if (changed && this.#ready.has(name)) {
+					this.refreshServerTools(name).catch(error =>
+						logger.debug("Failed to refresh replaced MCP child", { error }),
+					);
+				}
 			},
 			onReattach: change => this.#linkReattached(name, change),
 			// From the first attach on: the era probe is where a stale token is refused first.

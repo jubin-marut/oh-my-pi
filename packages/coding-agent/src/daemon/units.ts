@@ -152,6 +152,7 @@ interface UnitEntry {
 	/** A `detach` removed this adopted process while requests may still hold the entry. */
 	removedByDetach?: true;
 	leases: Set<string>;
+	mcpCustodyRevision?: number;
 	lastUsed: number;
 	idleTimer?: NodeJS.Timeout;
 	/** The idle timer fires no earlier than this: a lease holder's connection dropped and it may reconnect. */
@@ -693,7 +694,14 @@ export class UnitTable {
 		const { kind, state, pids } = entry.snapshot;
 		const childPid = pids[0];
 		if (kind !== "mcp" || state !== "ready" || childPid === undefined) return {};
-		return { lease: { leaseId, childPid, exclusive: entry.leases.size === 1 } };
+		return {
+			lease: {
+				leaseId,
+				childPid,
+				exclusive: entry.leases.size === 1,
+				custodyRevision: entry.mcpCustodyRevision ?? 0,
+			},
+		};
 	}
 
 	async stop(operation: Op<"stop">): Promise<DaemonResults["stop"]> {
@@ -1707,6 +1715,7 @@ export class UnitTable {
 		const leaseId = crypto.randomUUID();
 		this.#leases.set(leaseId, { entry, connection });
 		entry.leases.add(leaseId);
+		if (entry.snapshot.kind === "mcp") entry.mcpCustodyRevision = (entry.mcpCustodyRevision ?? 0) + 1;
 		const connectionId = connection.client.connectionId;
 		let leases = this.#connectionLeases.get(connectionId);
 		if (!leases) {
@@ -1747,6 +1756,7 @@ export class UnitTable {
 		if (!lease) return;
 		const entry = lease.entry;
 		entry.leases.delete(leaseId);
+		if (entry.snapshot.kind === "mcp") entry.mcpCustodyRevision = (entry.mcpCustodyRevision ?? 0) + 1;
 		entry.snapshot.leases = entry.leases.size;
 		entry.lastUsed = Date.now();
 		const unit = entry.moduleRuntime?.unit;

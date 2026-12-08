@@ -857,8 +857,17 @@ export interface ExtensionLiveSession {
 
 export interface ExtensionMcpAccess {
 	/** Only the named server's live stdio lease held by this session. Never opens a connection. */
-	ownLease(serverName: string): Promise<
-		| { serverName: string; hostSessionId: string; leaseId: string; childPid: number; exclusive: boolean }
+	ownLease(
+		serverName: string,
+	): Promise<
+		| {
+				serverName: string;
+				hostSessionId: string;
+				leaseId: string;
+				childPid: number;
+				exclusive: boolean;
+				custodyRevision: number;
+		  }
 		| undefined
 	>;
 }

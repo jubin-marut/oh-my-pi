@@ -167,7 +167,11 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			await Bun.write(script, PEER_SCRIPT);
 
 			const child = Bun.spawn(
-				[process.execPath, script, JSON.stringify([harness.dir, IDLE_MS, { [MODERN]: CONFIGS[MODERN] }, initial.leaseId])],
+				[
+					process.execPath,
+					script,
+					JSON.stringify([harness.dir, IDLE_MS, { [MODERN]: CONFIGS[MODERN] }, initial.leaseId]),
+				],
 				// Explicit: the harness repointed the daemon dir after this process started.
 				{ cwd: path.join(SRC, ".."), env: { ...process.env }, stdin: "pipe", stdout: "pipe", stderr: "inherit" },
 			);
@@ -192,14 +196,25 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			expect(peer.foreign.lease).toBeUndefined();
 			expect(peer.own).toMatchObject({ childPid: modernPid, exclusive: false });
 			expect(peer.own.leaseId).not.toBe(initial.leaseId);
-			expect(await manager.ownLease(MODERN)).toEqual({ ...initial, exclusive: false });
+			const shared = await manager.ownLease(MODERN);
+			expect(shared).toMatchObject({ childPid: modernPid, leaseId: initial.leaseId, exclusive: false });
+			expect(shared?.custodyRevision).toBeGreaterThan(initial.custodyRevision);
 			// Both sessions are attached right now, and the server did not restart for the second.
 			await waitFor(() => manager.getServerRuntime(MODERN)?.links === 2, "two links on the modern unit", WAIT_MS);
 			expect(await whoami()).toBe(modernPid);
 
 			child.stdin.end();
 			expect(await child.exited).toBe(0);
-			await waitFor(async () => (await manager.ownLease(MODERN))?.exclusive, "first session exclusively leased", WAIT_MS);
+			const sole = await waitFor(
+				async () => {
+					const lease = await manager.ownLease(MODERN);
+					return lease?.exclusive ? lease : undefined;
+				},
+				"first session exclusively leased",
+				WAIT_MS,
+			);
+			expect(sole.leaseId).toBe(initial.leaseId);
+			expect(sole.custodyRevision).toBeGreaterThan(initial.custodyRevision);
 		},
 		DAEMON_TEST_TIMEOUT_MS,
 	);
