@@ -100,6 +100,7 @@ import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
 	lexShellCommand,
+	rawWordIsDynamic,
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
@@ -445,19 +446,25 @@ function checkRemovalOperands(
 	rules: readonly BashApprovalPatternRule[],
 	allowedEnvVars: readonly string[],
 ): MatchedBashRule {
-	if (!simple?.expansionFree) return UNPROVEN_REMOVAL_OPERAND;
+	if (!simple) return UNPROVEN_REMOVAL_OPERAND;
 
 	// Use native argv for flag and operand boundaries, keeping the source spelling
 	// for the pattern match. If the lexer cannot map those words, do not grant an allow.
 	const words = lexShellCommand(simple.text).filter(token => token.kind === "word");
 	const start = simple.assignNames.length;
 	const { argv } = simple;
-	if (words.length !== start + argv.length || argv.some((arg, i) => words[start + i]!.value !== arg)) {
-		return UNPROVEN_REMOVAL_OPERAND;
+	if (words.length !== start + argv.length) return UNPROVEN_REMOVAL_OPERAND;
+	const unknown = simple.strictlyLiteral ? undefined : new Set(simple.globWordIndices);
+	for (const [i, arg] of argv.entries()) {
+		const word = words[start + i]!;
+		if (unknown && rawWordIsDynamic(word.raw)) unknown.add(i);
+		if (!unknown?.has(i) && word.value !== arg) return UNPROVEN_REMOVAL_OPERAND;
 	}
+	if (unknown?.has(0)) return UNPROVEN_REMOVAL_OPERAND;
 
 	let endOfOptions = 1;
 	while (endOfOptions < argv.length) {
+		if (unknown?.has(endOfOptions)) break;
 		const arg = argv[endOfOptions]!;
 		if (arg === "--") {
 			endOfOptions++;
@@ -471,9 +478,10 @@ function checkRemovalOperands(
 	const withoutAssigns = start ? prefix.slice(start).join(" ") : withAssigns;
 	const argvPrefix = argv.slice(0, endOfOptions).join(" ");
 	const terminated = argv[endOfOptions - 1] === "--";
-	let prompt: MatchedBashRule | undefined = simple.globWordIndices.length > 0 ? UNPROVEN_REMOVAL_OPERAND : undefined;
+	let prompt: MatchedBashRule | undefined =
+		!simple.expansionFree || unknown?.size ? UNPROVEN_REMOVAL_OPERAND : undefined;
 	for (let i = endOfOptions; i < argv.length; i++) {
-		if (simple.globWordIndices.includes(i)) continue;
+		if (unknown?.has(i)) continue;
 		const operand = argv[i]!;
 		// GNU and BSD utilities need not agree about options after the first path.
 		if (!terminated && operand.startsWith("-") && operand !== "-") prompt ??= UNPROVEN_REMOVAL_OPERAND;

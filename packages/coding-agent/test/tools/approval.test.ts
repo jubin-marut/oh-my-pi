@@ -508,6 +508,20 @@ describe("bash.patterns", () => {
 		);
 	});
 
+	it("does not allow an unquoted tilde operand by its source spelling", () => {
+		const overrides = patterns(["rm -rf ~/scratch*", "allow"], ["rm -rf '~/scratch*'", "allow"]);
+		expect(bashApproval("rm -rf ~/scratch-x", overrides)).toMatchObject({ policy: "prompt" });
+		expect(bashApproval("rm -rf '~/scratch-x'", overrides)).toEqual(ALLOW);
+	});
+
+	it("still denies literal operands alongside an expansion", () => {
+		const overrides = patterns(["rm -rf /", "deny"], ["rm -rf /opt/blocked", "deny"], ["rm -rf *", "allow"]);
+		expect(bashApproval("rm -rf $X /", overrides)).toEqual(denied("rm -rf /"));
+		expect(bashApproval('rm -rf "$X" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(bashApproval('rm -rf "$(printf other)" /opt/blocked', overrides)).toEqual(denied("rm -rf /opt/blocked"));
+		expect(bashApproval("rm -rf $X /tmp/oath-a", overrides)).toMatchObject({ policy: "prompt" });
+	});
+
 	it("matches multi-wildcard bash patterns in linear time on long commands", () => {
 		const overrides = patterns(["*git* *push* *:main", "deny"]);
 		const body = Array.from({ length: 120 }, (_, i) => `git push origin feature-${i}`).join("\n");
