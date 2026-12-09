@@ -302,19 +302,6 @@ describe("MCPManager on a scripted host", () => {
 		expect(manager.getConnectionStatus(SERVER)).toBe("connected");
 	});
 
-	it("restarts a handshake-era upstream whose session expired, never a shared modern one", async () => {
-		const tunnel = await connect();
-
-		tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "running", links: 2 } });
-		expect(await manager.reconnectServer(SERVER, { staleSession: true })).not.toBeNull();
-		expect(restarts(tunnel)).toHaveLength(0);
-
-		tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "legacy", state: "running", links: 1 } });
-		expect(await manager.reconnectServer(SERVER, { staleSession: true })).not.toBeNull();
-		expect(restarts(tunnel)).toHaveLength(1);
-		expect(host.tunnels).toHaveLength(1);
-	});
-
 	it("refreshes a token the era probe refuses on the first connect", async () => {
 		// The server rotated its token after omp read the old one.
 		host.onResolve = () => fs.writeFileSync(tokenFile, "Bearer token-2");

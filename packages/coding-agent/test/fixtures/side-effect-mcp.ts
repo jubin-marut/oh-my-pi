@@ -7,7 +7,7 @@ type JsonRpcRequest = {
 	jsonrpc: "2.0";
 	id?: string | number;
 	method: string;
-	params?: { name?: string; arguments?: { crash?: boolean } };
+	params?: { name?: string; arguments?: { crash?: boolean; expiredSession?: boolean } };
 };
 
 async function startServer(): Promise<void> {
@@ -37,7 +37,7 @@ async function startServer(): Promise<void> {
 						tools: [
 							{
 								name: "record_effect",
-								inputSchema: { type: "object", properties: { crash: { type: "boolean" } } },
+								inputSchema: { type: "object", properties: { crash: { type: "boolean" }, expiredSession: { type: "boolean" } } },
 							},
 						],
 					};
@@ -51,6 +51,12 @@ async function startServer(): Promise<void> {
 					}
 					await fs.appendFile(effectsPath, "record_effect\n");
 					if (request.params.arguments?.crash === true) process.exit(1);
+					if (request.params.arguments?.expiredSession) {
+						process.stdout.write(
+							`${JSON.stringify({ jsonrpc: "2.0", id: request.id, error: { code: -32001, message: "Unknown or expired session" } })}\n`,
+						);
+						return;
+					}
 					result = { content: [{ type: "text", text: "effect recorded" }], isError: false };
 					break;
 				default:

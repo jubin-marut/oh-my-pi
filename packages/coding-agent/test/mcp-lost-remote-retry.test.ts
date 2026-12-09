@@ -41,7 +41,7 @@ describe("MCP lost remote server", () => {
 		return { manager, flaky, statuses, ping };
 	}
 
-	it("fails a tool call on a lost server promptly, then reaches the returned server on the next call", async () => {
+	it("reports a lost session without replaying its call, then reaches the new session on the next call", async () => {
 		const { flaky, ping } = await connected();
 		const before = await ping.execute("call-1", {}, noop, noCtx);
 		expect(before.content[0]).toEqual({ type: "text", text: flaky.pong });
@@ -56,7 +56,9 @@ describe("MCP lost remote server", () => {
 		expect(Date.now() - started).toBeLessThan(GUARD_MS / 2);
 
 		flaky.setDown(false);
-		const back = await ping.execute("call-3", {}, noop, noCtx);
+		const expired = await ping.execute("call-3", {}, noop, noCtx);
+		expect(expired.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("result unknown") });
+		const back = await ping.execute("call-4", {}, noop, noCtx);
 
 		expect(back.isError).toBeFalsy();
 		// The redeployed server is a new generation, reached through a new session.

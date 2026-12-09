@@ -2151,9 +2151,6 @@ export class MCPManager implements MCPManagerApi {
 	 *   (`mcp.shared` was toggled) the link moves there instead. The link-loss
 	 *   and tool-call retry paths MUST NOT set it: a modern upstream is shared
 	 *   with other sessions.
-	 * @param options.staleSession - The server lost the protocol session it
-	 *   held for this manager. A handshake-era upstream, which no other manager
-	 *   uses, is restarted so the retry starts a new session.
 	 */
 	async reconnectServer(
 		name: string,
@@ -2256,7 +2253,7 @@ export class MCPManager implements MCPManagerApi {
 			(options.manual === true && (await link.hostMoved()));
 		if (elsewhere) {
 			await link.retarget(spec, signal);
-		} else if (options.manual || (options.staleSession && link.status?.era === "legacy")) {
+		} else if (options.manual) {
 			await link.restart();
 		}
 		await this.#reloadServer(name, connection, signal);

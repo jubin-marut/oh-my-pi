@@ -530,6 +530,9 @@ function nextStep(error: MCPTransportError): string {
 	if (error.stage === "connect" && error.failure === "closed") {
 		return "The request was not sent. Reconnect the MCP server before trying again.";
 	}
+	if (error.stage === "connect" && error.failure === "timeout") {
+		return "The request was not sent. Adjust the applicable timeout if more time is needed.";
+	}
 	if (
 		error.stage === "receive" &&
 		!error.retryable &&

@@ -55,6 +55,7 @@ function connectionFor(handler: (options?: MCPRequestOptions) => MCPToolCallResu
 		config: { type: "stdio", command: "fixture" },
 		capabilities: { tools: {} },
 		serverInfo: { name: "fixture", version: "1" },
+		tools: [definition],
 		_source: { provider: "fixture", providerName: "Fixture", path: "/fixture", level: "native" },
 		transport: {
 			connected: true,
