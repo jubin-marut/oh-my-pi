@@ -689,6 +689,8 @@ interface CommandUnit {
 	assignNames: readonly string[];
 	unknown: readonly number[];
 	strictlyLiteral: boolean;
+	/** Native argv is literal and its redirects only route stdout/stderr. */
+	literalOutputRedirects?: boolean;
 	directory: ApprovalDirectory;
 	gitExecutionUncertain?: boolean;
 	unprovenPipelineInput?: boolean;
@@ -1231,6 +1233,28 @@ export function extractCommandUnits(
 		});
 		return { units, sawNonLiteralChain: false };
 	}
+	const outputRedirected = analysis?.outputRedirectedSingle;
+	if (
+		outputRedirected &&
+		path.basename(outputRedirected.argv[0] ?? "") === "git" &&
+		outputRedirected.argv.includes("push") &&
+		analysis?.valid &&
+		!options.splitRedirects &&
+		!analysis.hasComment &&
+		!analysis.hasControlChars &&
+		!analysis.restrictionIncomplete
+	) {
+		units.push({
+			text: outputRedirected.text,
+			argv: outputRedirected.argv,
+			assignNames: outputRedirected.assignNames,
+			unknown: redirectedUnknownArgvIndices(outputRedirected),
+			strictlyLiteral: false,
+			literalOutputRedirects: outputRedirected.strictlyLiteral,
+			directory: initialDir,
+		});
+		return { units, sawNonLiteralChain: true };
+	}
 	// Native analysis exposes && clauses, but not an andChain for a standalone pipeline.
 	const standalone =
 		analysis?.valid && !analysis.andChain && !analysis.hasComment && !analysis.hasControlChars &&
@@ -1239,9 +1263,21 @@ export function extractCommandUnits(
 			: undefined;
 	const clauses =
 		analysis?.andChain ??
-		(standalone ? [{ text: command, simple: null, redirectedSimple: undefined, stageCommands: [], syntacticallyStateful: false }] : undefined);
+		(standalone
+			? [
+					{
+						text: command,
+						simple: null,
+						redirectedSimple: undefined,
+						outputOnlyRedirects: false,
+						stageCommands: [],
+					},
+				]
+			: undefined);
 	if (analysis?.valid && clauses && !analysis.hasComment) {
 		let dir = initialDir;
+		// A redirected push may borrow a changed cwd only from a literal leading cd in this && list.
+		let leadingLiteralCd = false;
 		let sawNonLiteralChain = false;
 		let leadingBindings: ReadonlyMap<string, LiteralAssignment> | undefined;
 		const persistentBindings =
@@ -1281,6 +1317,7 @@ export function extractCommandUnits(
 					appendOutputFilterUnits(units, pipeline, dir);
 				} else if (effect === "directory") {
 					dir = directoryAfterCd(unit, dir);
+					leadingLiteralCd = i === 0 && simple.strictlyLiteral && !dir.uncertain;
 				} else if (effect === "unknown") {
 					dir = unknownShellDirectory(dir);
 				}
@@ -1295,6 +1332,11 @@ export function extractCommandUnits(
 						assignNames: redirected.assignNames,
 						unknown,
 						strictlyLiteral: false,
+						literalOutputRedirects:
+							clause.outputOnlyRedirects &&
+							!analysis.restrictionIncomplete &&
+							redirected.strictlyLiteral &&
+							(dir === initialDir || leadingLiteralCd),
 						directory: dir,
 						gitExecutionUncertain,
 					});
@@ -1811,7 +1853,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 				allUnitsSafe = false;
 				continue;
 			}
-			if (strictlyLiteral && cleanEnv && pushAssessment === "safe") {
+			if ((strictlyLiteral || unit.literalOutputRedirects) && cleanEnv && pushAssessment === "safe") {
 				safeKinds.add("push");
 				continue;
 			}

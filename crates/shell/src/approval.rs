@@ -7,7 +7,8 @@ use crate::bash::{
 	IntrinsicId, ModeId, decode_zsh_dollar_quote,
 	syntax::{
 		AndOrOp, Assign, AssignValue, Command, CommandKind, Features, List, ListItem, Param, ParamName,
-		ParamOp, Part, Pipeline, Program, Redir, RedirFd, RedirTarget, Sep, Simple, Span, Word, WordPart,
+		ParamOp, Part, Pipeline, Program, Redir, RedirFd, RedirOp, RedirTarget, Sep, Simple, Span, Word,
+		WordPart,
 		ansi_decode_all, parse_all, tree::Seq, zsh::tok,
 	},
 };
@@ -54,6 +55,8 @@ pub struct ApprovalAndClause {
 	/// A single simple command with non-stateful redirects. Argument expansion
 	/// is deliberately not a restriction on this structural view.
 	pub redirected_simple:      Option<ApprovalSimpleCommand>,
+	/// All redirects on `redirected_simple` only route stdout/stderr.
+	pub output_only_redirects: bool,
 	/// True when the clause's stages could not be proven free of shell-state
 	/// mutations.
 	pub syntactically_stateful: bool,
@@ -70,6 +73,8 @@ pub struct BashApprovalAnalysis {
 	pub has_control_chars:      bool,
 	pub has_comment:            bool,
 	pub single:                 Option<ApprovalSimpleCommand>,
+	/// A single simple command with only literal stdout/stderr redirects.
+	pub output_redirected_single: Option<ApprovalSimpleCommand>,
 	pub and_chain:              Option<Vec<ApprovalAndClause>>,
 	pub restriction_segments:   Vec<String>,
 	/// True when nested substitution scanning hit its depth limit or an unparsed
@@ -587,6 +592,20 @@ fn analyze_simple(
 	Some(analyze_simple_parts(pipeline.span(), simple, src))
 }
 
+fn has_literal_output_redirects(cmd: Command<'_>, src: &str) -> bool {
+	let redirects = cmd.redirs();
+	!redirects.is_empty()
+		&& redirects.iter().all(|redir| {
+			let RedirTarget::Word(word) = redir.target() else { return false };
+			matches!(
+				(redir.op(), redir.fd(), span_text(src, word.span())),
+				(RedirOp::DupOut, Some(RedirFd::Num(2)), "1")
+					| (RedirOp::DupOut, None | Some(RedirFd::Num(1)), "2")
+					| (RedirOp::Out, Some(RedirFd::Num(2)), "/dev/null")
+			)
+		})
+}
+
 fn analyze_and_clause(
 	pipeline: Pipeline<'_>,
 	src: &str,
@@ -616,6 +635,7 @@ fn analyze_and_clause(
 				text,
 				simple,
 				redirected_simple: None,
+				output_only_redirects: false,
 				syntactically_stateful: false,
 				stage_commands,
 				restriction_segments,
@@ -632,6 +652,7 @@ fn analyze_and_clause(
 			text,
 			simple,
 			redirected_simple: None,
+			output_only_redirects: false,
 			syntactically_stateful: stage_commands.is_empty(),
 			stage_commands,
 			restriction_segments,
@@ -640,6 +661,7 @@ fn analyze_and_clause(
 
 	let mut stage_commands = Vec::new();
 	let mut redirected_simple = None;
+	let mut output_only_redirects = false;
 	if !pipeline.bang() && pipeline.time().is_none() {
 		for stage in pipeline.stages() {
 			let CommandKind::Simple(s) = stage.kind() else {
@@ -670,6 +692,7 @@ fn analyze_and_clause(
 					stage_commands.push(parsed.argv.clone());
 				}
 				redirected_simple = Some(parsed);
+				output_only_redirects = has_literal_output_redirects(stage, src);
 				break;
 			}
 			if !parsed.expansion_free {
@@ -684,6 +707,7 @@ fn analyze_and_clause(
 		text,
 		simple,
 		redirected_simple,
+		output_only_redirects,
 		syntactically_stateful: stage_commands.is_empty(),
 		stage_commands,
 		restriction_segments,
@@ -1384,6 +1408,7 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 			has_control_chars,
 			has_comment: false,
 			single: None,
+			output_redirected_single: None,
 			and_chain: None,
 			restriction_segments: Vec::new(),
 			restriction_incomplete: false,
@@ -1394,6 +1419,7 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 
 	let has_comment = detect_comment(&program, command);
 	let mut single = None;
+	let mut output_redirected_single = None;
 	let mut and_chain = None;
 	let mut chain_incomplete = false;
 
@@ -1409,6 +1435,13 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 				&& let CommandKind::Simple(s) = cmd.kind()
 			{
 				single = analyze_simple(pipeline, cmd, s, command);
+				if single.is_none()
+					&& !pipeline.bang()
+					&& pipeline.time().is_none()
+					&& has_literal_output_redirects(cmd, command)
+				{
+					output_redirected_single = Some(analyze_simple_parts(pipeline.span(), s, command));
+				}
 			}
 		} else if !has_control_chars && and_or.rest().all(|(op, _)| op == AndOrOp::And) {
 			and_chain = Some(
@@ -1429,6 +1462,7 @@ pub fn analyze_approval(command: &str, dialect: ApprovalDialect) -> BashApproval
 		has_control_chars,
 		has_comment,
 		single,
+		output_redirected_single,
 		and_chain,
 		restriction_segments: collector.out,
 		restriction_incomplete: collector.incomplete || chain_incomplete,
