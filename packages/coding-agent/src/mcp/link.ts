@@ -34,6 +34,7 @@ import {
 	type McpServerSpec,
 	type McpUpstreamStatus,
 	mcpIdentity,
+	mcpRoutingIdentity,
 	OmpMeta,
 } from "./host/contract";
 import { routeProgressNotification, withProgressToken } from "./progress";
@@ -198,7 +199,7 @@ export class HostLink implements MCPTransport {
 	/** Settles (never rejects) when the newest attachment being taken is decided; requests wait on it. */
 	#retaking: Promise<void> | undefined;
 	/** The credential refresh under way and the generation whose credentials were refused. */
-	#authRefresh: { generation: number; outcome: Promise<boolean> } | undefined;
+	#authRefresh: { generation: number; outcome: Promise<number | undefined> } | undefined;
 	/** The era re-probe under way and the generation whose modern attachment was rejected. */
 	#eraRecovery: { generation: number; outcome: Promise<void> } | undefined;
 	/**
@@ -388,7 +389,18 @@ export class HostLink implements MCPTransport {
 				startedAt,
 				timeoutError,
 			);
-			if (!refreshed) throw error;
+			if (refreshed === undefined) throw error;
+			if (this.#generation !== refreshed) throw new McpUpstreamChangedError();
+			if (options?.beforeAuthRetry) {
+				await this.#awaitShared(
+					options.beforeAuthRetry(),
+					options.signal,
+					deadline.maxTotalMs,
+					startedAt,
+					timeoutError,
+				);
+				if (this.#generation !== refreshed) throw new McpUpstreamChangedError();
+			}
 			const remaining = isMCPTimeoutEnabled(deadline.maxTotalMs)
 				? startedAt + deadline.maxTotalMs - Date.now()
 				: 0;
@@ -595,9 +607,12 @@ export class HostLink implements MCPTransport {
 	async #refreshedSpec(generation: number, spec: McpServerSpec): Promise<McpServerSpec | undefined> {
 		const refresh = this.onAuthError;
 		if (!refresh || spec.transport === "stdio") return undefined;
+		const route = mcpRoutingIdentity(spec);
 		const headers = await refresh();
 		if (!headers || this.#generation !== generation || this.#spec !== spec) return undefined;
-		return { ...spec, headers };
+		const refreshed = { ...spec, headers };
+		if (route !== mcpRoutingIdentity(refreshed)) throw new McpUpstreamChangedError();
+		return refreshed;
 	}
 
 	/**
@@ -863,19 +878,19 @@ export class HostLink implements MCPTransport {
 	/**
 	 * Refresh the credentials the attachment of `generation` was refused with
 	 * and retarget to them: one recovery for every request refused on the same
-	 * credentials. False when nothing was refreshed.
+	 * credentials. Returns the generation that received the refreshed credentials.
 	 */
-	#refreshAuth(generation: number): Promise<boolean> {
+	#refreshAuth(generation: number): Promise<number | undefined> {
 		// These credentials were minted by a recovery that is still under way; minting again would not end.
-		if (generation !== this.#generation || generation === this.#recovering) return Promise.resolve(false);
+		if (generation !== this.#generation || generation === this.#recovering) return Promise.resolve(undefined);
 		const running = this.#authRefresh;
 		if (running?.generation === generation) return running.outcome;
 		const spec = this.#spec;
 		const outcome = (async () => {
 			const refreshed = await this.#refreshedSpec(generation, spec);
-			if (!refreshed) return false;
+			if (!refreshed) return undefined;
 			await this.#retarget(refreshed, undefined, true);
-			return true;
+			return generation + 1;
 		})().finally(() => {
 			if (this.#authRefresh?.outcome === outcome) this.#authRefresh = undefined;
 		});
@@ -1135,7 +1150,11 @@ export class HostLink implements MCPTransport {
 						}
 					: undefined,
 			resolve: value => {
-				settle(upstream && upstream !== this.#upstream ? new McpUpstreamChangedError() : undefined, value);
+				if (upstream && upstream !== this.#upstream) {
+					settle(new McpUpstreamChangedError());
+				} else if (settle(undefined, value)) {
+					options?.onRequestReply?.();
+				}
 			},
 			reject: error => {
 				settle(error);

@@ -331,6 +331,10 @@ export interface MCPRequestOptions {
 	beforeSend?: () => boolean;
 	/** Observe the point at which the request may have reached the transport. */
 	onRequestSent?: () => void;
+	/** Observe the attachment that delivered an accepted reply. */
+	onRequestReply?: () => void;
+	/** Revalidate the call after an internal credentials refresh, before sending again. */
+	beforeAuthRetry?: () => Promise<void>;
 	/** Client capabilities declared in this request's `_meta`; {@link MCP_CLIENT_CAPABILITIES} when absent. */
 	capabilities?: MCPClientCapabilities;
 }
@@ -355,6 +359,8 @@ export interface MCPInputRequestOptions extends MCPRequestOptions {
 	elicit?: MCPElicitHandler;
 	/** Observe an input-required reply: an earlier round of this invocation reached the server. */
 	onInputRequired?: () => void;
+	/** Definition the logical tool invocation was planned against. */
+	expectedTool?: MCPToolDefinition;
 }
 
 /** Transport interface - abstracts stdio/http */

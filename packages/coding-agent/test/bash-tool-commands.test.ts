@@ -409,6 +409,54 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		}
 	});
 
+	it("reports an unknown invocation in the Bash timeout footer when its continuation never reached the tunnel", async () => {
+		const host = new FakeHost();
+		let effects = 0;
+		host.answer = (message, tunnel) => {
+			if (message.method !== "tools/call") return;
+			effects++;
+			tunnel.full = true;
+			tunnel.push({ id: message.id, result: { resultType: "input_required", requestState: "continue" } });
+		};
+		const link = new HostLink({
+			name: "fixture",
+			spec: REMOTE_SPEC,
+			instance: "shell-test",
+			roots: () => [],
+			idleMs: 1_000,
+			// Let the queued continuation expire while the native shell still has time.
+			timeout: 100,
+			access: host,
+		});
+		try {
+			await link.connect();
+			const connection: MCPServerConnection = {
+				name: "fixture",
+				config: { type: "http", url: REMOTE_SPEC.url, timeout: 5_000 },
+				transport: link,
+				serverInfo: { name: "fixture", version: "1" },
+				capabilities: { tools: {} },
+			};
+			const mcp = new MCPTool(connection, { name: "checkpoint", inputSchema: { type: "object" } });
+			const mounted = CustomToolAdapter.wrap(mcp, agentContext);
+			const bash = new BashTool(bashSession([mounted]));
+			const result = await bash.execute(
+				"mcp-continuation-timeout",
+				{ command: `${mounted.name}; sleep 3`, timeout: 1 },
+				undefined,
+				undefined,
+				agentContext(),
+			);
+			const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+			expect(result.details?.timedOut).toBe(true);
+			expect(text).toMatch(/^result unknown: MCP fixture\/checkpoint did not answer/m);
+			expect(text).not.toContain("MCP fixture/checkpoint was not sent");
+			expect(effects).toBe(1);
+		} finally {
+			await link.close();
+		}
+	});
+
 	it.each([
 		{
 			label: "structured",

@@ -991,6 +991,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 				const result = await this.#call(params, onUpdate, ctx, {
 					signal: callSignal,
 					elicit: elicitHandler(ctx),
+					expectedTool: this.tool,
 					onInputRequired: () => {
 						dispatch.continuing = true;
 						dispatch.possible = true;
@@ -1022,12 +1023,20 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 				(transportError?.stage === "receive" &&
 					(transportError.failure === "closed" || transportError.failure === "eof" || transportError.failure === "reset"));
 			const timedOut = transportError?.failure === "timeout";
-			if (timedOut && shellRemaining != null && limitMs < timeoutMs) shellTimeout = transportError.message;
 			const outcomeUnknown = dispatch.continuing || isStaleSessionError(error);
+			const executionUnknown = outcomeUnknown || dispatch.possible;
+			if (timedOut && shellRemaining != null && limitMs < timeoutMs) {
+				// The transport may only be describing the last round; the shell owns the whole invocation.
+				shellTimeout = (executionUnknown ? mcpToolTimeoutMessage : mcpToolNotSentTimeoutMessage)(
+					this.label,
+					limitMs,
+					state(),
+				);
+			}
 			const uncertain = outcomeUnknown || timedOut || disconnected || (transportError?.failure === "http_status" && Number(transportError.code) >= 500);
 			wait?.finish(
 				timedOut ? "timed_out" : disconnected ? (dispatch.possible ? "disconnected" : "not_sent") : "failed",
-				uncertain ? (outcomeUnknown || dispatch.possible ? "unknown" : "not_sent") : null,
+				uncertain ? (executionUnknown ? "unknown" : "not_sent") : null,
 				transportState(),
 			);
 			rethrowIfAborted(error, signal);

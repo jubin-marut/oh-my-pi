@@ -595,17 +595,20 @@ async function requestWithInput<T>(
 	let attempt = params;
 	const transport = connection.transport;
 	const link = transport instanceof HostLink ? transport : undefined;
-	const spec = link?.spec;
-	const upstream = link?.upstreamIdentity;
+	const originalSpec = link?.spec;
+	const originalUpstream = link?.upstreamIdentity;
+	let replyUpstream = originalUpstream;
+	const toolName = method === "tools/call" ? params.name : undefined;
+	const expectedTool = options?.expectedTool ?? (toolName === undefined ? undefined : connection.tools?.find(tool => tool.name === toolName));
 	let continuing = false;
 	const checkAttachment = () => {
-		if (!continuing) return;
 		if (
 			connection.transport !== transport ||
+			(originalUpstream?.pid !== undefined && link?.upstreamIdentity !== originalUpstream) ||
 			(link &&
-				(!link.connected ||
-					link.upstreamIdentity !== upstream ||
-					(spec !== undefined && spec !== link.spec && mcpRoutingIdentity(spec) !== mcpRoutingIdentity(link.spec))))
+				((continuing && (!link.connected || link.upstreamIdentity !== replyUpstream)) ||
+					(originalSpec !== undefined && originalSpec !== link.spec &&
+						mcpRoutingIdentity(originalSpec) !== mcpRoutingIdentity(link.spec))))
 		) {
 			throw new McpUpstreamChangedError();
 		}
@@ -613,6 +616,14 @@ async function requestWithInput<T>(
 	const requestOptions: MCPRequestOptions = {
 		...options,
 		capabilities,
+		onRequestReply: link && (() => { if (!continuing) replyUpstream = link.upstreamIdentity; }),
+		beforeAuthRetry: expectedTool && (async () => {
+			checkAttachment();
+			const tools = await listTools(connection, { signal: options?.signal, refresh: true });
+			if (!Bun.deepEquals(tools.find(tool => tool.name === toolName), expectedTool)) {
+				throw new McpUpstreamChangedError();
+			}
+		}),
 		beforeSend: () => {
 			checkAttachment();
 			return options?.beforeSend?.() ?? true;
@@ -620,12 +631,14 @@ async function requestWithInput<T>(
 	};
 	for (let round = 0; round < MCP_MAX_ROUND_TRIPS; round++) {
 		checkAttachment();
-		if (upstream?.pid !== undefined && upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 		const result = await transport.request<T | MCPInputRequiredResult>(method, attempt, requestOptions);
-		if (upstream?.pid !== undefined && upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
-		if (resultTypeOf(result) === "complete") return result as T;
+		if (resultTypeOf(result) === "complete") {
+			checkAttachment();
+			return result as T;
+		}
 		continuing = true;
 		options?.onInputRequired?.();
+		checkAttachment();
 		const { inputRequests, requestState } = result as MCPInputRequiredResult;
 		if (inputRequests === undefined && requestState === undefined) {
 			throw new Error(`MCP server "${connection.name}" asked for input on ${method} without saying which`);

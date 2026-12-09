@@ -585,10 +585,10 @@ describe("MCPTool.execute retry on connection error", () => {
  * A handshake-era remote server, Streamable HTTP or HTTP+SSE, that counts the
  * tool calls reaching it.
  */
-function startRemoteServer(type: "http" | "sse", withForm = false) {
+function startRemoteServer(type: "http" | "sse", withForm = false, auth?: "same-tool" | "changed-tool") {
 	const encoder = new TextEncoder();
 	const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
-	const seen = { toolCalls: 0 };
+	const seen = { toolCalls: 0, answers: 0 };
 	const server = Bun.serve({
 		port: 0,
 		hostname: "127.0.0.1",
@@ -608,7 +608,11 @@ function startRemoteServer(type: "http" | "sse", withForm = false) {
 				);
 			}
 			if (request.method !== "POST") return new Response(null, { status: 200 });
-			const message = (await request.json()) as { id?: string | number; method: string; params?: { requestState?: string } };
+			const message = (await request.json()) as {
+				id?: string | number;
+				method: string;
+				params?: { requestState?: string; inputResponses?: { confirm?: { action?: string } } };
+			};
 			if (message.id === undefined) return new Response(null, { status: 202 });
 			let result: unknown = {};
 			switch (message.method) {
@@ -623,9 +627,18 @@ function startRemoteServer(type: "http" | "sse", withForm = false) {
 					};
 					break;
 				case "tools/list":
-					result = { tools: [TOOL_DEF] };
+					result = {
+						tools: [
+							auth === "changed-tool" && request.headers.get("authorization") === "Bearer refreshed"
+								? { ...TOOL_DEF, inputSchema: { type: "object", required: ["newKey"] } }
+								: TOOL_DEF,
+						],
+					};
 					break;
 				case "tools/call":
+					if (auth && request.headers.get("authorization") !== "Bearer refreshed") {
+						return new Response("Refresh credentials", { status: 401 });
+					}
 					if (withForm && message.params?.requestState === undefined) {
 						seen.toolCalls++;
 						result = {
@@ -640,6 +653,7 @@ function startRemoteServer(type: "http" | "sse", withForm = false) {
 						};
 					} else {
 						if (!withForm) seen.toolCalls++;
+						if (message.params?.inputResponses?.confirm?.action === "accept") seen.answers++;
 						result = toolCallResult("recovered");
 					}
 					break;
@@ -722,6 +736,49 @@ describe("a remote tool call that fails before it is sent", () => {
 		expect(original.seen.toolCalls).toBe(1);
 		expect(replacement.seen.toolCalls).toBe(0);
 	});
+
+	it.each(["same route", "workspace", "routing header", "URL", "tool definition"] as const)(
+		"validates %s across automatic HTTP auth refresh before proceeding with elicitation",
+		async changed => {
+			const server = startRemoteServer("http", true, changed === "tool definition" ? "changed-tool" : "same-tool");
+			const next = changed === "URL" ? startRemoteServer("http", true) : undefined;
+			const config = {
+				type: "http" as const,
+				url: server.url,
+				headers: { Authorization: "Bearer old", "X-Workspace": "blue", "X-Route-Mode": "original" },
+			};
+			const connection = await connectToServer("remote", config);
+			cleanup = async () => {
+				await connection.transport.close();
+				await server.stop();
+				await next?.stop();
+			};
+			await listTools(connection);
+			const refresh = vi.fn(async () => {
+				if (next) await connection.transport.retarget(buildServerSpec({ ...config, url: next.url }));
+				return {
+					Authorization: "Bearer refreshed",
+					"X-Workspace": changed === "workspace" ? "green" : "blue",
+					"X-Route-Mode": changed === "routing header" ? "other" : "original",
+				};
+			});
+			connection.transport.onAuthError = refresh;
+			const dialog = vi.fn(async () => ({ data: {} }));
+			const ctx = { hasUI: true, ui: { declinableFormDialog: dialog } } as Parameters<MCPTool["execute"]>[3];
+			const result = await new MCPTool(connection, TOOL_DEF).execute("refresh-with-input", {}, noop, ctx);
+			expect(refresh).toHaveBeenCalledTimes(1);
+			if (changed === "same route") {
+				expect(result.content).toEqual([{ type: "text", text: "recovered" }]);
+				expect(dialog).toHaveBeenCalledTimes(1);
+				expect(server.seen).toMatchObject({ toolCalls: 1, answers: 1 });
+			} else {
+				expect(result.isError).toBe(true);
+				expect(dialog).not.toHaveBeenCalled();
+				expect(server.seen).toMatchObject({ toolCalls: 0, answers: 0 });
+				if (next) expect(next.seen).toMatchObject({ toolCalls: 0, answers: 0 });
+			}
+		},
+	);
 
 	it.each(["ready", "never resolves"] as const)("does not restart a partially delivered HTTP invocation when reconnect is %s", async availability => {
 		const remote = startRemoteServer("http", true);
