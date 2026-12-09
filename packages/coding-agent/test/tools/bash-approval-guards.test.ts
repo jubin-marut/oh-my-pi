@@ -5,8 +5,10 @@ import * as path from "node:path";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
+import * as ompUtils from "@oh-my-pi/pi-utils";
 import * as launchEnv from "@oh-my-pi/pi-utils/env";
 import { Settings } from "../../src/config/settings";
+import * as workerClient from "../../src/subprocess/worker-client";
 import { extractCommandUnits, stripHeredocBodies } from "../../src/tools/bash-approval-guards";
 import * as bashPdp from "../../src/tools/bash-approval-pdp-adapter";
 import {
@@ -216,14 +218,64 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		},
 	);
 
-	it("prompts instead of applying a Git permit to the worktree compatibility rewrite", async () => {
-		const rules = [{ match: "git worktree add *", approval: "allow" }];
-		const command = "git worktree add --detach /tmp/omp-fixture-branch";
-		const exact = createBashTool({ "bash.patterns": rules, "worktree.clone": false });
-		const rewritten = createBashTool({ "bash.patterns": rules, "worktree.clone": true });
-		expect((await resolveApproval(exact, { command }, "yolo")).policy).toBe("allow");
-		expect(await resolveApproval(rewritten, { command }, "yolo")).toMatchObject({
-			policy: "prompt", reason: expect.stringContaining("rewrite"),
+	describe("worktree clone approval", () => {
+		const command = "git -C /tmp/omp-review.git worktree add --detach /tmp/omp-fixture-branch 62451f15fe8994ad677441ab33a8fcc5895012ac";
+		const rules = [{ match: "git -C * worktree add *", approval: "allow" }];
+		const cliEntry = fs.realpathSync(path.join(import.meta.dir, "../../src/cli.ts"));
+
+		it.each(["yolo", "always-ask"] as const)("preserves the original allow in %s with clone enabled or disabled", async mode => {
+			const host = spyOn(ompUtils, "workerHostEntry").mockReturnValue(cliEntry);
+			try {
+				for (const clone of [false, true]) {
+					const bash = createBashTool({ "bash.patterns": rules, "worktree.clone": clone });
+					expect(await resolveApproval(bash, { command }, mode)).toMatchObject({ policy: "allow", source: "tool" });
+				}
+			} finally {
+				host.mockRestore();
+			}
+		});
+
+		it("preserves original path and mixed-script prompts with clone enabled", async () => {
+			const host = spyOn(ompUtils, "workerHostEntry").mockReturnValue(cliEntry);
+			try {
+				const bash = createBashTool({
+					"bash.patterns": [
+						{ match: "git -C * worktree add */tmp/omp-protected-tree*", approval: "prompt" },
+						...rules,
+						{ match: "gh pr merge *", approval: "prompt" },
+					],
+					"worktree.clone": true,
+				});
+				for (const input of [
+					command.replace("/tmp/omp-fixture-branch", "/tmp/omp-protected-tree"),
+					`${command} && gh pr merge 1`,
+				]) {
+					expect(await resolveApproval(bash, { command: input }, "yolo")).toMatchObject({
+						policy: "prompt",
+						reason: expect.stringContaining("bash pattern"),
+					});
+				}
+			} finally {
+				host.mockRestore();
+			}
+		});
+
+		it.each([false, true])("prompts on an alternate entry (only the planned rewrite: %s)", async planOnly => {
+			const host = spyOn(ompUtils, "workerHostEntry").mockReturnValue(cliEntry);
+			const launcher = spyOn(workerClient, "resolveCliEntryCmd");
+			const alternate = [process.execPath, import.meta.path];
+			if (planOnly) launcher.mockReturnValueOnce(alternate);
+			else launcher.mockReturnValue(alternate);
+			try {
+				const bash = createBashTool({ "bash.patterns": rules, "worktree.clone": true });
+				expect(await resolveApproval(bash, { command }, "yolo")).toMatchObject({
+					policy: "prompt",
+					reason: expect.stringContaining("rewrite"),
+				});
+			} finally {
+				launcher.mockRestore();
+				host.mockRestore();
+			}
 		});
 	});
 

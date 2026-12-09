@@ -35,7 +35,17 @@ import {
 	ShellDeadline,
 	shellBuiltins,
 } from "@oh-my-pi/pi-natives";
-import { $which, isEnoent, logger, prompt, spillUrl, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	$which,
+	isCompiledBinary,
+	isEnoent,
+	isExecutable,
+	logger,
+	prompt,
+	spillUrl,
+	untilAborted,
+	workerHostEntry,
+} from "@oh-my-pi/pi-utils";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import type { ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import {
@@ -1416,6 +1426,33 @@ function bindApprovalProgram(programs: Map<string, string>, spelling: string, ca
 }
 
 /**
+ * Prove the whole script is exactly the output of our own rewriter, including
+ * unchanged segments and separators. A PATH fallback or an SDK's fallback
+ * script is not proof that the launcher re-enters the running CLI.
+ */
+function bindWorktreeRewrite(command: string, rewritten: string, programs: Map<string, string>): boolean {
+	const launcher = resolveCliEntryCmd();
+	const [executable, entry] = launcher;
+	if (!executable || !path.isAbsolute(executable)) return false;
+	try {
+		const canonical = fs.realpathSync(executable);
+		if (canonical !== fs.realpathSync(process.execPath) || !isExecutable(canonical)) return false;
+		if (isCompiledBinary()) {
+			if (launcher.length !== 1) return false;
+		} else {
+			const host = workerHostEntry();
+			// The script is an argument to Bun rather than a native dispatch
+			// site; require its canonical absolute spelling in the rewrite.
+			if (launcher.length !== 2 || !host || !path.isAbsolute(host) || entry !== fs.realpathSync(host)) return false;
+		}
+		if (rewriteGitWorktreeAdd(command, launcher) !== rewritten) return false;
+		return bindApprovalProgram(programs, executable, canonical) !== undefined;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * Policy reasons about operands; this independent pass binds actual launch
  * sites, even when the PDP never ran a local semantic callback.
  */
@@ -1656,8 +1693,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			};
 		}
 		// Critical patterns are a floor, ahead of prompts and every local or Cedar allow.
+		const rewrittenAnalysis = script.command === command ? undefined : analyzeBashApproval(script.command, "bash");
 		const critical = criticalBashRule(command, analysis, dialect) ??
-			(script.command === command ? undefined : criticalBashRule(script.command, analyzeBashApproval(script.command), "bash"));
+			(rewrittenAnalysis ? criticalBashRule(script.command, rewrittenAnalysis, "bash") : undefined);
 		if (critical) return { tier: "exec", override: true, policy: "deny", reason: critical.reason };
 		// A public or stale addon cannot certify external executions. Keep
 		// hard denies and pure tool traffic above this compatibility floor.
@@ -1796,20 +1834,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const bindModeFallback =
 			(decision.kind === "unmatched" && decision.bindExecution) ||
 			(authorityDecision.kind === "unmatched" && authorityDecision.bindExecution);
-		if (guardedProgram || hasPolicyPermit || bindModeFallback) {
+		if (guardedProgram || hasPolicyPermit || bindModeFallback || rewrittenAnalysis || shellConfig.prefix) {
 			const requiresSeparateShell =
 				name !== undefined ||
 				input.pty === true ||
 				(input.async !== true &&
 					!(typeof input.notify === "string" && blankToUndefined(input.notify)) &&
 					plan.clientTerminal);
-			// These tool-side rewrites are useful after manual review, but an
-			// allow of the original script cannot approve an alternate launch.
-			const commandChanges = script.command !== command;
+			// An allow of the original script cannot approve an alternate
+			// launch. The sole exception below is the clone launcher OMP chose
+			// itself, after binding the original script just as if clone were off.
 			let reason: string | undefined;
 			if (requiresSeparateShell) {
 				reason = "This terminal or service cannot use the approved shell resolution";
-			} else if (commandChanges || shellConfig.prefix) {
+			} else if (
+				shellConfig.prefix ||
+				(rewrittenAnalysis && (!script.worktreeRewrite || script.repaired || !hasPolicyPermit || featurePushModeFallback))
+			) {
 				reason = "The command runs through a rewrite or shell prefix that requires explicit approval";
 			} else if (standardPath) {
 				reason = "Standard PATH lookup requires explicit approval";
@@ -1819,6 +1860,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (executionAnalysis.resolutionStateChange) return resolutionPrompt;
 				if (!bindApprovalInvocations(executionAnalysis, programs, env, cwd ?? process.cwd(), toolCommands)) {
 					reason = "The shell could not bind every invocation to a trusted executable";
+				} else if (
+					rewrittenAnalysis &&
+					(!rewrittenAnalysis.valid ||
+						rewrittenAnalysis.restrictionIncomplete ||
+						rewrittenAnalysis.resolutionStateChange ||
+						// A rewrite can shift the byte offsets in a separate operand proof.
+						literalOperands.size > 0 ||
+						!bindWorktreeRewrite(command, script.command, programs))
+				) {
+					reason = "The command runs through a rewrite or shell prefix that requires explicit approval";
 				}
 			}
 			if (reason) return { tier: "exec", override: true, policy: "prompt", reason };

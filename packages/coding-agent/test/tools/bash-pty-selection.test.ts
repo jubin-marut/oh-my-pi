@@ -57,6 +57,7 @@ describe("rewriteGitWorktreeAdd", () => {
 	it.each([
 		"git worktree add --lock ../wt",
 		'git worktree add "$HOME/wt"',
+		"git worktree add '' ../wt",
 		"FOO=1 git worktree add ../wt",
 		"git worktree list",
 		"printf x | git worktree add ../wt",

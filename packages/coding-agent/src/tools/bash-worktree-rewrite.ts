@@ -1,3 +1,4 @@
+import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import { extractFlatShellCommandSegments, tokenizeShellSegments } from "./shell-tokenize";
 
 const SHELL_EXPANSION = /[$`~*?[\]{}<>]/;
@@ -42,6 +43,16 @@ function rewriteSegment(text: string, ompCmd: readonly string[]): string | undef
 		else return undefined;
 	}
 	if (positionals.length < 1 || positionals.length > 2) return undefined;
+
+	// The flat tokenizer drops empty arguments and is not the execution parser.
+	// Only translate commands whose operands match the native Bash parse.
+	const original = analyzeBashApproval(text, "bash").single;
+	if (
+		!original?.expansionFree ||
+		original.assignNames.length !== 0 ||
+		original.argv.length !== tokens.length ||
+		original.argv.some((word, index) => word !== tokens[index])
+	) return undefined;
 
 	const argv = [...ompCmd, "worktree", "add"];
 	if (cwd) argv.push("-C", cwd);
