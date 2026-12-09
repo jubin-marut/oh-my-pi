@@ -104,18 +104,22 @@ function startServer(): void {
 				const experimental = record(record(meta[META_CAPABILITIES])?.experimental);
 				if (experimental?.durableStatus === true) {
 					write({ jsonrpc: "2.0", method: "notifications/fixture/private", params: { value: "unrelated" } });
-					for (const generation of [2, 1]) {
-						write({ jsonrpc: "2.0", method: "notifications/durable/status", params: {
-							adapter_state: generation === 2 ? "unheld" : "held",
-							connection_state: "connected",
-							role_hold: generation === 2 ? "unheld" : "held",
-							listener_state: generation === 2 ? "dropped" : "active",
-							rpc_inflight: null,
+					const generation = Number(args.generation ?? 2);
+					const rpc = args.rpc === true;
+					write({
+						jsonrpc: "2.0",
+						method: "notifications/durable/status",
+						params: {
+							adapter_state: rpc ? "rpc_inflight" : "unheld",
+							connection_state: rpc ? "rpc_inflight" : "connected",
+							role_hold: rpc ? "unknown" : "unheld",
+							listener_state: rpc ? "active" : "dropped",
+							rpc_inflight: rpc ? { method: "role.checkpoint" } : null,
 							background_job: null,
 							link_generation: generation,
 							observed_at: new Date().toISOString(),
-						} });
-					}
+						},
+					});
 				}
 				reply(id, text({ sentStatus: experimental?.durableStatus === true }));
 				return;

@@ -3,10 +3,12 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	decodeHostError,
+	MCP_DURABLE_STATUS_METHOD,
 	MCP_HOST_ERROR_CODE,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
 	mcpIdentity,
+	OmpMeta,
 } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import type { McpEndpoint } from "@oh-my-pi/pi-coding-agent/mcp/host/endpoint";
 import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
@@ -108,6 +110,42 @@ describe("McpEndpoint upstream lifecycle", () => {
 		await link.status({ state: "starting" });
 		await link.status({ state: "running", pid: upstreams.last.pid });
 		expect(changes).toContain("unit-1");
+	});
+
+	it("relays the durable RPC state without forwarding its idempotency key or identifiers", async () => {
+		const endpoint = scriptedEndpoint({
+			store,
+			upstreams,
+			spec: { ...stdioSpec("scripted"), stateful: true },
+		});
+		endpoints.push(endpoint);
+		const link = attachLink(endpoint);
+		link.request(1, "server/discover");
+		await link.response(1);
+
+		const pid = upstreams.last.pid;
+		const observedAt = "2026-12-08T23:00:00Z";
+		upstreams.deps?.durableStatus?.(pid, {
+			adapter_state: "rpc_inflight",
+			connection_state: "rpc_inflight",
+			role_hold: "unknown",
+			listener_state: "active",
+			link_generation: 2,
+			observed_at: observedAt,
+			session_id: "private-session",
+			rpc_inflight: { id: 123, method: "role.checkpoint", idempotency_key: "private-key" },
+		});
+		const notification = await link.next(frame => frame.method === MCP_DURABLE_STATUS_METHOD, "durable status");
+		expect(notification.params).toEqual({
+			adapter_state: "rpc_inflight",
+			connection_state: "rpc_inflight",
+			role_hold: "unknown",
+			listener_state: "active",
+			rpc_inflight: {},
+			observed_at: observedAt,
+			link_generation: 2,
+			[OmpMeta.childPid]: pid,
+		});
 	});
 
 	it("stops an idle modern upstream and starts a new process for the next request", async () => {

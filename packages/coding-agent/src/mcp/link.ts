@@ -197,7 +197,8 @@ export class HostLink implements MCPTransport {
 	 */
 	#recovering: number | undefined;
 	#status: McpUpstreamStatus | undefined;
-	#durableStatus: { generation: number; label: string } | undefined;
+	/** An undefined label quarantines a regressed adapter generation until it advances. */
+	#durableStatus: { generation: number; label: string | undefined } | undefined;
 	#lastId = 0;
 	#everAttached = false;
 	#closed = false;
@@ -244,6 +245,7 @@ export class HostLink implements MCPTransport {
 	/** Live transport state; an attached transport does not attest to an application lease. */
 	get connectionState(): string {
 		if (!this.#attached) return this.#retaking ? "detached, reconnecting" : "detached";
+		if (this.#durableStatus && this.#durableStatus.label === undefined) return "durable status unverified";
 		return this.#durableStatus?.label || this.#status?.state || "attached";
 	}
 
@@ -758,13 +760,21 @@ export class HostLink implements MCPTransport {
 			const status = DurableStatus(params);
 			if (status instanceof type.errors || status[OmpMeta.childPid] !== this.#upstream.pid) return;
 			const generation = status.link_generation;
-			if (!Number.isSafeInteger(generation) || generation < (this.#durableStatus?.generation ?? 0)) return;
-			const parts: string[] = [];
-			if (status.connection_state === "disconnected") parts.push("adapter disconnected");
-			else if (status.adapter_state === "rpc_inflight" && status.rpc_inflight !== null) parts.push("RPC in flight");
-			if (status.role_hold === "unheld") parts.push("role lease unheld");
-			if (status.listener_state === "dropped") parts.push("listener dropped");
-			this.#durableStatus = { generation, label: parts.join(", ") };
+			if (!Number.isSafeInteger(generation) || generation < 0) return;
+			const previous = this.#durableStatus;
+			if (previous && previous.label === undefined && generation <= previous.generation) return;
+			if (previous && generation < previous.generation) {
+				// A same-child reset invalidates its last observation. A repeat
+				// of the reset frame cannot attest to the new adapter generation.
+				this.#durableStatus = { generation, label: undefined };
+			} else {
+				const parts: string[] = [];
+				if (status.connection_state === "disconnected") parts.push("adapter disconnected");
+				else if (status.adapter_state === "rpc_inflight" && status.rpc_inflight !== null) parts.push("RPC in flight");
+				if (status.role_hold === "unheld") parts.push("role lease unheld");
+				if (status.listener_state === "dropped") parts.push("listener dropped");
+				this.#durableStatus = { generation, label: parts.join(", ") };
+			}
 			for (const request of this.#pending.values()) request.onStateChanged?.();
 			return;
 		}

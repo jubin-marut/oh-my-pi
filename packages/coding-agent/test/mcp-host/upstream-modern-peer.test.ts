@@ -41,6 +41,23 @@ it.each([
 		expect(toolJson(result)).toEqual({ sentStatus });
 		expect(link.connectionState).toBe(status);
 		expect(forwarded).not.toContain("notifications/fixture/private");
+		if (version === 1 && stateful) {
+			const originalPid = link.status?.pid;
+			for (const generation of [1, 1]) {
+				await link.request("tools/call", { name: "durable_status_fixture", arguments: { generation, rpc: true } });
+				expect(link.connectionState).toBe("durable status unverified");
+			}
+			await link.request("tools/call", { name: "durable_status_fixture", arguments: { generation: 2, rpc: true } });
+			expect(link.connectionState).toBe("RPC in flight");
+			expect(link.status?.pid).toBe(originalPid);
+
+			await link.request("tools/call", { name: "durable_status_fixture", arguments: { generation: 1 } });
+			expect(link.connectionState).toBe("durable status unverified");
+			await link.retarget(link.spec);
+			await link.request("server/discover");
+			await link.request("tools/call", { name: "durable_status_fixture", arguments: { generation: 1, rpc: true } });
+			expect(link.connectionState).toBe("RPC in flight");
+		}
 	} finally {
 		await link.close();
 		await host.dispose();

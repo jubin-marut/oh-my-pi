@@ -81,10 +81,12 @@ describe("InteractiveMode live working label", () => {
 		expect(statusRows()).toEqual(waiting);
 	});
 
-	it("names a background MCP wait and reflects disconnection instead of showing a shell job id", async () => {
+	it("names a background MCP wait even when durable status is unverified or the link detached", async () => {
 		let state = "";
 		await runOnJob(true, () => [`MCP fixture/checkpoint${state}`]);
 		expect(statusRows()).toEqual([expect.stringContaining("Waiting for MCP fixture/checkpoint")]);
+		state = " (durable status unverified)";
+		expect(statusRows()).toEqual([expect.stringContaining("Waiting for MCP fixture/checkpoint (durable status unverified)")]);
 		state = " (detached)";
 		expect(statusRows()).toEqual([expect.stringContaining("Waiting for MCP fixture/checkpoint (detached)")]);
 	});
