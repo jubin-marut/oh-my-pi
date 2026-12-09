@@ -538,7 +538,7 @@ export async function disconnectServer(connection: MCPServerConnection): Promise
 }
 
 /** Fetch every page of a list: from the host's store when it has them, from the server on a live connection. */
-async function listAll<R extends { nextCursor?: string }, T>(
+async function listAll<R extends { nextCursor?: string; _meta?: unknown }, T>(
 	connection: MCPServerConnection,
 	method: string,
 	items: (page: R) => T[],
@@ -551,7 +551,7 @@ async function listAll<R extends { nextCursor?: string }, T>(
 		const page = await connection.transport.request<R>(method, catalogParams(connection, cursor, options?.cache), options);
 		if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 		assertComplete(connection, method, page);
-		if (options?.cache === MCP_NO_STORE && isRecord(page) && isRecord(page._meta) && page._meta[OmpMeta.stale] === true) {
+		if (options?.cache === MCP_NO_STORE && isRecord(page._meta) && page._meta[OmpMeta.stale] === true) {
 			throw new MCPTransportError({
 				transport: "unknown",
 				stage: "protocol",
