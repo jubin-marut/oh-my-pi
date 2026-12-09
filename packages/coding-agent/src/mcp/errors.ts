@@ -45,11 +45,17 @@ const FETCH_VERBOSE_ADVICE =
 // `private_key`, `signingSecret`, `access_token`) must classify as secrets so
 // their values never reach the exposed `data:` diagnostic.
 const SENSITIVE_KEY =
-	/(?:authorization|bearer|cookie|secret|passw(?:or)?d|pwd|token|credential|api[-_]?key|private[-_]?key|access[-_]?key|signature|(?:idempotency|dedup(?:e|lication)?|retry|replay)[-_]?key)/i;
+	/(?:authorization|bearer|cookie|secret|passw(?:or)?d|pwd|token|credential|api[-_]?key|private[-_]?key|access[-_]?key|signature)/i;
 const SENSITIVE_FIELD = new RegExp(
 	String.raw`(\b[\w-]*${SENSITIVE_KEY.source}[\w-]*["']?\s*[:=]\s*)(?!\[redacted\])("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}\]]+)`,
 	"gi",
 );
+const REPLAY_KEY = /(?:idempotency|dedup(?:e|lication)?|retry|replay)[-_]?(?:key|token)/i;
+const REPLAY_FIELD = new RegExp(
+	String.raw`(?<![\w-])(?:\\?["'])?[\w-]*${REPLAY_KEY.source}[\w-]*(?:\\?["'])?\s*[:=]`,
+	"i",
+);
+const ERROR_JSON = /(?:^\s*| \|\s*)(?=[{\[])/;
 const TRACE_KEYS = /^(?:trace[-_]?id|request[-_]?id|correlation[-_]?id|traceparent)$/i;
 
 export class MCPTransportError extends Error {
@@ -122,6 +128,35 @@ function errorCode(error: unknown): string | number | undefined {
 
 /** Keep a tool error's reason and outcome without exposing credentials or replay keys. */
 export function redactMCPErrorText(value: string): string {
+	if (REPLAY_FIELD.test(value)) {
+		const envelope = ERROR_JSON.exec(value);
+		if (envelope !== null) {
+			const start = envelope.index + envelope[0].length;
+			const prefix = value.slice(0, start);
+			if (!REPLAY_FIELD.test(prefix)) {
+				try {
+					// Only structured JSON tells us where an arbitrary replay key
+					// ends. Remove the field before rendering any part of its value.
+					const clean = JSON.parse(value.slice(start), (key, item: unknown) => {
+						if (REPLAY_KEY.test(key)) return undefined;
+						if (SENSITIVE_KEY.test(key)) return "[redacted]";
+						return typeof item === "string" ? redactPlainMCPErrorText(item) : item;
+					});
+					return redactPlainMCPErrorText(prefix) + JSON.stringify(clean);
+				} catch {
+					// Fall back to withholding the entire unframed value.
+				}
+			}
+		}
+	}
+	return redactPlainMCPErrorText(value);
+}
+
+function redactPlainMCPErrorText(value: string): string {
+	const replay = REPLAY_FIELD.exec(value);
+	// Without framing, pipes, spaces and newlines can all be part of the
+	// caller's key, even if the suffix looks like an independent receipt.
+	if (replay !== null) value = `${value.slice(0, replay.index)}[replay key redacted]`;
 	return value
 		// A WWW-Authenticate challenge (`Bearer name="…"`) is not a token.
 		.replace(/\b(Bearer|Basic)\s+(?!(?:realm|resource_metadata|scope|error(?:_description|_uri)?)\s*=\s*")[^\s,;)"'\\]+/gi, "$1 [redacted]")
@@ -156,6 +191,7 @@ function sanitizeData(value: unknown, depth: number, seen: WeakSet<object>): unk
 	let count = 0;
 	for (const key in value) {
 		if (count++ === MAX_DATA_ENTRIES) break;
+		if (REPLAY_KEY.test(key)) continue;
 		const item = value[key];
 		result[key] = SENSITIVE_KEY.test(key) ? "[redacted]" : sanitizeData(item, depth + 1, seen);
 	}
