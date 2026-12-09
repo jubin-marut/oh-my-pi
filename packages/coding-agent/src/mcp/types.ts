@@ -327,6 +327,16 @@ export interface MCPRequestOptions {
 	onRequestId?: (id: string | number) => void;
 	/** Observe the tool request id and its current (Unix ms) deadline without inspecting wire payloads. */
 	onRequestTiming?: (id: number, deadlineAt: number) => void;
+	/** Recheck whether this request may be sent immediately before handing its frame to the tunnel. */
+	beforeSend?: () => boolean;
+	/** Observe the point at which the request may have reached the transport. */
+	onRequestSent?: () => void;
+	/** Observe the attachment that delivered an accepted reply. */
+	onRequestReply?: () => void;
+	/** Revalidate the call after an internal credentials refresh, before sending again. */
+	beforeAuthRetry?: (signal: AbortSignal) => Promise<void>;
+	/** For a catalog request, bypass both reads and writes of the host's catalog cache. */
+	cache?: "no-store";
 	/** Client capabilities declared in this request's `_meta`; {@link MCP_CLIENT_CAPABILITIES} when absent. */
 	capabilities?: MCPClientCapabilities;
 }
@@ -349,6 +359,10 @@ export interface MCPInputRequestOptions extends MCPRequestOptions {
 	 * absent nothing is declared and a server must not ask.
 	 */
 	elicit?: MCPElicitHandler;
+	/** Observe an input-required reply: an earlier round of this invocation reached the server. */
+	onInputRequired?: () => void;
+	/** Definition the logical tool invocation was planned against. */
+	expectedTool?: MCPToolDefinition;
 }
 
 /** Transport interface - abstracts stdio/http */

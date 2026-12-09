@@ -10,7 +10,13 @@
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { McpLeaseIdentity, McpLeaseSnapshot } from "../daemon/protocol";
-import { createMCPJsonRpcError, MCPTransportError, type MCPTransportKind, mcpToolTimeoutMessage } from "./errors";
+import {
+	createMCPJsonRpcError,
+	MCPTransportError,
+	type MCPTransportKind,
+	mcpToolNotSentTimeoutMessage,
+	mcpToolTimeoutMessage,
+} from "./errors";
 import { mcpHostAccess } from "./host/access";
 import {
 	decodeHostError,
@@ -28,6 +34,7 @@ import {
 	type McpServerSpec,
 	type McpUpstreamStatus,
 	mcpIdentity,
+	mcpRoutingIdentity,
 	OmpMeta,
 } from "./host/contract";
 import { routeProgressNotification, withProgressToken } from "./progress";
@@ -138,7 +145,7 @@ interface OwnToolDispatch {
 }
 
 interface GuardedSend {
-	authorize(): Promise<boolean>;
+	authorize?(): Promise<boolean>;
 	beforeSend(): boolean;
 	sendFailed(error: unknown): void;
 }
@@ -192,7 +199,7 @@ export class HostLink implements MCPTransport {
 	/** Settles (never rejects) when the newest attachment being taken is decided; requests wait on it. */
 	#retaking: Promise<void> | undefined;
 	/** The credential refresh under way and the generation whose credentials were refused. */
-	#authRefresh: { generation: number; outcome: Promise<boolean> } | undefined;
+	#authRefresh: { generation: number; outcome: Promise<number | undefined> } | undefined;
 	/** The era re-probe under way and the generation whose modern attachment was rejected. */
 	#eraRecovery: { generation: number; outcome: Promise<void> } | undefined;
 	/**
@@ -382,7 +389,23 @@ export class HostLink implements MCPTransport {
 				startedAt,
 				timeoutError,
 			);
-			if (!refreshed) throw error;
+			if (refreshed === undefined) throw error;
+			if (this.#generation !== refreshed) throw new McpUpstreamChangedError();
+			if (options?.beforeAuthRetry) {
+				const validation = new AbortController();
+				try {
+					await this.#awaitShared(
+						options.beforeAuthRetry(validation.signal),
+						options.signal,
+						deadline.maxTotalMs,
+						startedAt,
+						timeoutError,
+					);
+				} finally {
+					validation.abort();
+				}
+				if (this.#generation !== refreshed) throw new McpUpstreamChangedError();
+			}
 			const remaining = isMCPTimeoutEnabled(deadline.maxTotalMs)
 				? startedAt + deadline.maxTotalMs - Date.now()
 				: 0;
@@ -475,14 +498,14 @@ export class HostLink implements MCPTransport {
 		});
 	}
 
-	#timeoutError(limitMs: number, toolName?: string): MCPTransportError {
+	#timeoutError(limitMs: number, toolName?: string, sent = true): MCPTransportError {
 		return new MCPTransportError({
 			transport: this.#kind,
-			stage: "receive",
+			stage: toolName !== undefined && !sent ? "connect" : "receive",
 			failure: "timeout",
 			message: toolName === undefined
 				? `Request timeout after ${limitMs}ms`
-				: mcpToolTimeoutMessage(`${this.#name}/${toolName}`, limitMs, this.connectionState),
+				: (sent ? mcpToolTimeoutMessage : mcpToolNotSentTimeoutMessage)(`${this.#name}/${toolName}`, limitMs, this.connectionState),
 			retryable: false,
 		});
 	}
@@ -589,9 +612,12 @@ export class HostLink implements MCPTransport {
 	async #refreshedSpec(generation: number, spec: McpServerSpec): Promise<McpServerSpec | undefined> {
 		const refresh = this.onAuthError;
 		if (!refresh || spec.transport === "stdio") return undefined;
+		const route = mcpRoutingIdentity(spec);
 		const headers = await refresh();
 		if (!headers || this.#generation !== generation || this.#spec !== spec) return undefined;
-		return { ...spec, headers };
+		const refreshed = { ...spec, headers };
+		if (route !== mcpRoutingIdentity(refreshed)) throw new McpUpstreamChangedError();
+		return refreshed;
 	}
 
 	/**
@@ -678,11 +704,12 @@ export class HostLink implements MCPTransport {
 	 * request can be withdrawn before the host ever sees it.
 	 */
 	#writeLine(attached: Attached, line: string, id?: number, guard?: GuardedSend): void {
-		if (guard || attached.draining) {
+		if (guard?.authorize || attached.draining) {
 			attached.backlog.push({ line, id, guard });
 			if (!attached.draining) void this.#drain(attached, false);
 			return;
 		}
+		if (guard && !guard.beforeSend()) return;
 		if (!attached.host.tunnel.send(line)) void this.#drain(attached);
 	}
 
@@ -697,12 +724,12 @@ export class HostLink implements MCPTransport {
 					const next = attached.backlog.shift();
 					if (next === undefined) break;
 					if (next.id !== undefined && !this.#pending.has(next.id)) continue;
-					if (next.guard) {
+					if (next.guard?.authorize) {
 						if (!(await next.guard.authorize())) continue;
 						if (this.#attached !== attached) return;
 						if (next.id !== undefined && !this.#pending.has(next.id)) continue;
-						if (!next.guard.beforeSend()) continue;
 					}
+					if (next.guard && !next.guard.beforeSend()) continue;
 					try {
 						full = !attached.host.tunnel.send(next.line);
 					} catch (error) {
@@ -856,19 +883,19 @@ export class HostLink implements MCPTransport {
 	/**
 	 * Refresh the credentials the attachment of `generation` was refused with
 	 * and retarget to them: one recovery for every request refused on the same
-	 * credentials. False when nothing was refreshed.
+	 * credentials. Returns the generation that received the refreshed credentials.
 	 */
-	#refreshAuth(generation: number): Promise<boolean> {
+	#refreshAuth(generation: number): Promise<number | undefined> {
 		// These credentials were minted by a recovery that is still under way; minting again would not end.
-		if (generation !== this.#generation || generation === this.#recovering) return Promise.resolve(false);
+		if (generation !== this.#generation || generation === this.#recovering) return Promise.resolve(undefined);
 		const running = this.#authRefresh;
 		if (running?.generation === generation) return running.outcome;
 		const spec = this.#spec;
 		const outcome = (async () => {
 			const refreshed = await this.#refreshedSpec(generation, spec);
-			if (!refreshed) return false;
+			if (!refreshed) return undefined;
 			await this.#retarget(refreshed, undefined, true);
-			return true;
+			return generation + 1;
 		})().finally(() => {
 			if (this.#authRefresh?.outcome === outcome) this.#authRefresh = undefined;
 		});
@@ -946,8 +973,8 @@ export class HostLink implements MCPTransport {
 	): Promise<T> {
 		const signal = options?.signal;
 		const startedAt = Date.now();
+		const startedMonotonic = performance.now();
 		const toolName = method === "tools/call" && typeof params?.name === "string" ? params.name : undefined;
-		const timeoutError = (limitMs: number) => this.#timeoutError(limitMs, toolName);
 		// A tool call on a detached link fails now, even if the link is recovering for later calls.
 		if (toolName === undefined) {
 			while (!owned && this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
@@ -1056,30 +1083,43 @@ export class HostLink implements MCPTransport {
 			);
 		};
 
-		const guard: GuardedSend | undefined = owned
-			? {
-					async authorize() {
-						// Release the drain if this request is cancelled or reaches its deadline during approval.
-						const refused = await Promise.race([
-							owned.authorize(serializedParams?.arguments),
-							promise.then(() => "cancelled" as const, () => "cancelled" as const),
-						]);
-						if (!refused) return true;
+		const limit = Math.min(deadline.timeoutMs, deadline.maxTotalMs);
+		const sendBy = isMCPTimeoutEnabled(deadline.timeoutMs) ? startedMonotonic + limit : Infinity;
+		const guard: GuardedSend = {
+			authorize: owned && (async () => {
+				// Release the drain if this request is cancelled or reaches its deadline during approval.
+				const refused = await Promise.race([
+					owned.authorize(serializedParams?.arguments),
+					promise.then(() => "cancelled" as const, () => "cancelled" as const),
+				]);
+				if (!refused) return true;
+				settle(new OwnToolRefused(refused));
+				return false;
+			}),
+			beforeSend: () => {
+				if (settled) return false;
+				try {
+					if (options?.beforeSend?.() === false || performance.now() >= sendBy) {
+						settle(this.#timeoutError(limit, toolName, false));
+						return false;
+					}
+				} catch (error) {
+					settle(error instanceof Error ? error : new Error(String(error)));
+					return false;
+				}
+				if (owned) {
+					const refused = owned.check() ?? (this.#attached !== attached ? "lease-changed" : undefined);
+					if (refused) {
 						settle(new OwnToolRefused(refused));
 						return false;
-					},
-					beforeSend: () => {
-						const refused = owned.check() ?? (this.#attached !== attached ? "lease-changed" : undefined);
-						if (refused) {
-							settle(new OwnToolRefused(refused));
-							return false;
-						}
-						sent = true;
-						return true;
-					},
-					sendFailed,
+					}
 				}
-			: undefined;
+				sent = true;
+				options?.onRequestSent?.();
+				return true;
+			},
+			sendFailed,
+		};
 
 		// Progress restarts the deadline, never past the request's hard cap.
 		const armTimer = (): void => {
@@ -1089,7 +1129,7 @@ export class HostLink implements MCPTransport {
 			const limit = delay < deadline.timeoutMs ? deadline.maxTotalMs : deadline.timeoutMs;
 			clearTimeout(timer);
 			const expire = () => {
-				if (settle(timeoutError(limit))) sendCancellation(`Request timed out after ${limit}ms`);
+				if (settle(this.#timeoutError(limit, toolName, sent))) sendCancellation(`Request timed out after ${limit}ms`);
 			};
 			if (delay <= 0) expire();
 			else timer = setTimeout(expire, delay);
@@ -1115,7 +1155,11 @@ export class HostLink implements MCPTransport {
 						}
 					: undefined,
 			resolve: value => {
-				settle(upstream && upstream !== this.#upstream ? new McpUpstreamChangedError() : undefined, value);
+				if (upstream && upstream !== this.#upstream) {
+					settle(new McpUpstreamChangedError());
+				} else if (settle(undefined, value)) {
+					options?.onRequestReply?.();
+				}
 			},
 			reject: error => {
 				settle(error);
@@ -1132,7 +1176,6 @@ export class HostLink implements MCPTransport {
 				return promise;
 			}
 			this.#writeLine(attached, line, id, guard);
-			if (!guard) sent = true;
 		} catch (error) {
 			sendFailed(error);
 		}

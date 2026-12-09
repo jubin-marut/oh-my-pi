@@ -2,14 +2,16 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { buildServerSpec, callTool, connectToServer, listTools } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import {
 	createMCPJsonRpcError,
 	MCPTransportError,
 	normalizeMCPTransportError,
 } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { MCP_HOST_ERROR_CODE } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { encodeHostError, MCP_HOST_ERROR_CODE, OmpMeta } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
+import { MCP_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPReconnect } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import {
@@ -20,11 +22,11 @@ import {
 	MCPTool,
 } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPImageContent } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
-import type { MCPServerConnection, MCPToolCallResult, MCPTransport } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type { MCPServerConnection, MCPToolCallResult, MCPToolDefinition, MCPTransport } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "./helpers/fetch-mock";
-import { FakeHost, REMOTE_SPEC } from "./mcp-host/link-fake-host";
+import { FakeHost, metaOf, paramsOf, REMOTE_SPEC, settled, unauthorized } from "./mcp-host/link-fake-host";
 
 /** Create a minimal mock transport where `request` is controlled by the caller. */
 function mockTransport(requestFn: (...args: Parameters<MCPTransport["request"]>) => Promise<unknown>): MCPTransport {
@@ -49,6 +51,7 @@ function makeConnection(transport: MCPTransport, name = "test-server"): MCPServe
 		transport,
 		serverInfo: { name: "test", version: "1.0" },
 		capabilities: { tools: {} },
+		tools: [TOOL_DEF],
 	};
 }
 
@@ -291,6 +294,33 @@ describe("MCPTool.execute retry on connection error", () => {
 		expect(request).not.toHaveBeenCalled();
 	});
 
+	it("does not send a detached call if reconnect finishes after the call deadline", async () => {
+		vi.useFakeTimers();
+		try {
+			const request = vi.fn(async () => toolCallResult("unexpected dispatch"));
+			const connection = makeConnection({ ...mockTransport(request), connected: false });
+			connection.config.timeout = 25;
+			const reconnectStarted = Promise.withResolvers<void>();
+			const replacement = Promise.withResolvers<MCPServerConnection>();
+			const tool = new MCPTool(connection, TOOL_DEF, () => {
+				reconnectStarted.resolve();
+				return replacement.promise;
+			});
+			const result = tool.execute("detached", {}, noop, noCtx);
+			await reconnectStarted.promise;
+			vi.advanceTimersByTime(25);
+
+			const outcome = await result;
+			expect(outcome.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("was not sent before") });
+			expect(outcome.content[0]).not.toMatchObject({ text: expect.stringContaining("result unknown") });
+			replacement.resolve(makeConnection(mockTransport(request)));
+			await settled();
+			expect(request).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it.each([
 		{ source: "the bracketed wire suffix", realHeader: true },
 		{ source: "unframed HTTP body text", realHeader: false },
@@ -322,6 +352,7 @@ describe("MCPTool.execute retry on connection error", () => {
 			await link.connect();
 			const approvedRequest = vi.fn(async () => toolCallResult("applied"));
 			const approved = makeConnection(mockTransport(approvedRequest));
+			approved.config = { type: "http", url: REMOTE_SPEC.url };
 			const reconnect: MCPReconnect = vi.fn(async options => {
 				expect(options?.authChallenge).toEqual({ wwwAuthenticate: [challenge] });
 				return approved;
@@ -343,6 +374,43 @@ describe("MCPTool.execute retry on connection error", () => {
 		}
 	});
 
+	it("refuses a stale page even when the refreshed validation requested no-store", async () => {
+		const host = new FakeHost();
+		let effects = 0;
+		const pages: Array<{ cursor: unknown; cache: unknown }> = [];
+		host.answer = (message, tunnel) => {
+			if (message.method === "tools/list") {
+				const { cursor } = paramsOf(message);
+				pages.push({ cursor, cache: metaOf(message)[OmpMeta.cache] });
+				tunnel.push({
+					id: message.id,
+					result: cursor === undefined
+						? { tools: [], nextCursor: "next" }
+						: { tools: [TOOL_DEF], _meta: { [OmpMeta.stale]: true } },
+				});
+			} else if (message.method === "tools/call") {
+				if (tunnel === host.tunnels[0]) tunnel.push({ id: message.id, error: encodeHostError(unauthorized()) });
+				else {
+					effects++;
+					tunnel.push({ id: message.id, result: toolCallResult("unexpected") });
+				}
+			}
+		};
+		const link = new HostLink({ name: "fixture", spec: REMOTE_SPEC, instance: "fixture", roots: () => [], idleMs: 1_000, access: host });
+		link.onAuthError = async () => ({ Authorization: "Bearer refreshed" });
+		try {
+			await link.connect();
+			const connection = makeConnection(link);
+			connection.config = { type: "http", url: REMOTE_SPEC.url };
+			const result = await new MCPTool(connection, TOOL_DEF).execute("stale-refresh", {}, noop, noCtx);
+			expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("a live one was required") });
+			expect(pages).toEqual([{ cursor: undefined, cache: "no-store" }, { cursor: "next", cache: "no-store" }]);
+			expect(effects).toBe(0);
+		} finally {
+			await link.close();
+		}
+	});
+
 	it("reuses refreshed connection on later call", async () => {
 		let oldCalls = 0;
 		let newCalls = 0;
@@ -357,7 +425,7 @@ describe("MCPTool.execute retry on connection error", () => {
 		});
 
 		const oldConn = makeConnection(oldTransport);
-		const newConn = makeConnection(newTransport, "test-server-rebound");
+		const newConn = makeConnection(newTransport);
 		const reconnect: MCPReconnect = async () => {
 			reconnects++;
 			return newConn;
@@ -376,46 +444,46 @@ describe("MCPTool.execute retry on connection error", () => {
 		expect(second.content[0]).toEqual({ type: "text", text: "ok" });
 	});
 
-	it("asks for a fresh session only when the server still holds the expired one", async () => {
-		const failures = [
-			// The server itself refused its own session: the upstream still holds it.
-			new MCPTransportError({
-				transport: "http",
-				stage: "protocol",
-				failure: "json_rpc",
-				message: "MCP error -32001: Unknown or expired session",
-				retryable: false,
-				code: -32001,
-			}),
-			// The host saw the session expire and already replaced it.
-			new MCPTransportError({
+	it("does not send old arguments against a changed catalog entry", async () => {
+		const old = makeConnection({ ...mockTransport(async () => toolCallResult("unexpected")), connected: false });
+		old.config = { type: "http", url: "https://example.invalid/old" };
+		let effects = 0;
+		const replacement = makeConnection(mockTransport(async () => {
+			effects++;
+			return toolCallResult("unexpected");
+		}));
+		replacement.config = old.config;
+		replacement.tools = [{ ...TOOL_DEF, inputSchema: { type: "object", required: ["newKey"] } }];
+		const result = await new MCPTool(old, TOOL_DEF, async () => replacement).execute("old-call", { oldKey: true }, noop, noCtx);
+		expect(result.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringMatching(/MCP upstream changed.*was not sent/),
+		});
+		expect(effects).toBe(0);
+	});
+
+	it("reports an ambiguous HTTP session error without repeating the effect", async () => {
+		let effects = 0;
+		const connection = makeConnection(mockTransport(async () => {
+			effects++;
+			throw new MCPTransportError({
 				transport: "http",
 				stage: "receive",
 				failure: "http_status",
 				message: "HTTP 404: Session not found",
 				retryable: true,
 				code: 404,
-			}),
-		];
-		const asked: unknown[] = [];
-		for (const failure of failures) {
-			let calls = 0;
-			const connection = makeConnection(
-				mockTransport(async () => {
-					if (calls++ === 0) throw failure;
-					return toolCallResult("ok");
-				}),
-			);
-			const reconnect: MCPReconnect = async options => {
-				asked.push(options);
-				return connection;
-			};
-
-			const result = await new MCPTool(connection, TOOL_DEF, reconnect).execute("call-1", {}, noop, noCtx);
-
-			expect(result.content[0]).toEqual({ type: "text", text: "ok" });
-		}
-		expect(asked).toEqual([{ staleSession: true }, { staleSession: false }]);
+			});
+		}));
+		connection.config = { type: "http", url: REMOTE_SPEC.url };
+		const reconnect = vi.fn(async () => connection);
+		const result = await new MCPTool(connection, TOOL_DEF, reconnect).execute("call", {}, noop, noCtx);
+		expect(result.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringMatching(/result unknown.*may already have run/),
+		});
+		expect(reconnect).not.toHaveBeenCalled();
+		expect(effects).toBe(1);
 	});
 
 	const failing = (error: Error): MCPServerConnection =>
@@ -554,10 +622,11 @@ describe("MCPTool.execute retry on connection error", () => {
  * A handshake-era remote server, Streamable HTTP or HTTP+SSE, that counts the
  * tool calls reaching it.
  */
-function startRemoteServer(type: "http" | "sse") {
+function startRemoteServer(type: "http" | "sse", withForm = false, needsRefresh = false) {
 	const encoder = new TextEncoder();
 	const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
-	const seen = { toolCalls: 0 };
+	const seen = { toolCalls: 0, answers: 0 };
+	let toolDefinition: MCPToolDefinition = TOOL_DEF;
 	const server = Bun.serve({
 		port: 0,
 		hostname: "127.0.0.1",
@@ -577,10 +646,17 @@ function startRemoteServer(type: "http" | "sse") {
 				);
 			}
 			if (request.method !== "POST") return new Response(null, { status: 200 });
-			const message = (await request.json()) as { id?: string | number; method: string };
+			const message = (await request.json()) as {
+				id?: string | number;
+				method: string;
+				params?: { requestState?: string; inputResponses?: { confirm?: { action?: string } } };
+			};
 			if (message.id === undefined) return new Response(null, { status: 202 });
 			let result: unknown = {};
 			switch (message.method) {
+				case "server/discover":
+					if (withForm) result = { supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } };
+					break;
 				case "initialize":
 					result = {
 						protocolVersion: "2025-03-26",
@@ -589,11 +665,29 @@ function startRemoteServer(type: "http" | "sse") {
 					};
 					break;
 				case "tools/list":
-					result = { tools: [TOOL_DEF] };
+					result = { tools: [toolDefinition], ttlMs: 60_000, cacheScope: "private" };
 					break;
 				case "tools/call":
-					seen.toolCalls++;
-					result = toolCallResult("recovered");
+					if (needsRefresh && request.headers.get("authorization") !== "Bearer refreshed") {
+						return new Response("Refresh credentials", { status: 401 });
+					}
+					if (withForm && message.params?.requestState === undefined) {
+						seen.toolCalls++;
+						result = {
+							resultType: "input_required",
+							requestState: "resume",
+							inputRequests: {
+								confirm: {
+									method: "elicitation/create",
+									params: { message: "Continue?", requestedSchema: { type: "object", properties: {} } },
+								},
+							},
+						};
+					} else {
+						if (!withForm) seen.toolCalls++;
+						if (message.params?.inputResponses?.confirm?.action === "accept") seen.answers++;
+						result = toolCallResult("recovered");
+					}
 					break;
 			}
 			const response = { jsonrpc: "2.0", id: message.id, result };
@@ -603,7 +697,14 @@ function startRemoteServer(type: "http" | "sse") {
 			return new Response(null, { status: 202 });
 		},
 	});
-	return { url: `http://127.0.0.1:${server.port}/mcp`, seen, stop: () => server.stop(true) };
+	return {
+		url: `http://127.0.0.1:${server.port}/mcp`,
+		seen,
+		requireNewKey() {
+			toolDefinition = { ...TOOL_DEF, inputSchema: { ...TOOL_DEF.inputSchema, required: ["newKey"] } };
+		},
+		stop: () => server.stop(true),
+	};
 }
 
 describe("a remote tool call that fails before it is sent", () => {
@@ -616,6 +717,156 @@ describe("a remote tool call that fails before it is sent", () => {
 		await cleanup?.();
 		cleanup = undefined;
 		await disposeLocalMcpHost();
+	});
+
+	it.each(["endpoint", "workspace", "OAuth token"] as const)("fences a detached HTTP invocation when the %s changes", async changed => {
+		const originalServer = startRemoteServer("http");
+		const replacementServer = startRemoteServer("http");
+		let original: MCPServerConnection | undefined;
+		let replacement: MCPServerConnection | undefined;
+		cleanup = async () => {
+			await original?.transport.close();
+			await replacement?.transport.close();
+			await originalServer.stop();
+			await replacementServer.stop();
+		};
+		original = await connectToServer("remote", {
+			type: "http",
+			url: originalServer.url,
+			headers: { "X-Workspace": "blue", Authorization: "Bearer old" },
+		});
+		replacement = await connectToServer("remote", {
+			type: "http",
+			url: changed === "endpoint" ? replacementServer.url : originalServer.url,
+			headers: { "x-workspace": changed === "workspace" ? "green" : "blue", authorization: "Bearer refreshed" },
+		});
+		await listTools(original);
+		await listTools(replacement);
+		const reconnect = vi.fn(async () => replacement ?? null);
+		const tool = new MCPTool(original, TOOL_DEF, reconnect);
+		await original.transport.close();
+		const result = await tool.execute("old-call", { stale: true }, noop, noCtx);
+		if (changed === "OAuth token") {
+			expect(result.content).toEqual([{ type: "text", text: "recovered" }]);
+			expect(originalServer.seen.toolCalls).toBe(1);
+		} else {
+			expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringMatching(/MCP upstream changed.*was not sent/) });
+			expect(originalServer.seen.toolCalls + replacementServer.seen.toolCalls).toBe(0);
+		}
+		expect(reconnect).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not forward request state or answers after an HTTP link is retargeted during elicitation", async () => {
+		const original = startRemoteServer("http", true);
+		const replacement = startRemoteServer("http");
+		const config = { type: "http" as const, url: original.url };
+		const connection = await connectToServer("remote", config);
+		cleanup = async () => {
+			await connection.transport.close();
+			await original.stop();
+			await replacement.stop();
+		};
+		const elicit = vi.fn(async () => {
+			await connection.transport.retarget(buildServerSpec({ ...config, url: replacement.url }));
+			return { action: "accept" as const, content: {} };
+		});
+		await expect(callTool(connection, TOOL_DEF.name, {}, { elicit })).rejects.toThrow("MCP upstream changed");
+		expect(elicit).toHaveBeenCalledTimes(1);
+		expect(original.seen.toolCalls).toBe(1);
+		expect(replacement.seen.toolCalls).toBe(0);
+	});
+
+	it.each(["same route", "workspace", "routing header", "URL", "tool definition"] as const)(
+		"validates %s across automatic HTTP auth refresh even with a warm host catalog",
+		async changed => {
+			const server = startRemoteServer("http", true, true);
+			const next = changed === "URL" ? startRemoteServer("http", true) : undefined;
+			const config = {
+				type: "http" as const,
+				url: server.url,
+				headers: { Authorization: "Bearer old", "X-Workspace": "blue", "X-Route-Mode": "original" },
+			};
+			const refreshedHeaders = { ...config.headers, Authorization: "Bearer refreshed" };
+			let warm: MCPServerConnection | undefined;
+			const connection = await connectToServer("remote", config);
+			cleanup = async () => {
+				await connection.transport.close();
+				await warm?.transport.close();
+				await server.stop();
+				await next?.stop();
+			};
+			await listTools(connection);
+			if (changed === "tool definition") {
+				warm = await connectToServer("remote", { ...config, headers: refreshedHeaders });
+				expect(await listTools(warm)).toEqual([TOOL_DEF]);
+				server.requireNewKey();
+				// An ordinary forced listing still uses the warm host entry, not the connection memo.
+				expect(await listTools(warm, { refresh: true })).toEqual([TOOL_DEF]);
+			}
+			const refresh = vi.fn(async () => {
+				if (next) await connection.transport.retarget(buildServerSpec({ ...config, url: next.url }));
+				return {
+					Authorization: "Bearer refreshed",
+					"X-Workspace": changed === "workspace" ? "green" : "blue",
+					"X-Route-Mode": changed === "routing header" ? "other" : "original",
+				};
+			});
+			connection.transport.onAuthError = refresh;
+			const dialog = vi.fn(async () => ({ data: {} }));
+			const ctx = { hasUI: true, ui: { declinableFormDialog: dialog } } as Parameters<MCPTool["execute"]>[3];
+			const result = await new MCPTool(connection, TOOL_DEF).execute("refresh-with-input", {}, noop, ctx);
+			expect(refresh).toHaveBeenCalledTimes(1);
+			if (changed === "same route") {
+				expect(result.content).toEqual([{ type: "text", text: "recovered" }]);
+				expect(dialog).toHaveBeenCalledTimes(1);
+				expect(server.seen).toMatchObject({ toolCalls: 1, answers: 1 });
+			} else {
+				expect(result.isError).toBe(true);
+				expect(dialog).not.toHaveBeenCalled();
+				expect(server.seen).toMatchObject({ toolCalls: 0, answers: 0 });
+				if (next) expect(next.seen).toMatchObject({ toolCalls: 0, answers: 0 });
+				if (warm) expect(await listTools(warm, { refresh: true })).toEqual([TOOL_DEF]);
+			}
+		},
+	);
+
+	it.each(["ready", "never resolves"] as const)("does not restart a partially delivered HTTP invocation when reconnect is %s", async availability => {
+		const remote = startRemoteServer("http", true);
+		let connection: MCPServerConnection | undefined;
+		cleanup = async () => {
+			await connection?.transport.close();
+			await remote.stop();
+		};
+		const connected = await connectToServer("remote", { type: "http", url: remote.url, timeout: 500 });
+		connection = connected;
+		await listTools(connected);
+
+		let refusals = 0;
+		const send = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (input, init) => {
+				if (refusals === 0 && typeof init?.body === "string" && init.body.includes('"requestState":"resume"')) {
+					refusals++;
+					throw Object.assign(new TypeError("Connection refused"), { code: "ECONNREFUSED" });
+				}
+				return send(input, init);
+			}),
+		);
+		const reconnect = vi.fn(async () =>
+			availability === "ready" ? connected : Promise.withResolvers<MCPServerConnection>().promise,
+		);
+		const dialog = vi.fn(async () => ({ data: {} }));
+		const ctx = { hasUI: true, ui: { declinableFormDialog: dialog } } as Parameters<MCPTool["execute"]>[3];
+		const result = await new MCPTool(connected, TOOL_DEF, reconnect).execute("input-rounds", {}, noop, ctx);
+		expect(refusals).toBe(1);
+		expect(result.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringMatching(/result unknown.*may already have run/),
+		});
+		expect(result.content[0]).not.toMatchObject({ text: expect.stringContaining("was not sent") });
+		expect(remote.seen.toolCalls).toBe(1);
+		expect(dialog).toHaveBeenCalledTimes(1);
+		expect(reconnect).not.toHaveBeenCalled();
 	});
 
 	for (const type of ["http", "sse"] as const) {

@@ -1,15 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
-import { connectToServer } from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { connectToServer, listTools } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
-const TOOL_DEF = { name: "record_effect", inputSchema: { type: "object" as const } };
 const connections: MCPServerConnection[] = [];
 let dir: TempDir;
 let effectsPath: string;
@@ -44,18 +43,19 @@ async function openConnection(): Promise<MCPServerConnection> {
 		args: [path.join(import.meta.dir, "fixtures", "side-effect-mcp.ts"), effectsPath],
 	});
 	connections.push(connection);
+	await listTools(connection);
 	return connection;
 }
 
 async function effects(): Promise<string[]> {
-	return (await Bun.file(effectsPath).text()).trimEnd().split("\n");
+	return (await Bun.file(effectsPath).text()).trimEnd().split("\n").filter(Boolean);
 }
 
 describe("MCP tool calls after dispatch", () => {
 	async function setupTool() {
 		const connection = await openConnection();
 		let reconnects = 0;
-		const tool = new MCPTool(connection, TOOL_DEF, async () => {
+		const tool = new MCPTool(connection, connection.tools![0], async () => {
 			reconnects++;
 			return openConnection();
 		});
@@ -90,9 +90,41 @@ describe("MCP tool calls after dispatch", () => {
 
 		const result = await tool.execute("unsent", {}, undefined, context);
 
-		expect(result.details?.isError).toBeFalsy();
 		expect(result.content).toEqual([{ type: "text", text: "effect recorded" }]);
+		expect(result.details?.isError).toBeFalsy();
 		expect(reconnects()).toBe(1);
+		expect(await effects()).toEqual(["record_effect"]);
+	});
+
+	it("does not dispatch when reconnect becomes ready after a stalled deadline but before the timer fires", async () => {
+		const connection = await openConnection();
+		const replacement = await openConnection();
+		connection.config.timeout = 5_000;
+		await connection.transport.close();
+		const now = performance.now.bind(performance);
+		let elapsed = 0;
+		const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+		try {
+			const tool = new MCPTool(connection, connection.tools![0], async () => {
+				elapsed = 5_001;
+				return replacement;
+			});
+			const result = await tool.execute("late-reconnect", {}, undefined, context);
+			expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("was not sent before") });
+			expect(await Bun.file(effectsPath).exists()).toBe(false);
+		} finally {
+			clock.mockRestore();
+		}
+	});
+
+	it("does not replay a tool that wrote an effect before returning an expired-session error", async () => {
+		const { tool, reconnects } = await setupTool();
+		const result = await tool.execute("expired-session", { expiredSession: true }, undefined, context);
+		expect(result.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringMatching(/result unknown.*may already have run/),
+		});
+		expect(reconnects()).toBe(0);
 		expect(await effects()).toEqual(["record_effect"]);
 	});
 });

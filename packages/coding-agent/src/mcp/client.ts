@@ -18,6 +18,7 @@ import {
 	MCP_STALE_OK,
 	type McpHostAccess,
 	type McpServerSpec,
+	mcpRoutingIdentity,
 	type McpUpstreamStatus,
 	OmpMeta,
 } from "./host/contract";
@@ -43,6 +44,7 @@ import type {
 	MCPPrompt,
 	MCPPromptsListResult,
 	MCPClientCapabilities,
+	MCPRequestOptions,
 	MCPResource,
 	MCPResourceReadResult,
 	MCPResourcesListResult,
@@ -375,8 +377,8 @@ export class MCPConnectionTimeoutError extends Error {
  * Params of a discovery or list request: the host's cache hint for this
  * connection, and the page asked for. An empty cursor is a cursor.
  */
-function catalogParams(connection: MCPServerConnection, cursor?: string): Record<string, unknown> {
-	const live = Boolean(connection.live || connection.config.stateful);
+function catalogParams(connection: MCPServerConnection, cursor?: string, cache?: MCPRequestOptions["cache"]): Record<string, unknown> {
+	const live = cache === MCP_NO_STORE || Boolean(connection.live || connection.config.stateful);
 	const params: Record<string, unknown> = {
 		_meta: { [OmpMeta.cache]: live ? MCP_NO_STORE : MCP_STALE_OK },
 	};
@@ -536,19 +538,28 @@ export async function disconnectServer(connection: MCPServerConnection): Promise
 }
 
 /** Fetch every page of a list: from the host's store when it has them, from the server on a live connection. */
-async function listAll<R extends { nextCursor?: string }, T>(
+async function listAll<R extends { nextCursor?: string; _meta?: unknown }, T>(
 	connection: MCPServerConnection,
 	method: string,
 	items: (page: R) => T[],
-	options: { signal?: AbortSignal } | undefined,
+	options: Pick<MCPRequestOptions, "signal" | "cache"> | undefined,
 ): Promise<T[]> {
 	const upstream = upstreamOf(connection);
 	const all: T[] = [];
 	let cursor: string | undefined;
 	do {
-		const page = await connection.transport.request<R>(method, catalogParams(connection, cursor), options);
+		const page = await connection.transport.request<R>(method, catalogParams(connection, cursor, options?.cache), options);
 		if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 		assertComplete(connection, method, page);
+		if (options?.cache === MCP_NO_STORE && isRecord(page._meta) && page._meta[OmpMeta.stale] === true) {
+			throw new MCPTransportError({
+				transport: "unknown",
+				stage: "protocol",
+				failure: "malformed_response",
+				message: `MCP server "${connection.name}" returned a cached catalog where a live one was required`,
+				retryable: false,
+			});
+		}
 		all.push(...items(page));
 		cursor = typeof page.nextCursor === "string" ? page.nextCursor : undefined;
 	} while (cursor !== undefined);
@@ -590,14 +601,59 @@ async function requestWithInput<T>(
 	const resolvers = askResolvers(connection, method, options);
 	const capabilities: MCPClientCapabilities = {};
 	for (const ask of Object.keys(resolvers) as MCPAskMethod[]) Object.assign(capabilities, MCP_ASK_CAPABILITIES[ask]);
-	const requestOptions = { ...options, capabilities };
 	let attempt = params;
-	const upstream = method === "tools/call" ? upstreamOf(connection) : undefined;
+	const transport = connection.transport;
+	const link = transport instanceof HostLink ? transport : undefined;
+	const originalSpec = link?.spec;
+	const originalUpstream = link?.upstreamIdentity;
+	let replyUpstream = originalUpstream;
+	const toolName = method === "tools/call" ? params.name : undefined;
+	const expectedTool = options?.expectedTool ?? (toolName === undefined ? undefined : connection.tools?.find(tool => tool.name === toolName));
+	let continuing = false;
+	const checkAttachment = () => {
+		if (
+			connection.transport !== transport ||
+			(originalUpstream?.pid !== undefined && link?.upstreamIdentity !== originalUpstream) ||
+			(link &&
+				((continuing && (!link.connected || link.upstreamIdentity !== replyUpstream)) ||
+					(originalSpec !== undefined && originalSpec !== link.spec &&
+						mcpRoutingIdentity(originalSpec) !== mcpRoutingIdentity(link.spec))))
+		) {
+			throw new McpUpstreamChangedError();
+		}
+	};
+	const requestOptions: MCPRequestOptions = {
+		...options,
+		capabilities,
+		onRequestReply: link && (() => { if (!continuing) replyUpstream = link.upstreamIdentity; }),
+		beforeAuthRetry: expectedTool && (async signal => {
+			checkAttachment();
+			// This catalog is evidence for one retry, not a refresh of either cache.
+			const tools = await listAll<MCPToolsListResult, MCPToolDefinition>(
+				connection,
+				"tools/list",
+				page => page.tools,
+				{ signal, cache: MCP_NO_STORE },
+			);
+			if (!Bun.deepEquals(tools.find(tool => tool.name === toolName), expectedTool)) {
+				throw new McpUpstreamChangedError();
+			}
+		}),
+		beforeSend: () => {
+			checkAttachment();
+			return options?.beforeSend?.() ?? true;
+		},
+	};
 	for (let round = 0; round < MCP_MAX_ROUND_TRIPS; round++) {
-		if (upstream?.pid !== undefined && upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
-		const result = await connection.transport.request<T | MCPInputRequiredResult>(method, attempt, requestOptions);
-		if (upstream?.pid !== undefined && upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
-		if (resultTypeOf(result) === "complete") return result as T;
+		checkAttachment();
+		const result = await transport.request<T | MCPInputRequiredResult>(method, attempt, requestOptions);
+		if (resultTypeOf(result) === "complete") {
+			checkAttachment();
+			return result as T;
+		}
+		continuing = true;
+		options?.onInputRequired?.();
+		checkAttachment();
 		const { inputRequests, requestState } = result as MCPInputRequiredResult;
 		if (inputRequests === undefined && requestState === undefined) {
 			throw new Error(`MCP server "${connection.name}" asked for input on ${method} without saying which`);
