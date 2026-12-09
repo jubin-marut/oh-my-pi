@@ -1000,7 +1000,7 @@ function hasUnprovenShellExpansion(raw: string, following?: ShellToken): boolean
 	return /[`$]/u.test(isCommandSub ? residual.slice(0, -1) : residual);
 }
 
-function commandShellEffect(unit: CommandUnit): ParentShellEffect {
+function commandShellEffect(unit: Pick<CommandUnit, "argv" | "assignNames" | "strictlyLiteral" | "text" | "unknown">): ParentShellEffect {
 	if (unit.unknown.includes(0) || unit.assignNames.some(name => GIT_EXECUTION_ENV.test(name))) return "unknown";
 	const effect = parentShellEffect(unit.argv);
 	if ((effect === "none" || effect === "directory") && (!unit.strictlyLiteral || unit.assignNames.length > 0)) {
@@ -1014,13 +1014,25 @@ function commandShellEffect(unit: CommandUnit): ParentShellEffect {
 	return effect;
 }
 
-// Native clause analysis admits a single simple command with literal
-// redirects, but rejects redirects that assign a variable or expand a word.
-function redirectedCommandPreservesShell(text: string, stages: readonly (readonly string[])[]): boolean {
-	const argv = stages.length === 1 ? stages[0] : undefined;
-	if (!argv || argv[0] === "set" || argv[0] === "printf" || parentShellEffect(argv) !== "none") return false;
-	const first = lexShellCommand(text).find(token => token.kind === "word");
-	return first?.value === argv[0];
+function redirectedUnknownArgvIndices(simple: ApprovalSimpleCommand): number[] {
+	// The native word indices already exclude redirects; lexing the full
+	// source text would count redirect targets as argv and lose alignment.
+	const unknown = new Set(simple.unknownWordIndices);
+	for (const index of simple.globWordIndices) unknown.add(index);
+	return [...unknown].sort((a, b) => a - b);
+}
+
+// Keep operand uncertainty on the redirected command. A dynamic executable,
+// expansion with shell effects, or stateful builtin still taints later units.
+function redirectedCommandPreservesShell(simple: ApprovalSimpleCommand | null | undefined, unknown?: readonly number[]): boolean {
+	if (!simple || simple.assignNames.length > 0 || simple.argv[0] === "set" || simple.argv[0] === "printf") return false;
+	return commandShellEffect({
+		argv: simple.argv,
+		assignNames: simple.assignNames,
+		strictlyLiteral: simple.strictlyLiteral,
+		text: simple.text,
+		unknown: unknown ?? redirectedUnknownArgvIndices(simple),
+	}) === "none";
 }
 
 function standaloneRedirectPreservesShell(text: string, dialect: SemanticBashGuardInput["dialect"]): boolean {
@@ -1030,7 +1042,7 @@ function standaloneRedirectPreservesShell(text: string, dialect: SemanticBashGua
 		clauses?.length === 2 &&
 		!parsed.hasComment &&
 		!parsed.restrictionIncomplete &&
-		redirectedCommandPreservesShell(text, clauses[0]!.stageCommands)
+		redirectedCommandPreservesShell(clauses[0]!.redirectedSimple)
 	);
 }
 
@@ -1227,7 +1239,7 @@ export function extractCommandUnits(
 			: undefined;
 	const clauses =
 		analysis?.andChain ??
-		(standalone ? [{ text: command, simple: null, stageCommands: [], syntacticallyStateful: false }] : undefined);
+		(standalone ? [{ text: command, simple: null, redirectedSimple: undefined, stageCommands: [], syntacticallyStateful: false }] : undefined);
 	if (analysis?.valid && clauses && !analysis.hasComment) {
 		let dir = initialDir;
 		let sawNonLiteralChain = false;
@@ -1274,6 +1286,24 @@ export function extractCommandUnits(
 				}
 			} else {
 				sawNonLiteralChain = true;
+				const redirected = clause.redirectedSimple;
+				if (redirected) {
+					const unknown = redirectedUnknownArgvIndices(redirected);
+					units.push({
+						text: redirected.text,
+						argv: redirected.argv,
+						assignNames: redirected.assignNames,
+						unknown,
+						strictlyLiteral: false,
+						directory: dir,
+						gitExecutionUncertain,
+					});
+					if (!redirectedCommandPreservesShell(redirected, unknown)) {
+						gitExecutionUncertain = true;
+						dir = unknownShellDirectory(dir);
+					}
+					continue;
+				}
 				const stages = clause.stageCommands;
 				const opaquePipeline =
 					stages.length <= 1 &&
@@ -1299,11 +1329,8 @@ export function extractCommandUnits(
 						unprovenPipelineInput: opaquePipeline || stage > 0,
 					});
 				}
-				const preservesShell = redirectedCommandPreservesShell(clause.text, clause.stageCommands);
-				gitExecutionUncertain ||= !preservesShell;
-				if (!preservesShell) {
-					dir = unknownShellDirectory(dir);
-				}
+				gitExecutionUncertain = true;
+				dir = unknownShellDirectory(dir);
 			}
 		}
 		return { units, sawNonLiteralChain };

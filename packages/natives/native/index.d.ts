@@ -1411,6 +1411,8 @@ export declare function applyBinaryPatch(oldPath: string, patchPath: string, out
 export interface ApprovalAndClause {
   text: string
   simple?: ApprovalSimpleCommand
+  /** A single safely redirected simple command, with operand uncertainty retained. */
+  redirectedSimple?: ApprovalSimpleCommand
   syntacticallyStateful: boolean
   stageCommands: Array<Array<string>>
   restrictionSegments: Array<string>
