@@ -933,9 +933,10 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		const limitMs = shellRemaining == null ? timeoutMs : Math.min(timeoutMs, Math.floor(shellRemaining));
 		const deadline = new AbortController();
 		const callSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+		const transportState = () => this.connection.transport.connected ? "attached" : "detached";
 		const state = () => {
 			const transport = this.connection.transport;
-			return transport instanceof HostLink ? transport.connectionState : transport.connected ? "attached" : "detached";
+			return transport instanceof HostLink ? transport.connectionState : transportState();
 		};
 		const transportKind =
 			this.connection.config.type === "http" || this.connection.config.type === "sse" ? "http" : "stdio";
@@ -988,11 +989,13 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 				if (!result.isError && this.#catalogExpired()) throw new McpUpstreamChangedError();
 				return result;
 			});
-			wait?.finish(result.isError ? "failed" : "completed", null, state());
+			// Adapter notifications can lag the tool reply. Only live waits use
+			// adapter status; record the actual tool outcome and transport state.
+			wait?.finish(result.isError ? "failed" : "completed", null, transportState());
 			return result;
 		} catch (caught) {
 			if (signal?.aborted) {
-				wait?.finish("cancelled", dispatched ? "unknown" : "not_sent", state());
+				wait?.finish("cancelled", dispatched ? "unknown" : "not_sent", transportState());
 				throw new ToolAbortError();
 			}
 			const error = deadline.signal.aborted ? deadline.signal.reason : caught;
@@ -1007,7 +1010,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 			wait?.finish(
 				timedOut ? "timed_out" : disconnected ? (dispatched ? "disconnected" : "not_sent") : "failed",
 				uncertain ? (dispatched ? "unknown" : "not_sent") : null,
-				state(),
+				transportState(),
 			);
 			rethrowIfAborted(error, signal);
 			return buildErrorResult(

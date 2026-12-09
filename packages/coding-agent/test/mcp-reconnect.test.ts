@@ -7,7 +7,9 @@ import {
 	MCPTransportError,
 	normalizeMCPTransportError,
 } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import { MCP_HOST_ERROR_CODE } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPReconnect } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import {
@@ -22,6 +24,7 @@ import type { MCPServerConnection, MCPToolCallResult, MCPTransport } from "@oh-m
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { FakeHost, REMOTE_SPEC } from "./mcp-host/link-fake-host";
 
 /** Create a minimal mock transport where `request` is controlled by the caller. */
 function mockTransport(requestFn: (...args: Parameters<MCPTransport["request"]>) => Promise<unknown>): MCPTransport {
@@ -286,6 +289,46 @@ describe("MCPTool.execute retry on connection error", () => {
 		expect(content.text).toContain("MCP test-server/do_stuff was not sent (connection: detached)");
 		expect(content.text).not.toContain("may already have run");
 		expect(request).not.toHaveBeenCalled();
+	});
+
+	it("steps up on a legacy shared-host challenge, using the original suffix rather than the display", async () => {
+		const host = new FakeHost();
+		const challenge = 'Bearer error="insufficient_scope", scope="fixture.write", token_url="https://auth.example.test/token"';
+		host.answer = (message, tunnel) => {
+			if (message.method !== "tools/call") return;
+			tunnel.push({
+				id: message.id,
+				error: {
+					code: MCP_HOST_ERROR_CODE,
+					message: `HTTP 403: denied [WWW-Authenticate: ${challenge}]`,
+					data: { transport: "http", stage: "receive", failure: "http_status", code: 403, retryable: false },
+				},
+			});
+		};
+		const link = new HostLink({
+			name: "fixture",
+			spec: REMOTE_SPEC,
+			instance: "old-daemon",
+			roots: () => [],
+			idleMs: 1_000,
+			access: host,
+		});
+		try {
+			await link.connect();
+			const approvedRequest = vi.fn(async () => toolCallResult("applied"));
+			const approved = makeConnection(mockTransport(approvedRequest));
+			const reconnect: MCPReconnect = vi.fn(async options => {
+				expect(options?.authChallenge).toEqual({ wwwAuthenticate: [challenge] });
+				return approved;
+			});
+			const tool = new MCPTool(makeConnection(link), TOOL_DEF, reconnect);
+			const result = await tool.execute("legacy-step-up", {}, noop, noCtx);
+			expect(result.content).toEqual([{ type: "text", text: "applied" }]);
+			expect(reconnect).toHaveBeenCalledTimes(1);
+			expect(approvedRequest).toHaveBeenCalledTimes(1);
+		} finally {
+			await link.close();
+		}
 	});
 
 	it("reuses refreshed connection on later call", async () => {

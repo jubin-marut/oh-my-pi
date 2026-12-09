@@ -20,6 +20,12 @@ export type MCPFailureClass =
 	| "closed"
 	| "unknown";
 
+interface MCPHttpAuth {
+	wwwAuthenticate?: string;
+	mcpAuthServer?: string;
+	jsonBody?: string;
+}
+
 interface MCPTransportErrorOptions {
 	transport: MCPTransportKind;
 	stage: MCPFailureStage;
@@ -29,7 +35,7 @@ interface MCPTransportErrorOptions {
 	code?: string | number;
 	data?: string;
 	traceId?: string;
-	httpAuth?: { wwwAuthenticate?: string; mcpAuthServer?: string };
+	httpAuth?: MCPHttpAuth;
 	rpc?: JsonRpcError;
 	cause?: unknown;
 }
@@ -106,6 +112,16 @@ export class MCPTransportError extends Error {
 	}
 }
 
+/** Read the older daemon's auth envelope from the wire message, before display redaction. */
+export function parseLegacyMCPHttpAuth(message: string): MCPHttpAuth {
+	const packed = message.match(/ \[((?:WWW-Authenticate|Mcp-Auth-Server): [\s\S]*)\]$/i);
+	const headerText = packed?.[1] ?? message;
+	const wwwAuthenticate = headerText.match(/(?:^|\s)WWW-Authenticate:\s*([\s\S]*?)(?=;\s*Mcp-Auth-Server:|$)/i)?.[1];
+	const mcpAuthServer = headerText.match(/(?:^|[;\s])Mcp-Auth-Server:\s*([^;\]\s]+)/i)?.[1];
+	const jsonBody = (packed ? message.slice(0, packed.index) : message).match(/\{[\s\S]*\}/)?.[0];
+	return { wwwAuthenticate, mcpAuthServer, jsonBody };
+}
+
 /** The call's local wait expired; it may still have had an effect at the server. */
 export function mcpToolTimeoutMessage(label: string, limitMs: number, connection: string): string {
 	return `result unknown: MCP ${label} did not answer within ${limitMs / 1000} s (connection: ${connection})`;
@@ -169,7 +185,7 @@ function redactPlainMCPErrorText(value: string): string {
 	return value
 		// Match token68 credentials, not auth parameters (including nonstandard `scopes`).
 		.replace(
-			/\b(Bearer|Basic)[ \t]+(?![\w-]+[ \t]*=[ \t]*[^=\s,;)\]])[\w.~+/-]+=*(?=$|[\s,;)\]"'\\])/gi,
+			/\b(Bearer|Basic)\s+(?![\w-]+\s*=\s*[^=\s,;)\]])[\w.~+/-]+=*(?=$|[\s,;)\]"'\\])/gi,
 			"$1 [redacted]",
 		)
 		.replace(/([?&](?:access[-_]?token|api[-_]?key|key|token|secret|password)=)[^&#\s"']+/gi, "$1[redacted]")

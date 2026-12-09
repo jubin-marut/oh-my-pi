@@ -564,8 +564,12 @@ export class HttpUpstream implements MCPTransport {
 			code: status,
 			traceId,
 			httpAuth:
-				wwwAuthenticate || mcpAuthServer
-					? { wwwAuthenticate: wwwAuthenticate ?? undefined, mcpAuthServer: mcpAuthServer ?? undefined }
+				status === 401 || status === 403
+					? {
+							wwwAuthenticate: wwwAuthenticate ?? undefined,
+							mcpAuthServer: mcpAuthServer ?? undefined,
+							jsonBody: text.trimStart().startsWith("{") ? text : undefined,
+						}
 					: undefined,
 		});
 		if (this.#mode === "legacy" || status === 401 || status === 403) return statusError;

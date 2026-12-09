@@ -25,7 +25,7 @@ import type { UnitPolicy } from "../../daemon/daemon-types";
 import type { ModuleTunnel } from "../../daemon/module";
 import type { McpLeaseSnapshot } from "../../daemon/protocol";
 import { isRecord, stableStringifyJson } from "@oh-my-pi/pi-utils";
-import { MCPTransportError } from "../errors";
+import { MCPTransportError, parseLegacyMCPHttpAuth } from "../errors";
 import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
 /** Daemon unit kind and `call` module name. */
@@ -299,7 +299,7 @@ const HostErrorData = type({
 	"code?": "string | number",
 	"data?": "string",
 	"traceId?": "string",
-	"httpAuth?": { "wwwAuthenticate?": "string", "mcpAuthServer?": "string" },
+	"httpAuth?": { "wwwAuthenticate?": "string", "mcpAuthServer?": "string", "jsonBody?": "string" },
 	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
 });
 
@@ -340,7 +340,11 @@ export function decodeHostError(error: JsonRpcError): MCPTransportError | undefi
 		code: data.code,
 		data: data.data,
 		traceId: data.traceId,
-		httpAuth: data.httpAuth,
+		httpAuth:
+			data.httpAuth ??
+			(data.failure === "http_status" && (data.code === 401 || data.code === 403)
+				? parseLegacyMCPHttpAuth(error.message)
+				: undefined),
 	});
 }
 

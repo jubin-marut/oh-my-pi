@@ -4,7 +4,7 @@
  * records, images, precedence over the session's functions and aliases, and the
  * runners that never see tool commands (pty, client terminals).
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,6 +17,7 @@ import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
+import { MCP_DURABLE_STATUS_METHOD, MCP_STATUS_METHOD, OmpMeta } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
@@ -30,12 +31,23 @@ import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversio
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
 import { FakeHost, REMOTE_SPEC } from "./mcp-host/link-fake-host";
+import { stdioSpec } from "./mcp-host/scripted";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
 const flagSchema = type({ flag: "string" });
 
 let cwd: string;
+let snapshotDir: string;
+
+beforeAll(async () => {
+	// The publisher uses one path for the lifetime of the process.
+	snapshotDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-wait-snapshots-"));
+});
+
+afterAll(async () => {
+	await fs.rm(snapshotDir, { recursive: true, force: true });
+});
 
 beforeEach(async () => {
 	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-tool-commands-"));
@@ -133,7 +145,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		});
 		const jobs = new AsyncJobManager({});
 		const previousLogPath = process.env.OMP_APPROVAL_LOG_PATH;
-		if (seconds) process.env.OMP_APPROVAL_LOG_PATH = path.join(cwd, "approval-prompts.jsonl");
+		if (seconds) process.env.OMP_APPROVAL_LOG_PATH = path.join(snapshotDir, "approval-prompts.jsonl");
 		try {
 			await link.connect();
 			const connection: MCPServerConnection = {
@@ -166,7 +178,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			if (!jobId) throw new Error("expected a background job");
 			const request = await host.tunnel.next("tools/call");
 			expect(jobs.getJob(jobId)?.process?.waitingFor?.()).toEqual(["MCP fixture/checkpoint"]);
-			const snapshot = path.join(cwd, "runtime-waits", `${process.pid}.json`);
+			const snapshot = path.join(snapshotDir, "runtime-waits", `${process.pid}.json`);
 			if (seconds) {
 				await waitFor(async () => {
 					const live = await fs.readFile(snapshot, "utf8").catch(error => {
@@ -219,6 +231,73 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		}
 	});
 
+	it("persists the completed MCP reply even when the adapter's terminal status arrives later", async () => {
+		const host = new FakeHost();
+		const spec = { ...stdioSpec("fixture"), stateful: true };
+		const link = new HostLink({ name: "durable", spec, instance: "snapshot", roots: () => [], idleMs: 1_000, access: host });
+		const savedLogPath = process.env.OMP_APPROVAL_LOG_PATH;
+		process.env.OMP_APPROVAL_LOG_PATH = path.join(snapshotDir, "approval-prompts.jsonl");
+		try {
+			await link.connect();
+			const pid = 51;
+			host.tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "running", pid, links: 1 } });
+			const status = (running: boolean) => host.tunnel.push({
+				method: MCP_DURABLE_STATUS_METHOD,
+				params: {
+					[OmpMeta.childPid]: pid,
+					link_generation: 1,
+					observed_at: "2026-12-08T23:00:00Z",
+					adapter_state: running ? "rpc_inflight" : "held",
+					connection_state: running ? "rpc_inflight" : "connected",
+					role_hold: "held",
+					listener_state: "active",
+					rpc_inflight: running ? {} : null,
+				},
+			});
+			const connection: MCPServerConnection = {
+				name: "durable",
+				config: { type: "stdio", command: spec.command },
+				transport: link,
+				serverInfo: { name: "fixture", version: "1" },
+				capabilities: { tools: {} },
+			};
+			const tool = new MCPTool(connection, { name: "checkpoint", inputSchema: { type: "object" } });
+			const call = tool.execute("checkpoint-before-status", {}, undefined, agentContext());
+			const request = await host.tunnel.next("tools/call");
+			status(true);
+			expect(link.connectionState).toBe("RPC in flight");
+			const snapshot = path.join(snapshotDir, "runtime-waits", `${process.pid}.json`);
+			const terminalRecord = async () => {
+				const data = await fs.readFile(snapshot, "utf8").catch(error => {
+					if (error.code === "ENOENT") return undefined;
+					throw error;
+				});
+				return data === undefined
+					? undefined
+					: JSON.parse(data).recent.find((entry: { tool_call_id: string }) => entry.tool_call_id === "checkpoint-before-status");
+			};
+
+			host.tunnel.push({ id: request.id, result: { content: [{ type: "text", text: "checkpoint applied" }] } });
+			expect((await call).content).toEqual([{ type: "text", text: "checkpoint applied" }]);
+			await waitFor(async () => (await terminalRecord()) !== undefined, "completed MCP wait snapshot", 500);
+			expect(link.connectionState).toBe("RPC in flight");
+			const record = await terminalRecord();
+			expect(record).toMatchObject({
+				outcome: "completed",
+				execution_outcome: null,
+				transport_state: "attached",
+				mcp_request_id: request.id,
+			});
+			status(false);
+			expect(link.connectionState).toBe("running");
+			expect(await terminalRecord()).toEqual(record);
+		} finally {
+			if (savedLogPath === undefined) delete process.env.OMP_APPROVAL_LOG_PATH;
+			else process.env.OMP_APPROVAL_LOG_PATH = savedLogPath;
+			await link.close();
+		}
+	});
+
 	it.each([
 		{
 			label: "structured",
@@ -235,7 +314,17 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			message: "error: result unknown | idempotency_key: private-value;example-value",
 			outcome: "result unknown",
 		},
-	])("keeps a $label replay key out of tool results and mounted-command stderr", async ({ message, outcome }) => {
+		{
+			label: "multiline Bearer",
+			message: "error: result unknown (Bearer\n  example-value)",
+			outcome: "result unknown",
+		},
+		{
+			label: "multiline Basic",
+			message: "error: result unknown (Basic\r\n\texample-value==)",
+			outcome: "result unknown",
+		},
+	])("keeps a $label credential out of tool results and mounted-command stderr", async ({ message, outcome }) => {
 		const host = new FakeHost();
 		const link = new HostLink({
 			name: "durable",

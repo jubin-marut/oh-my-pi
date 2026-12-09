@@ -342,6 +342,26 @@ describe("modern Streamable HTTP binding", () => {
 		});
 		expect(oauth?.scopes).toBe("orders.read orders.write");
 	});
+
+	it("preserves JSON OAuth endpoint metadata across the host link without reading display text", async () => {
+		const authorizationUrl = "https://body.example.test/authorize";
+		const tokenUrl = "https://body.example.test/token?token=protocol-param";
+		const { url } = serve(() =>
+			Response.json({ oauth: { authorization_url: authorizationUrl, token_url: tokenUrl } }, {
+				status: 401,
+				headers: {
+					"WWW-Authenticate": 'Bearer scope="orders.read", realm="https://probe.example.test/authorize", token_url="https://probe.example.test/token"',
+				},
+			}),
+		);
+		const peer = await modernPeer(url);
+		const failure = await rejectionOf(peer.request("tools/list", { _meta: requestMeta() }));
+		if (!(failure instanceof MCPTransportError)) throw failure;
+		const relayed = decodeHostError(JSON.parse(JSON.stringify(encodeHostError(failure))));
+		if (!relayed) throw new Error("Expected the transported authorization error");
+		expect(relayed.message).not.toContain("protocol-param");
+		expect(analyzeAuthError(relayed, url).oauth).toMatchObject({ authorizationUrl, tokenUrl, scopes: "orders.read" });
+	});
 });
 
 describe("x-mcp-header on Streamable HTTP", () => {
