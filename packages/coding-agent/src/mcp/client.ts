@@ -377,8 +377,8 @@ export class MCPConnectionTimeoutError extends Error {
  * Params of a discovery or list request: the host's cache hint for this
  * connection, and the page asked for. An empty cursor is a cursor.
  */
-function catalogParams(connection: MCPServerConnection, cursor?: string): Record<string, unknown> {
-	const live = Boolean(connection.live || connection.config.stateful);
+function catalogParams(connection: MCPServerConnection, cursor?: string, cache?: MCPRequestOptions["cache"]): Record<string, unknown> {
+	const live = cache === MCP_NO_STORE || Boolean(connection.live || connection.config.stateful);
 	const params: Record<string, unknown> = {
 		_meta: { [OmpMeta.cache]: live ? MCP_NO_STORE : MCP_STALE_OK },
 	};
@@ -542,15 +542,24 @@ async function listAll<R extends { nextCursor?: string }, T>(
 	connection: MCPServerConnection,
 	method: string,
 	items: (page: R) => T[],
-	options: { signal?: AbortSignal } | undefined,
+	options: Pick<MCPRequestOptions, "signal" | "cache"> | undefined,
 ): Promise<T[]> {
 	const upstream = upstreamOf(connection);
 	const all: T[] = [];
 	let cursor: string | undefined;
 	do {
-		const page = await connection.transport.request<R>(method, catalogParams(connection, cursor), options);
+		const page = await connection.transport.request<R>(method, catalogParams(connection, cursor, options?.cache), options);
 		if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 		assertComplete(connection, method, page);
+		if (options?.cache === MCP_NO_STORE && isRecord(page) && isRecord(page._meta) && page._meta[OmpMeta.stale] === true) {
+			throw new MCPTransportError({
+				transport: "unknown",
+				stage: "protocol",
+				failure: "malformed_response",
+				message: `MCP server "${connection.name}" returned a cached catalog where a live one was required`,
+				retryable: false,
+			});
+		}
 		all.push(...items(page));
 		cursor = typeof page.nextCursor === "string" ? page.nextCursor : undefined;
 	} while (cursor !== undefined);
@@ -617,9 +626,15 @@ async function requestWithInput<T>(
 		...options,
 		capabilities,
 		onRequestReply: link && (() => { if (!continuing) replyUpstream = link.upstreamIdentity; }),
-		beforeAuthRetry: expectedTool && (async () => {
+		beforeAuthRetry: expectedTool && (async signal => {
 			checkAttachment();
-			const tools = await listTools(connection, { signal: options?.signal, refresh: true });
+			// This catalog is evidence for one retry, not a refresh of either cache.
+			const tools = await listAll<MCPToolsListResult, MCPToolDefinition>(
+				connection,
+				"tools/list",
+				page => page.tools,
+				{ signal, cache: MCP_NO_STORE },
+			);
 			if (!Bun.deepEquals(tools.find(tool => tool.name === toolName), expectedTool)) {
 				throw new McpUpstreamChangedError();
 			}

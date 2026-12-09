@@ -334,7 +334,9 @@ export interface MCPRequestOptions {
 	/** Observe the attachment that delivered an accepted reply. */
 	onRequestReply?: () => void;
 	/** Revalidate the call after an internal credentials refresh, before sending again. */
-	beforeAuthRetry?: () => Promise<void>;
+	beforeAuthRetry?: (signal: AbortSignal) => Promise<void>;
+	/** For a catalog request, bypass both reads and writes of the host's catalog cache. */
+	cache?: "no-store";
 	/** Client capabilities declared in this request's `_meta`; {@link MCP_CLIENT_CAPABILITIES} when absent. */
 	capabilities?: MCPClientCapabilities;
 }

@@ -392,13 +392,18 @@ export class HostLink implements MCPTransport {
 			if (refreshed === undefined) throw error;
 			if (this.#generation !== refreshed) throw new McpUpstreamChangedError();
 			if (options?.beforeAuthRetry) {
-				await this.#awaitShared(
-					options.beforeAuthRetry(),
-					options.signal,
-					deadline.maxTotalMs,
-					startedAt,
-					timeoutError,
-				);
+				const validation = new AbortController();
+				try {
+					await this.#awaitShared(
+						options.beforeAuthRetry(validation.signal),
+						options.signal,
+						deadline.maxTotalMs,
+						startedAt,
+						timeoutError,
+					);
+				} finally {
+					validation.abort();
+				}
 				if (this.#generation !== refreshed) throw new McpUpstreamChangedError();
 			}
 			const remaining = isMCPTimeoutEnabled(deadline.maxTotalMs)

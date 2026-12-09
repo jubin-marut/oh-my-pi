@@ -8,7 +8,7 @@ import {
 	MCPTransportError,
 	normalizeMCPTransportError,
 } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { MCP_HOST_ERROR_CODE } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { encodeHostError, MCP_HOST_ERROR_CODE, OmpMeta } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCP_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
@@ -22,11 +22,11 @@ import {
 	MCPTool,
 } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPImageContent } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
-import type { MCPServerConnection, MCPToolCallResult, MCPTransport } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type { MCPServerConnection, MCPToolCallResult, MCPToolDefinition, MCPTransport } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "./helpers/fetch-mock";
-import { FakeHost, REMOTE_SPEC, settled } from "./mcp-host/link-fake-host";
+import { FakeHost, metaOf, paramsOf, REMOTE_SPEC, settled, unauthorized } from "./mcp-host/link-fake-host";
 
 /** Create a minimal mock transport where `request` is controlled by the caller. */
 function mockTransport(requestFn: (...args: Parameters<MCPTransport["request"]>) => Promise<unknown>): MCPTransport {
@@ -374,6 +374,43 @@ describe("MCPTool.execute retry on connection error", () => {
 		}
 	});
 
+	it("refuses a stale page even when the refreshed validation requested no-store", async () => {
+		const host = new FakeHost();
+		let effects = 0;
+		const pages: Array<{ cursor: unknown; cache: unknown }> = [];
+		host.answer = (message, tunnel) => {
+			if (message.method === "tools/list") {
+				const { cursor } = paramsOf(message);
+				pages.push({ cursor, cache: metaOf(message)[OmpMeta.cache] });
+				tunnel.push({
+					id: message.id,
+					result: cursor === undefined
+						? { tools: [], nextCursor: "next" }
+						: { tools: [TOOL_DEF], _meta: { [OmpMeta.stale]: true } },
+				});
+			} else if (message.method === "tools/call") {
+				if (tunnel === host.tunnels[0]) tunnel.push({ id: message.id, error: encodeHostError(unauthorized()) });
+				else {
+					effects++;
+					tunnel.push({ id: message.id, result: toolCallResult("unexpected") });
+				}
+			}
+		};
+		const link = new HostLink({ name: "fixture", spec: REMOTE_SPEC, instance: "fixture", roots: () => [], idleMs: 1_000, access: host });
+		link.onAuthError = async () => ({ Authorization: "Bearer refreshed" });
+		try {
+			await link.connect();
+			const connection = makeConnection(link);
+			connection.config = { type: "http", url: REMOTE_SPEC.url };
+			const result = await new MCPTool(connection, TOOL_DEF).execute("stale-refresh", {}, noop, noCtx);
+			expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("a live one was required") });
+			expect(pages).toEqual([{ cursor: undefined, cache: "no-store" }, { cursor: "next", cache: "no-store" }]);
+			expect(effects).toBe(0);
+		} finally {
+			await link.close();
+		}
+	});
+
 	it("reuses refreshed connection on later call", async () => {
 		let oldCalls = 0;
 		let newCalls = 0;
@@ -585,10 +622,11 @@ describe("MCPTool.execute retry on connection error", () => {
  * A handshake-era remote server, Streamable HTTP or HTTP+SSE, that counts the
  * tool calls reaching it.
  */
-function startRemoteServer(type: "http" | "sse", withForm = false, auth?: "same-tool" | "changed-tool") {
+function startRemoteServer(type: "http" | "sse", withForm = false, needsRefresh = false) {
 	const encoder = new TextEncoder();
 	const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
 	const seen = { toolCalls: 0, answers: 0 };
+	let toolDefinition: MCPToolDefinition = TOOL_DEF;
 	const server = Bun.serve({
 		port: 0,
 		hostname: "127.0.0.1",
@@ -627,16 +665,10 @@ function startRemoteServer(type: "http" | "sse", withForm = false, auth?: "same-
 					};
 					break;
 				case "tools/list":
-					result = {
-						tools: [
-							auth === "changed-tool" && request.headers.get("authorization") === "Bearer refreshed"
-								? { ...TOOL_DEF, inputSchema: { type: "object", required: ["newKey"] } }
-								: TOOL_DEF,
-						],
-					};
+					result = { tools: [toolDefinition], ttlMs: 60_000, cacheScope: "private" };
 					break;
 				case "tools/call":
-					if (auth && request.headers.get("authorization") !== "Bearer refreshed") {
+					if (needsRefresh && request.headers.get("authorization") !== "Bearer refreshed") {
 						return new Response("Refresh credentials", { status: 401 });
 					}
 					if (withForm && message.params?.requestState === undefined) {
@@ -665,7 +697,14 @@ function startRemoteServer(type: "http" | "sse", withForm = false, auth?: "same-
 			return new Response(null, { status: 202 });
 		},
 	});
-	return { url: `http://127.0.0.1:${server.port}/mcp`, seen, stop: () => server.stop(true) };
+	return {
+		url: `http://127.0.0.1:${server.port}/mcp`,
+		seen,
+		requireNewKey() {
+			toolDefinition = { ...TOOL_DEF, inputSchema: { ...TOOL_DEF.inputSchema, required: ["newKey"] } };
+		},
+		stop: () => server.stop(true),
+	};
 }
 
 describe("a remote tool call that fails before it is sent", () => {
@@ -738,22 +777,32 @@ describe("a remote tool call that fails before it is sent", () => {
 	});
 
 	it.each(["same route", "workspace", "routing header", "URL", "tool definition"] as const)(
-		"validates %s across automatic HTTP auth refresh before proceeding with elicitation",
+		"validates %s across automatic HTTP auth refresh even with a warm host catalog",
 		async changed => {
-			const server = startRemoteServer("http", true, changed === "tool definition" ? "changed-tool" : "same-tool");
+			const server = startRemoteServer("http", true, true);
 			const next = changed === "URL" ? startRemoteServer("http", true) : undefined;
 			const config = {
 				type: "http" as const,
 				url: server.url,
 				headers: { Authorization: "Bearer old", "X-Workspace": "blue", "X-Route-Mode": "original" },
 			};
+			const refreshedHeaders = { ...config.headers, Authorization: "Bearer refreshed" };
+			let warm: MCPServerConnection | undefined;
 			const connection = await connectToServer("remote", config);
 			cleanup = async () => {
 				await connection.transport.close();
+				await warm?.transport.close();
 				await server.stop();
 				await next?.stop();
 			};
 			await listTools(connection);
+			if (changed === "tool definition") {
+				warm = await connectToServer("remote", { ...config, headers: refreshedHeaders });
+				expect(await listTools(warm)).toEqual([TOOL_DEF]);
+				server.requireNewKey();
+				// An ordinary forced listing still uses the warm host entry, not the connection memo.
+				expect(await listTools(warm, { refresh: true })).toEqual([TOOL_DEF]);
+			}
 			const refresh = vi.fn(async () => {
 				if (next) await connection.transport.retarget(buildServerSpec({ ...config, url: next.url }));
 				return {
@@ -776,6 +825,7 @@ describe("a remote tool call that fails before it is sent", () => {
 				expect(dialog).not.toHaveBeenCalled();
 				expect(server.seen).toMatchObject({ toolCalls: 0, answers: 0 });
 				if (next) expect(next.seen).toMatchObject({ toolCalls: 0, answers: 0 });
+				if (warm) expect(await listTools(warm, { refresh: true })).toEqual([TOOL_DEF]);
 			}
 		},
 	);
