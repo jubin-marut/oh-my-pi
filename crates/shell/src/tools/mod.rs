@@ -83,6 +83,18 @@ const NOHUP_OFF: &str = "PI_DISABLE_NOHUP_BUILTIN";
 /// The switch that hands `timeout` to the system binary.
 const TIMEOUT_OFF: &str = "PI_DISABLE_TIMEOUT_BUILTIN";
 
+/// A binding consumed only by the native `env` runner, not by shell PATH lookup.
+fn approval_env_key(name: &[u8]) -> Option<BString> {
+	// Bare Git may have in-process policy layers that an external env
+	// operand would skip, even though it is not listed by `builtins`.
+	if name == b"git" {
+		return None;
+	}
+	let mut key = BString::from("\x1fenv:");
+	key.extend_from_slice(name);
+	Some(key)
+}
+
 /// The commands pi adds to bash's own builtins, sorted.
 ///
 /// `time`, `timeout`, `urlmap`, `nohup` and the extras [`ExtrasGate`]

@@ -279,6 +279,8 @@ pub struct BashApprovalAnalysis {
 	pub restriction_incomplete: bool,
 	pub resolution_state_change: bool,
 	pub invocations: Vec<ApprovalSimpleCommand>,
+	/// This addon can consume a scoped operand binding for native env.
+	pub env_operand_bindings: Option<bool>,
 }
 
 impl From<CoreBashApprovalAnalysis> for BashApprovalAnalysis {
@@ -294,6 +296,7 @@ impl From<CoreBashApprovalAnalysis> for BashApprovalAnalysis {
 			restriction_incomplete: v.restriction_incomplete,
 			resolution_state_change: v.resolution_state_change,
 			invocations: v.invocations.into_iter().map(Into::into).collect(),
+			env_operand_bindings: Some(true),
 		}
 	}
 }

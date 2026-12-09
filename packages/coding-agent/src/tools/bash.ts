@@ -1425,6 +1425,54 @@ function bindApprovalProgram(programs: Map<string, string>, spelling: string, ca
 	return canonical;
 }
 
+/** Static env forms that the native child dispatcher can bind without doing another PATH search. */
+function approvalEnvOperand(
+	argv: readonly string[],
+	start: number,
+	searchPath: string | undefined,
+): { index: number; searchPath: string | undefined } | undefined {
+	let index = start + 1;
+	let clear = false;
+	while (index < argv.length) {
+		const arg = argv[index]!;
+		if (arg === "-i" || arg === "--ignore-environment" || arg === "-") clear = true;
+		else if (arg !== "--") break;
+		index++;
+		if (arg === "--") break;
+	}
+	while (index < argv.length) {
+		const assign = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/su.exec(argv[index]!);
+		if (!assign) break;
+		const name = assign[1];
+		if (name === "PATH") searchPath = assign[2];
+		else if (name === "path" || name === "PATHEXT") return undefined;
+		index++;
+	}
+	const child = argv[index];
+	if (!child || child.startsWith("-") || (clear && !path.isAbsolute(child))) return undefined;
+	return { index, searchPath };
+}
+
+/** Find the immediate child using the native timeout grammar, not a recursive launcher scan. */
+function approvalTimeoutOperand(argv: readonly string[], start: number): number | undefined {
+	let index = start + 1;
+	for (; index < argv.length; index++) {
+		const option = argv[index]!;
+		if (option === "--") {
+			index++;
+			break;
+		}
+		if (!option.startsWith("-") || option === "-" || /^-[\d.]/u.test(option)) break;
+		if (option === "--signal" || option === "--kill-after" || /^-v*[sk]$/u.test(option)) {
+			index++;
+		} else if (!/^(?:--(?:signal|kill-after)=.*|--(?:preserve-status|foreground|verbose)|-v+|-v*[sk].+)$/su.test(option)) {
+			return undefined;
+		}
+	}
+	// The native timeout consumes exactly one duration before the child.
+	return index + 1 < argv.length ? index + 1 : undefined;
+}
+
 /**
  * Prove the whole script is exactly the output of our own rewriter, including
  * unchanged segments and separators. A PATH fallback or an SDK's fallback
@@ -1462,14 +1510,20 @@ function bindApprovalInvocations(
 	env: Record<string, string>,
 	cwd: string,
 	toolCommands: ReadonlySet<string>,
+	canBindDelegation: ((command: string) => boolean) | undefined,
+	sessionEnv: ShellConfig["env"],
 ): boolean {
 	if (!analysis.valid || analysis.restrictionIncomplete) return false;
-	for (const { argv, unknownWordIndices, globWordIndices, assignNames, literalPath } of analysis.invocations) {
+	// A relative PATH entry only has one provable cwd for a single
+	// invocation. Compound commands can change it before dispatch.
+	const lookupCwd = analysis.invocations.length === 1 ? cwd : undefined;
+	let builtins: string[] | undefined;
+	let delegated: Set<string> | undefined;
+	for (const { text, argv, unknownWordIndices, globWordIndices, assignNames, literalPath } of analysis.invocations) {
 		let start = 0;
 		let lookup = true;
 		const unknown = new Set([...unknownWordIndices, ...globWordIndices]);
-		// `command`/`builtin` dispatch in the same VM; external launchers below
-		// cannot consume this certificate on behalf of a second program.
+		// `command`/`builtin` dispatch in the same VM.
 		while (argv[start] === "command" || argv[start] === "builtin") {
 			const builtin = argv[start] === "builtin";
 			++start;
@@ -1484,42 +1538,74 @@ function bindApprovalInvocations(
 			else if (flag?.startsWith("-")) return false;
 		}
 		if (!lookup || start === argv.length) continue;
-		const name = argv[start]!;
+		let name = argv[start]!;
 		if (!name || name.startsWith("\x1f") || unknown.has(start)) return false;
-		const effectiveArgv = start === 0 ? argv : argv.slice(start);
+		let effectiveArgv = start === 0 ? argv : argv.slice(start);
+		// The executor uses embedded Bash, even if policy was parsed as zsh.
+		// Its intrinsic table includes cd; it never requires a PATH lookup.
+		let internal = toolCommands.has(name) || isShellApprovalIntrinsic(name, "bash");
+		const launcher = name === "timeout"
+			? (approvalTimeoutOperand(effectiveArgv, 0) ?? "reject")
+			: unwrapLauncherIndex(effectiveArgv);
+		if (launcher === "reject") return false;
+		const delegates = launcher > 0 && (launcher < effectiveArgv.length || unknownWordIndices.some(i => i > start));
+		let envKey: string | undefined;
+		const hasPath = assignNames.includes("PATH");
+		let searchPath = hasPath ? literalPath : env.PATH;
+		if (delegates) {
+			// Only fully literal calls to embedded wrappers can consume an
+			// operand binding. This does not turn mode fallback into a permit.
+			if (
+				!canBindDelegation || unknown.size > 0 || hasPath ||
+				assignNames.includes("path") || assignNames.includes("PATHEXT") ||
+				(name !== "timeout" && name !== "env") || programs.has(name) || !canBindDelegation(text)
+			) return false;
+			if (!(builtins ??= shellBuiltins(sessionEnv)).includes(name)) return false;
+			(delegated ??= new Set()).add(name);
+			if (name === "env") {
+				if (!analysis.envOperandBindings) return false;
+				const operand = approvalEnvOperand(argv, start, searchPath);
+				if (!operand) return false;
+				({ index: start, searchPath } = operand);
+				envKey = `\x1fenv:${argv[start]!}`;
+			} else {
+				start += launcher;
+			}
+			name = argv[start]!;
+			if (!name || name.startsWith("\x1f")) return false;
+			effectiveArgv = argv.slice(start);
+			internal = toolCommands.has(name) || isShellApprovalIntrinsic(name, "bash");
+			// Do not delegate to another launcher or an intrinsic such as
+			// eval/source. The env runner cannot certify in-process utilities.
+			if (internal || unwrapLauncherIndex(effectiveArgv) !== 0 || (envKey && builtins.includes(name))) return false;
+		}
 		const effectiveGlobs = start === 0 ? globWordIndices : globWordIndices.filter(i => i >= start).map(i => i - start);
-		// The executor uses embedded Bash, even when a configured zsh is used
-		// for policy parsing. Internal builtins do not accept external launcher
-		// flags; their state changes are covered by the native AST analysis.
-		const internal = toolCommands.has(name) || isShellApprovalIntrinsic(name, "bash");
-		const launcher = unwrapLauncherIndex(effectiveArgv);
 		if (
-			launcher === "reject" ||
-			(launcher > 0 && (launcher < effectiveArgv.length || unknownWordIndices.some(i => i > start))) ||
 			isShellCommandInterpreter(path.posix.basename(name)) ||
 			(!internal && hasReinterpretableExecutionArg(effectiveArgv, effectiveGlobs))
 		) return false;
 
 		if (internal) continue;
-		const hasPath = assignNames.includes("PATH");
 		if ((hasPath && literalPath === undefined) || assignNames.includes("path") || assignNames.includes("PATHEXT")) {
 			return false;
 		}
-		// A relative PATH entry only has one provable cwd for a single
-		// invocation. Compound commands can change it before dispatch.
-		const executable = resolveTrustedApprovalExecutable(
-			name,
-			hasPath ? literalPath : env.PATH,
-			analysis.invocations.length === 1 ? cwd : undefined,
-			env.HOME,
-		);
+		const executable = resolveTrustedApprovalExecutable(name, searchPath, lookupCwd, env.HOME);
 		if (!executable) return false;
+		// Git's semantic guards see top-level invocations, not operands of
+		// env/timeout. Keep any delegated Git (even an absolute path or alias)
+		// gated rather than certifying it outside that review.
+		if (delegates && (path.posix.basename(name) === "git" || path.posix.basename(executable) === "git")) return false;
 		const scopedPath = hasPath && !path.isAbsolute(name) ? literalPath : undefined;
 		// Native dispatch uses this same disjoint key for scoped PATH lookup.
-		const key = scopedPath === undefined ? name : `\x1fpath:${Buffer.byteLength(scopedPath)}:${scopedPath}${name}`;
+		const key = envKey ?? (scopedPath === undefined ? name : `\x1fpath:${Buffer.byteLength(scopedPath)}:${scopedPath}${name}`);
 		const semantic = programs.get(name);
 		const bound = bindApprovalProgram(programs, key, executable);
 		if (!bound || (semantic !== undefined && semantic !== bound)) return false;
+	}
+	// A later invocation must not create a fallback external binding for
+	// a wrapper whose child is certified only under native dispatch.
+	if (delegated) {
+		for (const name of delegated) if (programs.has(name)) return false;
 	}
 	return true;
 }
@@ -1858,7 +1944,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason = "Approval did not resolve the same executable for every use of a command name";
 			} else {
 				if (executionAnalysis.resolutionStateChange) return resolutionPrompt;
-				if (!bindApprovalInvocations(executionAnalysis, programs, env, cwd ?? process.cwd(), toolCommands)) {
+				const canBindDelegation = hasPolicyPermit || bindModeFallback ? undefined : (text: string) => {
+					if (policy.rules.length === 0 && authority.rules.length === 0) return true;
+					// An allow rule ignored for the compound must not turn a
+					// standalone wrapper's binder prompt into a mode allow.
+					const standalone = dialect ? analyzeBashApproval(text, dialect) : null;
+					return !findBashApprovalPatternRule(text, standalone, [], policy.rules, policy.allowedEnvVars) &&
+						(authority === policy ||
+							!findBashApprovalPatternRule(text, standalone, [], authority.rules, authority.allowedEnvVars));
+				};
+				if (!bindApprovalInvocations(
+					executionAnalysis, programs, env, cwd ?? process.cwd(), toolCommands, canBindDelegation, shellConfig.env,
+				)) {
 					reason = "The shell could not bind every invocation to a trusted executable";
 				} else if (
 					rewrittenAnalysis &&

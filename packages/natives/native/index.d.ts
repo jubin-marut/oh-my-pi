@@ -1775,6 +1775,8 @@ export interface BashApprovalAnalysis {
   restrictionIncomplete: boolean
   resolutionStateChange: boolean
   invocations: Array<ApprovalSimpleCommand>
+  /** This addon can consume a scoped operand binding for native env. */
+  envOperandBindings?: boolean
 }
 
 export interface BlockParseOptions {
