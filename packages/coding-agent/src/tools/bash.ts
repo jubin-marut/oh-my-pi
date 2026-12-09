@@ -969,6 +969,12 @@ function featurePushPatternScope(
 	if (counts.size) return undefined;
 	return {
 		remainingInvocations,
+		// Invocations omit assignment/redirect-only clauses. With no complete
+		// executable view of the shell list, never grant an explicit permit.
+		needsMode:
+			!analysis.single &&
+			!analysis.outputRedirectedSingle &&
+			!analysis.andChain?.every(clause => clause.stageCommands.length > 0),
 		filterRules(rules: readonly BashApprovalPatternRule[]) {
 			return rules.filter(({ approval, match }) =>
 				approval !== "prompt" ||
@@ -1705,10 +1711,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						return { kind: "prompt", reason: remainder.rule.match };
 					}
 				}
-				featurePushModeFallback = scope.remainingInvocations.some(({ text }) => {
-					const parsed = analyzeBashApproval(text, dialect ?? undefined);
-					return findBashApprovalPatternRule(text, parsed, [], policy.rules, policy.allowedEnvVars)?.approval !== "allow";
-				});
+				featurePushModeFallback =
+					scope.needsMode ||
+					scope.remainingInvocations.some(({ text }) => {
+						const parsed = analyzeBashApproval(text, dialect ?? undefined);
+						return findBashApprovalPatternRule(text, parsed, [], policy.rules, policy.allowedEnvVars)?.approval !== "allow";
+					});
 				return { kind: "allow" };
 			},
 			cliPolicies: cfgBashCliPolicies.get(this.session.settings),
