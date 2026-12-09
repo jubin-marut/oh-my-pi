@@ -14,6 +14,7 @@ interface ApprovalDirectory {
 	directory: string | undefined;
 	sawSymlink: boolean;
 	uncertain: boolean;
+	leadingCd?: string;
 }
 
 interface GitApprovalCommand {
@@ -23,6 +24,7 @@ interface GitApprovalCommand {
 	searchPath: string | undefined;
 	home: string | undefined;
 	directory: string | undefined;
+	leadingCd?: string;
 	configOverride: boolean;
 	repositoryOverride: boolean;
 	pathUncertain: boolean;
@@ -43,7 +45,7 @@ export interface SemanticBashGuardInput {
 	baseAllowMatch?: string;
 	matchesPattern: (text: string, pattern: string) => boolean;
 	/** Remove only broad push prompts accounted for by these proven shell units. */
-	reviewFeaturePushPrompts?: (provenPushes: readonly string[]) => SemanticBashGuardResult;
+	reviewFeaturePushPrompts?: (provenPushes: readonly string[], setupCd: string | undefined) => SemanticBashGuardResult;
 	cliPolicies?: BashCliPolicies;
 	/** Reports the resolution assumptions an automatically allowed call must use. */
 	resolution?: {
@@ -83,7 +85,7 @@ function advanceApprovalDirectory(state: ApprovalDirectory, target: string): App
 		if (components.includes("..") || (error as NodeJS.ErrnoException).code !== "ENOENT") uncertain = true;
 	}
 	if (sawSymlink && components.includes("..")) uncertain = true;
-	return { directory: path.resolve(raw), sawSymlink, uncertain };
+	return { ...state, directory: path.resolve(raw), sawSymlink, uncertain };
 }
 
 function detectUnknownArgvIndices(simple: ApprovalSimpleCommand): number[] {
@@ -158,6 +160,7 @@ function normalizeGitApprovalArgv(
 			searchPath,
 			home,
 			directory,
+			leadingCd: location.leadingCd,
 			configOverride,
 			repositoryOverride,
 			pathUncertain: location.uncertain,
@@ -1058,16 +1061,21 @@ function unknownShellDirectory(dir: ApprovalDirectory): ApprovalDirectory {
 	return { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
 }
 
-function directoryAfterCd(unit: CommandUnit, dir: ApprovalDirectory): ApprovalDirectory {
+function directoryAfterCd(unit: CommandUnit, dir: ApprovalDirectory, leadingLiteral = false): ApprovalDirectory {
 	const target = unit.argv[1];
-	return unit.argv[0] === "cd" &&
-		unit.strictlyLiteral &&
-		unit.assignNames.length === 0 &&
-		unit.argv.length === 2 &&
-		target &&
-		!/^(?:-|[+-]\d+$)/u.test(target)
-		? advanceApprovalDirectory(dir, target)
-		: unknownShellDirectory(dir);
+	if (
+		unit.argv[0] !== "cd" ||
+		!unit.strictlyLiteral ||
+		unit.assignNames.length > 0 ||
+		unit.argv.length !== 2 ||
+		!target ||
+		/^(?:-|[+-]\d+$)/u.test(target)
+	) {
+		return unknownShellDirectory(dir);
+	}
+	const next = advanceApprovalDirectory(dir, target);
+	next.leadingCd = leadingLiteral && !next.uncertain ? unit.text : undefined;
+	return next;
 }
 
 function isSequentialSeparator(separator: string): boolean {
@@ -1282,8 +1290,6 @@ export function extractCommandUnits(
 			: undefined);
 	if (analysis?.valid && clauses && !analysis.hasComment) {
 		let dir = initialDir;
-		// A redirected push may borrow a changed cwd only from a literal leading cd in this && list.
-		let leadingLiteralCd = false;
 		let sawNonLiteralChain = false;
 		let leadingBindings: ReadonlyMap<string, LiteralAssignment> | undefined;
 		const persistentBindings =
@@ -1323,8 +1329,7 @@ export function extractCommandUnits(
 				if (pipeline) {
 					appendOutputFilterUnits(units, pipeline.stages, dir);
 				} else if (effect === "directory") {
-					dir = directoryAfterCd(unit, dir);
-					leadingLiteralCd = i === 0 && simple.strictlyLiteral && !dir.uncertain;
+					dir = directoryAfterCd(unit, dir, i === 0 && simple.strictlyLiteral);
 				} else if (effect === "unknown") {
 					dir = unknownShellDirectory(dir);
 				}
@@ -1343,7 +1348,7 @@ export function extractCommandUnits(
 							clause.outputOnlyRedirects &&
 							!analysis.restrictionIncomplete &&
 							redirected.strictlyLiteral &&
-							(dir === initialDir || leadingLiteralCd),
+							(dir === initialDir || dir.leadingCd !== undefined),
 						directory: dir,
 						gitExecutionUncertain,
 					});
@@ -1741,6 +1746,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	let nonCdUnits = 0;
 	let allUnitsSafe = true;
 	const provenPushes: string[] = [];
+	let setupCd: string | undefined;
 	let allGitPushesSafe = true;
 	let gitDiscardCount = 0;
 	let allGitDiscardsInWorktree = true;
@@ -1864,6 +1870,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			if ((strictlyLiteral || unit.literalOutputRedirects) && cleanEnv && pushAssessment === "safe") {
 				safeKinds.add("push");
 				provenPushes.push(unit.pushPolicyText ?? unit.text);
+				setupCd ??= git.leadingCd;
 				continue;
 			}
 			allGitPushesSafe = false;
@@ -1934,7 +1941,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	if (input.baseKind === "prompt" && input.basePromptMatch && nonCdUnits > 0) {
 		const promptMatch = input.basePromptMatch;
 		if (provenPushes.length > 0 && allGitPushesSafe && isBroadGitPushPrompt(promptMatch)) {
-			return input.reviewFeaturePushPrompts?.(provenPushes) ?? { kind: "none" };
+			return input.reviewFeaturePushPrompts?.(provenPushes, setupCd) ?? { kind: "none" };
 		}
 		if (gitDiscardCount > 0 && allGitDiscardsInWorktree && isBroadGitPromptRule(promptMatch, "worktree-discard")) {
 			return { kind: "allow" };

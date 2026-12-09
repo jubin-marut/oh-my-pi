@@ -940,6 +940,7 @@ function resolveBashPatternDecision(
 function featurePushPatternScope(
 	analysis: BashApprovalAnalysis | null,
 	provenPushes: readonly string[],
+	setupCd: string | undefined,
 	dialect: "bash" | "zsh" | null,
 ) {
 	if (!analysis?.valid || analysis.restrictionIncomplete) return undefined;
@@ -952,7 +953,9 @@ function featurePushPatternScope(
 		else counts.set(text, count - 1);
 		return true;
 	};
-	const remainingInvocations = analysis.invocations.filter(({ text }) => !takeOccurrence(text));
+	const remainingInvocations = analysis.invocations.filter(({ text }, index) =>
+		!(index === 0 && text === setupCd) && !takeOccurrence(text),
+	);
 	if (counts.size) return undefined;
 	// The collector emits several spellings per invocation. Remove only the exact occurrences
 	// contributed by the proven pushes; an identical spelling elsewhere still counts.
@@ -1683,9 +1686,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,
 			baseAllowMatch: decision.kind === "allow" ? decision.rule?.match : undefined,
-			reviewFeaturePushPrompts: provenPushes => {
+			reviewFeaturePushPrompts: (provenPushes, setupCd) => {
 				if (extraRestrictionSegments.length > 0) return { kind: "none" };
-				const scope = featurePushPatternScope(analysis, provenPushes, dialect);
+				const scope = featurePushPatternScope(analysis, provenPushes, setupCd, dialect);
 				if (!scope) return { kind: "none" };
 				for (const { rules, allowedEnvVars } of authority === policy ? [policy] : [authority, policy]) {
 					const remainder = resolveBashPatternDecision(
@@ -1702,8 +1705,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						return { kind: "prompt", reason: remainder.rule.match };
 					}
 				}
-				featurePushModeFallback = scope.remainingInvocations.some(({ text, argv }) => {
-					if (argv[0] === "cd") return false;
+				featurePushModeFallback = scope.remainingInvocations.some(({ text }) => {
 					const parsed = analyzeBashApproval(text, dialect ?? undefined);
 					return findBashApprovalPatternRule(text, parsed, [], policy.rules, policy.allowedEnvVars)?.approval !== "allow";
 				});

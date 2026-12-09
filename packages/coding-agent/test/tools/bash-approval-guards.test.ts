@@ -675,6 +675,30 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			}
 		});
 	});
+	it("exempts only the leading cd that proves the push's directory from the approval mode", async () => {
+		await withGitRepo(async repo => {
+			const bash = createBashTool(
+				{
+					"bash.patterns": [
+						{ match: "git push *", approval: "prompt" },
+						{ match: "git -* push *", approval: "prompt" },
+					],
+				},
+				{ cwd: path.dirname(repo) },
+			);
+			const push = "push origin feature/topic 2>&1";
+			for (const [command, strictPolicy] of [
+				[`git -C ${repo} ${push} && cd ..`, "prompt"],
+				[`cd ${repo} && git ${push} && cd ${repo}`, "prompt"],
+				[`cd ${repo} && git -C ${repo} ${push}`, "prompt"],
+				[`cd ${repo} && git ${push}`, "allow"],
+				[`cd ${repo} && git -C . ${push}`, "allow"],
+			] as const) {
+				expect((await resolveApproval(bash, { command }, "always-ask")).policy, command).toBe(strictPolicy);
+				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("allow");
+			}
+		});
+	});
 	it("does not infer a cwd from a non-leading, expanded, or non-conditional cd before an output-redirected push", async () => {
 		await withGitRepo(async repo => {
 			const bash = createBashTool(
