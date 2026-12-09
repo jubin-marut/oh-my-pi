@@ -2,15 +2,17 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { MCPToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "../../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../../src/config/settings";
 import { bridgeValueFromToolResult } from "../../src/eval/js/tool-bridge";
 import type { CustomToolContext, CustomToolResult } from "../../src/extensibility/custom-tools/types";
 import { CustomToolAdapter } from "../../src/extensibility/custom-tools/wrapper";
 import { MCPTool } from "../../src/mcp/tool-bridge";
-import type { MCPServerConnection, MCPToolCallParams, MCPToolCallResult, MCPTransport } from "../../src/mcp/types";
+import type { MCPServerConnection, MCPToolCallParams, MCPToolCallResult } from "../../src/mcp/types";
 import { SessionManager } from "../../src/session/session-manager";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { toolText } from "../helpers/tool-text";
 
 const restoreTheme = currentTheme();
@@ -24,10 +26,16 @@ function toolFor(result: MCPToolCallResult | ((params: MCPToolCallParams) => MCP
 		serverInfo: { name: "rhizome-mcp", version: "1" },
 		transport: {
 			connected: true,
-			request: (async (method: string, params: MCPToolCallParams) => {
-				if (method === "tools/call") return typeof result === "function" ? result(params) : result;
-				throw new Error(`unexpected method ${method}`);
-			}) as MCPTransport["request"],
+			async request<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+				if (method !== "tools/call") throw new Error(`unexpected method ${method}`);
+				if (typeof result !== "function") return result as T;
+				const name = params?.name;
+				const args = params?.arguments;
+				if (typeof name !== "string" || (args !== undefined && !isRecord(args))) {
+					throw new Error("invalid tools/call params");
+				}
+				return result({ name, arguments: args }) as T;
+			},
 			async notify() {},
 			async close() {},
 		},
@@ -58,7 +66,16 @@ async function spillSession(prefix: string, settings: Record<string, unknown>) {
 	const temp = TempDir.createSync(prefix);
 	const manager = SessionManager.create(temp.path(), temp.path());
 	await manager.ensureOnDisk();
-	const context = { sessionManager: manager, settings: Settings.isolated(settings) } as unknown as AgentToolContext;
+	const authStorage = createInMemoryAuthStorage();
+	const context: AgentToolContext = {
+		sessionManager: manager,
+		settings: Settings.isolated(settings),
+		modelRegistry: new ModelRegistry(authStorage, temp.join("models.yml")),
+		model: undefined,
+		isIdle: () => true,
+		hasQueuedMessages: () => false,
+		abort: () => {},
+	};
 	const persisted = async (toolCallId: string) => {
 		await manager.flush();
 		const lines = (await Bun.file(manager.getSessionFile()!).text()).trim().split("\n");
@@ -70,6 +87,7 @@ async function spillSession(prefix: string, settings: Record<string, unknown>) {
 		persisted,
 		async [Symbol.asyncDispose]() {
 			await manager.close();
+			await authStorage.close();
 			temp.removeSync();
 		},
 	};
@@ -324,14 +342,13 @@ describe("MCP bridge binary media", () => {
 
 	it("keeps an embedded image inline and saves other blobs and audio as files the agent can open", async () => {
 		await using session = await spillSession("@mcp-media-", {});
-		const ctx = { sessionManager: session.manager } as CustomToolContext;
 		const result = await toolFor({
 			content: [
 				{ type: "resource", resource: { uri: "waplugin://media/42.ogg", mimeType: "audio/ogg", blob: ogg } },
 				{ type: "resource", resource: { uri: "waplugin://media/43", mimeType: "image/png", blob: png } },
 				{ type: "audio", data: ogg, mimeType: "audio/wav" },
 			],
-		}).execute("call-1", {}, undefined, ctx);
+		}).execute("call-1", {}, undefined, session.context);
 
 		expect(result.content.filter(block => block.type === "image")).toEqual([
 			{ type: "image", data: png, mimeType: "image/png" },

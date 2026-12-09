@@ -514,7 +514,7 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			});
 			expect(toolCredentials).toEqual([token]);
 			expect(incompatibleRequests).toEqual([]);
-			expect(compatibleRequests).toEqual(compatible);
+			expect<readonly string[]>(compatibleRequests).toEqual(compatible);
 		} finally {
 			await link?.close();
 			await broker.close();
