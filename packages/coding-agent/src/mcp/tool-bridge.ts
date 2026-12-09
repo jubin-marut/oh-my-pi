@@ -525,14 +525,16 @@ function getMcpAuthChallenge(result: MCPToolCallResult): MCPAuthChallenge | unde
 }
 
 /**
- * The challenge of an HTTP scope refusal (RFC 6750 §3.1). An expired or
- * revoked token is the link's to refresh, not a request for more consent.
+ * An HTTP auth refusal can precede execution. Other statuses can carry the
+ * same challenge as metadata without establishing that replay is safe.
  */
 function getStepUpChallenge(error: unknown): MCPAuthChallenge | undefined {
 	if (!(error instanceof MCPTransportError) || error.failure !== "http_status") return undefined;
 	const challenge = error.httpAuth?.wwwAuthenticate;
-	if (challenge === undefined || insufficientScopeOf([challenge]) === undefined) return undefined;
-	return { wwwAuthenticate: [challenge] };
+	if (challenge === undefined || (error.code !== 401 && error.code !== 403)) return undefined;
+	const wwwAuthenticate = [challenge];
+	if (error.code === 403 && insufficientScopeOf(wwwAuthenticate) === undefined) return undefined;
+	return { wwwAuthenticate };
 }
 
 async function callToolWithAuthRetry(
@@ -550,8 +552,7 @@ async function callToolWithAuthRetry(
 		refused = { connection, result };
 		authChallenge = getMcpAuthChallenge(result);
 	} catch (error) {
-		// The server refused the call before running it for want of scope:
-		// step up exactly like a tool-result challenge, and retry once.
+		// Step up only after an HTTP auth refusal, and retry once after consent.
 		authChallenge = getStepUpChallenge(error);
 		if (!authChallenge || !reconnect) throw error;
 		refused = { connection, error };

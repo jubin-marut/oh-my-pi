@@ -17,9 +17,9 @@ const WRITE_TOKEN = "Bearer read-write";
 
 /**
  * A handshake-era Streamable HTTP server whose one tool refuses any token but
- * {@link WRITE_TOKEN} with HTTP 403 and `challenge`.
+ * {@link WRITE_TOKEN}, using `status` and `challenge`.
  */
-function startScopedServer(challenge: string) {
+function startScopedServer(challenge: string, status: number) {
 	const seen = { toolCalls: 0 };
 	const server = Bun.serve({
 		port: 0,
@@ -46,7 +46,7 @@ function startScopedServer(challenge: string) {
 					seen.toolCalls++;
 					if (request.headers.get("Authorization") !== WRITE_TOKEN) {
 						return new Response(JSON.stringify({ error: "insufficient_scope" }), {
-							status: 403,
+							status,
 							headers: { "Content-Type": "application/json", "WWW-Authenticate": challenge },
 						});
 					}
@@ -59,7 +59,7 @@ function startScopedServer(challenge: string) {
 	return { url: `http://127.0.0.1:${server.port}/mcp`, seen, stop: () => server.stop(true) };
 }
 
-describe("MCP tool call refused with 403 insufficient_scope", () => {
+describe("HTTP tool-call challenges", () => {
 	const noop = () => {};
 	const noCtx = {} as Parameters<MCPTool["execute"]>[3];
 	let cleanup: (() => Promise<void>) | undefined;
@@ -74,9 +74,10 @@ describe("MCP tool call refused with 403 insufficient_scope", () => {
 	async function connect(
 		authorize: (current: MCPServerConfig) => MCPServerConfig | undefined,
 		challenge = STEP_UP_CHALLENGE,
+		status = 403,
 	) {
 		const workDir = TempDir.createSync("@omp-mcp-step-up-");
-		const remote = startScopedServer(challenge);
+		const remote = startScopedServer(challenge, status);
 		const manager = new MCPManager(workDir.path());
 		cleanup = async () => {
 			await manager.disconnectAll();
@@ -133,6 +134,32 @@ describe("MCP tool call refused with 403 insufficient_scope", () => {
 		},
 		20_000,
 	);
+
+	it("can reauthorize and retry a 401 that refuses the supplied token", async () => {
+		const challenge = 'Bearer error="invalid_token"';
+		const { tool, remote, challenges } = await connect(
+			current => ({ ...current, headers: { Authorization: WRITE_TOKEN } }),
+			challenge,
+			401,
+		);
+		const result = await tool.execute("save", {}, noop, noCtx);
+		expect(result.content).toEqual([{ type: "text", text: "saved" }]);
+		expect(challenges).toEqual([{ wwwAuthenticate: [challenge] }]);
+		expect(remote.seen.toolCalls).toBe(2);
+	});
+
+	it.each([429, 500])("does not step up or replay when HTTP %s carries an insufficient-scope challenge", async status => {
+		const { tool, remote, challenges } = await connect(
+			current => ({ ...current, headers: { Authorization: WRITE_TOKEN } }),
+			STEP_UP_CHALLENGE,
+			status,
+		);
+		const result = await tool.execute("save", {}, noop, noCtx);
+		expect(result.isError).toBe(true);
+		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(`HTTP ${status}`) });
+		expect(challenges).toEqual([]);
+		expect(remote.seen.toolCalls).toBe(1);
+	});
 });
 
 describe("step-up reauthorization scopes", () => {

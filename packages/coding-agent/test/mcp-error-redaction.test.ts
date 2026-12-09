@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { redactMCPErrorText } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import { redactMCPErrorData, redactMCPErrorText } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 
 it.each([
 	["pipe", "example|outcome"],
@@ -58,4 +58,19 @@ it("does not confuse padded token68 before an escaped line break with an auth pa
 	expect(redactMCPErrorText(String.raw`Bearer\trealm="fixture", scopes="orders.read"`)).toBe(
 		String.raw`Bearer\trealm="fixture", scopes="orders.read"`,
 	);
+});
+
+it("omits credential-shaped member names from text and structured diagnostics", () => {
+	const fields = {
+		outcome: "unknown",
+		request_id: "fixture-request",
+		"Bearer\nfixture-plain-name": "first",
+		nested: {
+			[String.raw`Basic\u000afixture-escaped-name==`]: "second",
+			status: "pending",
+		},
+	};
+	const expected = { outcome: "unknown", request_id: "fixture-request", nested: { status: "pending" } };
+	expect(JSON.parse(redactMCPErrorText(JSON.stringify(fields)))).toEqual(expected);
+	expect(redactMCPErrorData(fields)).toEqual(expected);
 });

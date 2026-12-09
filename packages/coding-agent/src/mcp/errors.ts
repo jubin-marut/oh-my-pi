@@ -169,7 +169,7 @@ function errorCode(error: unknown): string | number | undefined {
 
 /** Keep a tool error's reason and outcome without exposing credentials or replay keys. */
 export function redactMCPErrorText(value: string): string {
-	if (REPLAY_FIELD.test(value) || (value.includes("\\") && AUTH_SCHEME_PRESENT.test(value))) {
+	if (REPLAY_FIELD.test(value) || AUTH_SCHEME_PRESENT.test(value)) {
 		const envelope = ERROR_JSON.exec(value);
 		if (envelope !== null) {
 			const start = envelope.index + envelope[0].length;
@@ -179,7 +179,7 @@ export function redactMCPErrorText(value: string): string {
 					// JSON gives replay keys a real boundary and decodes escaped
 					// whitespace and quotes inside diagnostic string values.
 					const clean = JSON.parse(value.slice(start), (key, item: unknown) => {
-						if (REPLAY_KEY.test(key)) return undefined;
+						if (omitDiagnosticMember(key)) return undefined;
 						if (SENSITIVE_KEY.test(key)) return "[redacted]";
 						return typeof item === "string" ? redactPlainMCPErrorText(item) : item;
 					});
@@ -207,6 +207,11 @@ function redactPlainMCPErrorText(value: string): string {
 		});
 }
 
+/** A field name can itself contain a pasted credential, not just label one. */
+function omitDiagnosticMember(key: string): boolean {
+	return REPLAY_KEY.test(key) || redactPlainMCPErrorText(key) !== key;
+}
+
 export function redactMCPErrorData(value: unknown): unknown {
 	return value === undefined ? undefined : sanitizeData(value, 0, new WeakSet());
 }
@@ -231,7 +236,7 @@ function sanitizeData(value: unknown, depth: number, seen: WeakSet<object>): unk
 	let count = 0;
 	for (const key in value) {
 		if (count++ === MAX_DATA_ENTRIES) break;
-		if (REPLAY_KEY.test(key)) continue;
+		if (omitDiagnosticMember(key)) continue;
 		const item = value[key];
 		result[key] = SENSITIVE_KEY.test(key) ? "[redacted]" : sanitizeData(item, depth + 1, seen);
 	}

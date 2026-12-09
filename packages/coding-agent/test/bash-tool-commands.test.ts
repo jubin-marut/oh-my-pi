@@ -4,7 +4,7 @@
  * records, images, precedence over the session's functions and aliases, and the
  * runners that never see tool commands (pty, client terminals).
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -166,6 +166,33 @@ async function run(tool: BashTool, command: string, context?: AgentToolContext) 
 	return { result, text };
 }
 
+/** Capture only the MCP cap during synchronous tool entry; leave startup and I/O on real timers. */
+function holdToolDeadline(tool: MCPTool, timeout: number): () => void {
+	let expire: (() => void) | undefined;
+	const execute = tool.execute.bind(tool);
+	const entry = spyOn(tool, "execute").mockImplementation((...args) => {
+		entry.mockRestore();
+		const schedule = globalThis.setTimeout;
+		const timer = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, delay?: number, ...rest: unknown[]) => {
+			if (delay !== timeout || expire !== undefined) return schedule(fn, delay, ...rest);
+			expire = fn;
+			// No real alarm remains armed; MCPTool can still clear this handle.
+			const handle = schedule(() => {}, 0);
+			clearTimeout(handle);
+			return handle;
+		}) as typeof setTimeout);
+		try {
+			return execute(...args);
+		} finally {
+			timer.mockRestore();
+		}
+	});
+	return () => {
+		if (!expire) throw new Error("MCP tool did not install its deadline");
+		expire();
+	};
+}
+
 describe.skipIf(process.platform === "win32")("tool commands in the bash tool", () => {
 	it.each([
 		{ source: "MCP", timeout: 250, bashTimeout: 0, seconds: "0.25" },
@@ -182,19 +209,13 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			instance: "shell-test",
 			roots: () => [],
 			idleMs: 1_000,
-			timeout,
 			access: host,
 		});
 		const jobs = new AsyncJobManager({});
 		const settled = Promise.withResolvers<void>();
 		const unsubscribe = jobs.onJobSettled(settled.resolve);
 		const previousLogPath = process.env.OMP_APPROVAL_LOG_PATH;
-		if (seconds) {
-			process.env.OMP_APPROVAL_LOG_PATH = path.join(snapshotDir, "approval-prompts.jsonl");
-			// Only the MCP-owned deadline uses this clock; Bash's native timeout
-			// is disabled here. Hold time until the pending row is published.
-			vi.useFakeTimers();
-		}
+		if (seconds) process.env.OMP_APPROVAL_LOG_PATH = path.join(snapshotDir, "approval-prompts.jsonl");
 		try {
 			await link.connect();
 			const connection: MCPServerConnection = {
@@ -205,16 +226,15 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 				capabilities: { tools: {} },
 			};
 			const reconnect = spyOn(link, "connect");
-			const mounted = CustomToolAdapter.wrap(
-				new MCPTool(connection, {
-					name: "checkpoint",
-					inputSchema: { type: "object", properties: { note: { type: "string" } } },
-				}, async () => {
-					await link.connect();
-					return connection;
-				}),
-				agentContext,
-			);
+			const mcp = new MCPTool(connection, {
+				name: "checkpoint",
+				inputSchema: { type: "object", properties: { note: { type: "string" } } },
+			}, async () => {
+				await link.connect();
+				return connection;
+			});
+			const expire = seconds ? holdToolDeadline(mcp, timeout) : undefined;
+			const mounted = CustomToolAdapter.wrap(mcp, agentContext);
 			const bash = new BashTool(bashSession([mounted], { asyncJobManager: jobs }));
 			const started = await bash.execute(
 				"mcp-bash",
@@ -228,7 +248,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			const request = await host.tunnel.next("tools/call");
 			expect(jobs.getJob(jobId)?.process?.waitingFor?.()).toEqual(["MCP fixture/checkpoint"]);
 			const snapshot = path.join(snapshotDir, "runtime-waits", `${process.pid}.json`);
-			if (seconds) {
+			if (expire) {
 				const live = await nextSnapshot(snapshot, data =>
 					data.active.some(row => row.parent_job_id === jobId && row.mcp_request_id === request.id) &&
 					data.active.some(row => row.parent_job_id === jobId && row.wait_kind === "background_job"),
@@ -247,7 +267,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 						outcome: "pending",
 					}),
 				]));
-				vi.advanceTimersByTime(timeout);
+				expire();
 			}
 			await settled.promise;
 			expect(jobs.getJob(jobId)?.status).toBe("failed");
@@ -271,7 +291,6 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			expect(reconnect).not.toHaveBeenCalled();
 		} finally {
 			unsubscribe();
-			if (seconds) vi.useRealTimers();
 			if (previousLogPath === undefined) delete process.env.OMP_APPROVAL_LOG_PATH;
 			else process.env.OMP_APPROVAL_LOG_PATH = previousLogPath;
 			await link.close();
@@ -395,6 +414,11 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			label: "padded Bearer followed by an escaped diagnostic line",
 			message: String.raw`error: result unknown\nBearer example-value=\t\nDiagnostic line should remain`,
 			outcome: "Diagnostic line should remain",
+		},
+		{
+			label: "JSON diagnostic with a credential as a field name",
+			message: JSON.stringify({ message: "result unknown", nested: { "Bearer\nexample-value": "private-value" } }),
+			outcome: "result unknown",
 		},
 	])("keeps a $label credential out of tool results and mounted-command stderr", async ({ message, outcome }) => {
 		const host = new FakeHost();
