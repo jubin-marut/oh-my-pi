@@ -122,7 +122,7 @@ export class MCPTransportError extends Error {
 		this.retryable = options.retryable;
 		this.code = options.code;
 		this.data = options.data;
-		this.traceId = options.traceId;
+		this.traceId = safeTraceId(options.traceId);
 		this.rpc = options.rpc;
 		this.#httpAuth = options.httpAuth;
 	}
@@ -179,17 +179,16 @@ function redactDiagnosticText(value: string, depth: number): string {
 		const start = envelope.index + envelope[0].length;
 		const prefix = value.slice(0, start);
 		if (!REPLAY_FIELD.test(prefix)) {
-			const authSuffix = /^\s*HTTP \d{3}:/i.test(prefix) ? LEGACY_AUTH_SUFFIX.exec(value) : null;
 			const safePrefix = redactPlainMCPErrorText(prefix);
-			const safeSuffix = authSuffix ? redactPlainMCPErrorText(authSuffix[0]) : "";
 			try {
 				// Decode the JSON boundary before inspecting member names or
 				// values, including names with Unicode-escaped credentials.
-				const decoded = JSON.parse(value.slice(start, authSuffix?.index));
+				const decoded = JSON.parse(value.slice(start));
 				const clean = sanitizeData(decoded, depth + 1, new WeakSet());
-				return safePrefix + JSON.stringify(clean) + safeSuffix;
+				return safePrefix + JSON.stringify(clean);
 			} catch {
-				return safePrefix + INVALID_ERROR_JSON + safeSuffix;
+				// An apparent header within malformed body text is still body data.
+				return safePrefix + INVALID_ERROR_JSON;
 			}
 		}
 	}
@@ -349,14 +348,19 @@ export function normalizeMCPTransportError(
 	options: { transport: MCPTransportKind; stage: MCPFailureStage; traceId?: string },
 ): MCPTransportError {
 	if (error instanceof MCPTransportError) return error;
-	const message = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error), MAX_MESSAGE_CHARS);
+	const rawMessage = error instanceof Error ? error.message : String(error);
+	const httpStatusMatch = /^\s*HTTP (\d{3}):/i.exec(rawMessage);
+	const message = sanitizeDiagnosticText(rawMessage, MAX_MESSAGE_CHARS);
 	let code = errorCode(error);
 	const normalizedCode = typeof code === "string" ? code.toUpperCase() : code;
-	const httpStatusMatch = /^HTTP (\d{3}):/i.exec(message);
 	let failure: MCPFailureClass = "unknown";
 	let retryable = false;
 
-	if (
+	if (httpStatusMatch) {
+		code = Number(httpStatusMatch[1]);
+		failure = "http_status";
+		retryable = code === 404 || code === 502 || code === 503;
+	} else if (
 		normalizedCode === "ECONNREFUSED" ||
 		normalizedCode === "CONNECTIONREFUSED" ||
 		normalizedCode === "ENETUNREACH" ||
@@ -384,10 +388,6 @@ export function normalizeMCPTransportError(
 		/(?:invalid|unexpected end).*(?:json|jsonl)|jsonl? (?:parse|parser) error|malformed/i.test(message)
 	) {
 		failure = "malformed_response";
-	} else if (httpStatusMatch) {
-		code = Number(httpStatusMatch[1]);
-		failure = "http_status";
-		retryable = code === 404 || code === 502 || code === 503;
 	} else if (/not connected|connection failed|fetch failed/i.test(message)) {
 		failure = "connect";
 		retryable = true;

@@ -548,18 +548,11 @@ export class HttpUpstream implements MCPTransport {
 		const text = await response.text();
 		const wwwAuthenticate = response.headers.get("WWW-Authenticate");
 		const mcpAuthServer = response.headers.get("Mcp-Auth-Server");
-		const authHints = [
-			wwwAuthenticate ? `WWW-Authenticate: ${wwwAuthenticate}` : null,
-			mcpAuthServer ? `Mcp-Auth-Server: ${mcpAuthServer}` : null,
-		]
-			.filter(Boolean)
-			.join("; ");
-		const suffix = authHints ? ` [${authHints}]` : "";
 		const statusError = new MCPTransportError({
 			transport: "http",
 			stage: "receive",
 			failure: "http_status",
-			message: `HTTP ${status}: ${text}${suffix}`,
+			message: `HTTP ${status}: ${text}`,
 			retryable: status === 404 || status === 502 || status === 503,
 			code: status,
 			traceId,

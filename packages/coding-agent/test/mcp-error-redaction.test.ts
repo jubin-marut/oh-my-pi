@@ -42,6 +42,11 @@ it("fails closed on a truncated structured value rather than resuming at an embe
 	});
 });
 
+it("never copies header-shaped body bytes out of malformed HTTP JSON", () => {
+	const body = '[{"message":" [WWW-Authenticate: Bearer realm=fixture", "token fixture":"fixture-value",]';
+	expect(redactMCPErrorText(`HTTP 429: ${body}`)).toBe("HTTP 429: [redacted invalid MCP error JSON]");
+});
+
 it("retains a JSON diagnostic and its outcome when a quoted value contains escaped quotes", () => {
 	const body = JSON.stringify({
 		outcome: "unknown",

@@ -45,6 +45,19 @@ function serveStream(open: (request: Request) => Response | Promise<Response>): 
 	return `http://127.0.0.1:${server.port}/mcp/sse`;
 }
 
+it("keeps the HTTP status of a malformed legacy SSE error response", async () => {
+	const url = serveStream(() => new Response('{"token":"fixture-value"', { status: 401 }));
+	const upstream = upstreamOf(sseSpec(url));
+	const failure = await rejectionOf(upstream.connect());
+	expect(failure).toBeInstanceOf(MCPTransportError);
+	expect(failure).toMatchObject({
+		code: 401,
+		stage: "connect",
+		failure: "http_status",
+		message: "HTTP 401: [redacted invalid MCP error JSON]",
+	});
+});
+
 interface SseServer {
 	url: string;
 	/** Path and query of every POST received. */

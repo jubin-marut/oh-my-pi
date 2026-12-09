@@ -765,7 +765,9 @@ export class HostLink implements MCPTransport {
 			});
 		}
 		const rpc: JsonRpcError = { code: error.code, message: error.message, data: error.data };
-		const wireError = error.httpAuth === undefined ? rpc : { ...rpc, httpAuth: error.httpAuth };
+		const wireError = error.httpAuth === undefined && error.traceId === undefined
+			? rpc
+			: { ...rpc, httpAuth: error.httpAuth, traceId: error.traceId };
 		return decodeHostError(wireError, this.#kind) ?? createMCPJsonRpcError(this.#kind, rpc);
 	}
 

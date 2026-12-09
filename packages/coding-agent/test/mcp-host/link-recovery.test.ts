@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { encodeHostError, type McpRemoteSpec } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { encodeHostError, MCP_HOST_ERROR_CODE, type McpRemoteSpec } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink, type HostLinkReattach } from "@oh-my-pi/pi-coding-agent/mcp/link";
+import { MCPErrorCode, MCP_LEGACY_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { rejectionOf } from "../helpers/rejection";
 import { FakeHost, REMOTE_SPEC, settled, unauthorized } from "./link-fake-host";
 
@@ -51,6 +52,39 @@ describe("HostLink recovery", () => {
 		await link.connect();
 		return link;
 	}
+
+	it("recovers the protocol version from an old daemon's nested JSON-RPC error", async () => {
+		const link = await connected();
+		const current = host.tunnel;
+		const pending = rejectionOf(link.request("tools/call", { name: "checkpoint" }));
+		const request = await current.next("tools/call");
+		const rpc = {
+			code: MCPErrorCode.UnsupportedProtocolVersion,
+			message: "Use the legacy protocol",
+			data: { supported: [MCP_LEGACY_PROTOCOL_VERSION] },
+		};
+		host.era = "legacy";
+		current.push({
+			id: request.id,
+			error: {
+				code: MCP_HOST_ERROR_CODE,
+				message: `MCP error ${rpc.code}: ${rpc.message}`,
+				data: {
+					transport: "http",
+					stage: "protocol",
+					failure: "json_rpc",
+					retryable: false,
+					code: rpc.code,
+					rpc,
+					httpAuth: { wwwAuthenticate: 'Bearer realm="fixture"' },
+				},
+			},
+		});
+		expect(await pending).toMatchObject({ rpc, httpAuth: { wwwAuthenticate: 'Bearer realm="fixture"' } });
+		expect(host.tunnels).toHaveLength(2);
+		expect(host.tunnel.request.era).toBe("legacy");
+		expect(host.tunnel.sent.some(message => message.method === "tools/call")).toBe(false);
+	});
 
 	it("refreshes credentials the era probe refuses, once, and attaches with them", async () => {
 		host.resolveFailures.push(unauthorized());

@@ -326,9 +326,7 @@ describe("modern Streamable HTTP binding", () => {
 		expect(relayed.httpAuth?.wwwAuthenticate).toBe(challenge);
 		expect(relayed.message).not.toContain("fixture-body-token");
 		expect(relayed.message).not.toContain("Zml4dHVyZQ==");
-		if (!longBody) {
-			expect(relayed.message).toContain('Bearer scopes="orders.read orders.write", realm="example", error="invalid_token"');
-		}
+		expect(relayed.message).not.toContain("WWW-Authenticate");
 		const auth = analyzeAuthError(relayed, url);
 		expect(auth.requiresAuth).toBe(true);
 		expect(auth.resourceMetadataUrl).toBe(metadataUrl);
@@ -368,10 +366,29 @@ describe("modern Streamable HTTP binding", () => {
 		expect(analyzeAuthError(relayed, url).oauth).toMatchObject({ authorizationUrl, tokenUrl, scopes: "orders.read" });
 	});
 
+	it("does not interpret a header-shaped HTTP body fragment as challenge metadata or display it", async () => {
+		const challenge = 'Bearer realm="real-fixture-header"';
+		const body = '[{"message":" [WWW-Authenticate: Bearer realm=fake-fixture", "sensitive-token-fixture":"fixture-secret",]';
+		const { url } = serve(() => new Response(body, { status: 401, headers: { "WWW-Authenticate": challenge } }));
+		const peer = await modernPeer(url);
+		const failure = await rejectionOf(peer.request("tools/list", { _meta: requestMeta() }));
+		expect(failure).toMatchObject({
+			code: 401,
+			failure: "http_status",
+			message: "HTTP 401: [redacted invalid MCP error JSON]",
+			httpAuth: { wwwAuthenticate: challenge },
+		});
+	});
+
 	it.each(["plain text", "JSON-RPC"] as const)("preserves HTTP 429 challenges through HostLink for %s", async shape => {
 		const challenge = 'Bearer realm="fixture", scopes="orders.read"';
-		const headers = { "WWW-Authenticate": challenge, "Mcp-Auth-Server": "https://issuer.example.test" };
-		const originalRpc = { code: -32000, message: "Slow down", data: { retry_after: 3 } };
+		const traceId = "request-429-fixture";
+		const headers = {
+			"WWW-Authenticate": challenge,
+			"Mcp-Auth-Server": "https://issuer.example.test",
+			"X-Request-Id": traceId,
+		};
+		const originalRpc = { code: -32000, message: "Slow down", data: { retry_after: 3, request_id: "body-fallback-id" } };
 		const { url, seen } = serve(({ body }) => {
 			if (body.method === "server/discover") {
 				return json(body.id, { supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } });
@@ -391,6 +408,7 @@ describe("modern Streamable HTTP binding", () => {
 			const failure = await rejectionOf(link.request("tools/call", { name: "fixture", arguments: {} }));
 			expect(failure).toBeInstanceOf(MCPTransportError);
 			expect(failure).toMatchObject({
+				traceId,
 				httpAuth: { wwwAuthenticate: challenge, mcpAuthServer: headers["Mcp-Auth-Server"] },
 				...(shape === "JSON-RPC"
 					? { failure: "json_rpc", code: originalRpc.code, rpc: originalRpc }
@@ -735,7 +753,8 @@ describe("era probe of a remote server", () => {
 
 		expect(await rejectionOf(mcpUpstreams.probe(httpSpec(url), realDeps()))).toMatchObject({
 			code: 401,
-			message: "HTTP 401: denied [WWW-Authenticate: Bearer]",
+			message: "HTTP 401: denied",
+			httpAuth: { wwwAuthenticate: "Bearer" },
 		});
 		expect(seen).toHaveLength(1);
 	});

@@ -293,7 +293,7 @@ export function matchesMcpLease(lease: McpLeaseSnapshot | undefined, expected: u
 const HttpAuth = type({ "wwwAuthenticate?": "string", "mcpAuthServer?": "string", "jsonBody?": "string" });
 
 /** Extra metadata on the host tunnel; v1 clients still see the original JSON-RPC error. */
-type McpHostWireError = JsonRpcError & { httpAuth?: typeof HttpAuth.infer };
+type McpHostWireError = JsonRpcError & { httpAuth?: typeof HttpAuth.infer; traceId?: string };
 
 const HostErrorData = type({
 	transport: "'http' | 'stdio' | 'unknown'",
@@ -305,6 +305,7 @@ const HostErrorData = type({
 	"data?": "string",
 	"traceId?": "string",
 	"httpAuth?": HttpAuth,
+	"rpc?": { code: "number", message: "string", "data?": "unknown" },
 	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
 });
 
@@ -312,11 +313,15 @@ const HostErrorData = type({
 export type McpHostErrorData = typeof HostErrorData.infer;
 
 /**
- * Forward the original server error without changing its code, message or
- * data. Optional HTTP challenge headers are additive host-only metadata.
+ * Forward the original JSON-RPC code, message and data. HTTP challenge
+ * headers and validated response IDs are additive host-only metadata.
  */
 export function encodeHostError(error: MCPTransportError, exit?: McpUpstreamExit): McpHostWireError {
-	if (error.rpc) return error.httpAuth ? { ...error.rpc, httpAuth: error.httpAuth } : error.rpc;
+	if (error.rpc) {
+		return error.httpAuth || error.traceId
+			? { ...error.rpc, httpAuth: error.httpAuth, traceId: error.traceId }
+			: error.rpc;
+	}
 	const data: McpHostErrorData = {
 		transport: error.transport,
 		stage: error.stage,
@@ -333,15 +338,16 @@ export function encodeHostError(error: MCPTransportError, exit?: McpUpstreamExit
 
 /** Rebuild a host envelope or a server error carrying the additive HTTP challenge. */
 export function decodeHostError(
-	error: JsonRpcError & { httpAuth?: unknown },
+	error: JsonRpcError & { httpAuth?: unknown; traceId?: unknown },
 	transport: MCPTransportKind = "unknown",
 ): MCPTransportError | undefined {
 	if (error.code !== MCP_HOST_ERROR_CODE) {
-		if (error.httpAuth === undefined) return undefined;
-		const httpAuth = HttpAuth(error.httpAuth);
-		if (httpAuth instanceof type.errors) return undefined;
+		const decodedAuth = error.httpAuth === undefined ? undefined : HttpAuth(error.httpAuth);
+		const httpAuth = decodedAuth instanceof type.errors ? undefined : decodedAuth;
+		const traceId = typeof error.traceId === "string" ? error.traceId : undefined;
+		if (httpAuth === undefined && traceId === undefined) return undefined;
 		const { code, message, data } = error;
-		return createMCPJsonRpcError(transport, { code, message, data }, undefined, httpAuth);
+		return createMCPJsonRpcError(transport, { code, message, data }, traceId, httpAuth);
 	}
 	const data = HostErrorData(error.data);
 	if (data instanceof type.errors) return undefined;
@@ -359,6 +365,7 @@ export function decodeHostError(
 			(data.failure === "http_status" && (data.code === 401 || data.code === 403)
 				? parseLegacyMCPHttpAuth(error.message)
 				: undefined),
+		rpc: data.rpc,
 	});
 }
 
