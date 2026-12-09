@@ -358,10 +358,12 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	const currentBranch = currentRef === "HEAD" ? undefined : currentRef.slice(11);
 	const configOutput = approvalGitOutput(git, ["config", "--null", "--get-regexp", GIT_PUSH_CONFIG_PATTERN], true);
 	const config = configOutput === undefined ? undefined : parseGitPushConfig(configOutput);
-	if (!config || !isGitPushBranchConfigSafe(config, currentBranch)) return "prompt";
+	if (!config) return "prompt";
 	const positional: string[] = [];
 	let options = true;
 	let forced = false;
+	let lease: string | undefined;
+	let atomic = false;
 	let deleting = false;
 	let semantic = true;
 	let unsupported = false;
@@ -371,16 +373,19 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 			continue;
 		}
 		if (options && arg.startsWith("-")) {
+			if (/^(?:--force-if-includes|--no-verify|--push-option(?:=|$)|-[^-]*o)/u.test(arg)) return "prompt";
 			if (/^--force-with-lease(?:=|$)/u.test(arg)) {
 				forced = true;
-				const lease = arg.split("=", 2)[1]?.split(":", 1)[0];
-				if (lease && !isFeaturePushRef(lease)) semantic = false;
-			} else if (/^(?:--force|--force-if-includes|-[uqvf]*f[uqvf]*)$/u.test(arg)) {
+				if (lease !== undefined) return "prompt";
+				lease = arg === "--force-with-lease" ? "" : arg.slice("--force-with-lease=".length);
+			} else if (/^(?:--force|-[uqvf]*f[uqvf]*)$/u.test(arg)) {
 				forced = true;
 				semantic = false;
 			} else if (/^(?:--delete|-d)$/u.test(arg)) {
 				deleting = true;
-			} else if (!/^(?:-[uqv]+|--set-upstream|--quiet|--verbose|--porcelain|--dry-run|--atomic)$/u.test(arg)) {
+			} else if (arg === "--atomic") {
+				atomic = true;
+			} else if (!/^(?:-[uqv]+|--set-upstream|--quiet|--verbose|--porcelain|--dry-run)$/u.test(arg)) {
 				unsupported = true;
 				semantic = false;
 			}
@@ -389,6 +394,9 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	if (unsupported) return forced || positional.some(arg => arg.startsWith("+")) ? "prompt" : "plain-policy";
 	const remote = positional.shift();
 	if (remote !== undefined && remote !== "origin") return "prompt";
+	if (!isGitPushBranchConfigSafe(config, remote === undefined ? currentBranch : undefined)) return "prompt";
+	const pushDefault = config.get("push.default") ?? "simple";
+	const upstream = pushDefault === "upstream" || pushDefault === "tracking";
 	if (deleting) {
 		if (remote !== "origin" || positional.length === 0 || forced) return "prompt";
 		for (const ref of positional) {
@@ -398,10 +406,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	}
 	const sourceBranch = (source: string): string | undefined => {
 		if (source === "HEAD") return currentBranch;
-		const name = source.replace(/^refs\/heads\//u, "");
-		if (!name || (source.startsWith("refs/") && !source.startsWith("refs/heads/"))) return undefined;
-		if (name === currentBranch) return name;
-		return approvalGitOutput(
+		const full = approvalGitOutput(
 			git,
 			[
 				"-c",
@@ -413,29 +418,22 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 				source,
 			],
 			true,
-		) === `refs/heads/${name}`
-			? name
-			: undefined;
+		);
+		if (!full?.startsWith("refs/heads/")) return undefined;
+		const branch = full.slice("refs/heads/".length);
+		return source === full || source === branch ? branch : undefined;
 	};
-	const safeSourceBranch = (branch: string | undefined): boolean => {
-		const pushRemote = branch === undefined ? undefined : config.get(`branch.${branch}.pushremote`);
-		return pushRemote === undefined || pushRemote === "origin";
-	};
-	const hasOriginUpstream = (branch: string | undefined, destination: string): boolean =>
-		branch !== undefined &&
-		config.get(`branch.${branch}.remote`) === "origin" &&
-		config.get(`branch.${branch}.merge`) === `refs/heads/${destination.replace(/^refs\/heads\//u, "")}`;
 	const provesRefspec = (source: string, destination: string, branch: string | undefined): boolean => {
 		if (!isFeaturePushRef(destination)) return false;
 		const target = destination.replace(/^refs\/heads\//u, "");
 		const name = source === "HEAD" ? "HEAD" : source.replace(/^refs\/heads\//u, "");
 		if (source === "HEAD" || (/^[0-9a-f]{40,64}$/iu.test(source) && destination.startsWith("refs/heads/"))) {
-			if (
-				approvalGitOutput(git, ["rev-parse", "--verify", "--end-of-options", `${source}^{commit}`], true) ===
-				undefined
-			) {
-				return false;
-			}
+			const object = approvalGitOutput(
+				git,
+				["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${source}^{commit}`],
+				true,
+			);
+			if (object === undefined || (branch === undefined && object !== source.toLowerCase())) return false;
 		} else if (branch === undefined) return false;
 		if (!approvalGitRefAbsent(git, `refs/tags/${name}`)) return false;
 		if (target !== name && !approvalGitRefAbsent(git, `refs/tags/${target}`)) return false;
@@ -451,10 +449,9 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 			branchRemote ??
 			"origin";
 		if (effectiveRemote !== "origin") return "prompt";
-		const pushDefault = config.get("push.default") ?? "simple";
 		const merge = config.get(`branch.${currentBranch}.merge`);
 		let destination = currentBranch;
-		if (pushDefault === "upstream") {
+		if (upstream) {
 			if (branchRemote !== "origin" || !merge?.startsWith("refs/heads/")) return "prompt";
 			destination = merge;
 		} else if (
@@ -465,39 +462,92 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		) {
 			return "prompt";
 		}
-		if (forced && !hasOriginUpstream(currentBranch, destination)) return "prompt";
+		if (forced) return "prompt";
 		return semantic && provesRefspec(currentBranch, destination, currentBranch) ? "safe" : "plain-policy";
 	}
-	let feature = false;
-	for (const refspec of positional) {
-		if (refspec.startsWith(":")) return "plain-policy";
-		const forceRef = refspec.startsWith("+");
-		if (forceRef) semantic = false;
-		const parts = (forceRef ? refspec.slice(1) : refspec).split(":");
-		if (parts.length > 2) return "prompt";
-		if (parts.some(part => part.startsWith("refs/tags/"))) return "prompt";
-		const source = parts[0]!;
-		const branch = sourceBranch(source);
-		if (!safeSourceBranch(branch)) return "prompt";
-		const implicit = parts.length === 1;
-		const destination = parts[1] ?? (source === "HEAD" ? currentBranch : source);
-		if (!destination || destination === "HEAD") return "prompt";
+	const pin = lease === undefined ? undefined : /^([^:]+):([0-9a-fA-F]{7,40})$/u.exec(lease);
+	const leaseBranch = pin?.[1];
+	const expectation = pin?.[2];
+	if (lease !== undefined && (remote !== "origin" || !leaseBranch || !expectation || !isFeaturePushRef(leaseBranch))) {
+		return "prompt";
+	}
+	const provesOriginLease = (branch: string, target: string, sha: string): boolean => {
+		// Read the fetch mapping, not branch.*.pushRemote or @{push}: the
+		// command explicitly selected origin.
+		const tracking = `refs/remotes/origin/${branch}`;
+		const fetch = approvalGitOutput(git, ["config", "--null", "--get-all", "remote.origin.fetch"], true);
+		const mapping = fetch?.replace(/^\+/u, "");
+		if (mapping !== "refs/heads/*:refs/remotes/origin/*\0" && mapping !== `${target}:${tracking}\0`) return false;
+		const tracked = approvalGitOutput(git, ["show-ref", "--verify", "--hash", tracking], true);
+		if (!tracked || !tracked.startsWith(sha.toLowerCase())) return false;
+		const expected = approvalGitOutput(
+			git,
+			["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${sha}^{commit}`],
+			true,
+		);
+		return expected === tracked;
+	};
+	const atomicCommitPush =
+		atomic &&
+		positional.length > 1 &&
+		positional.every(refspec => /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}):refs\/heads\//u.test(refspec));
+	if (atomicCommitPush) {
+		if (!semantic) return "prompt";
+		const targets = new Set<string>();
+		const leasedTarget = leaseBranch === undefined ? undefined : `refs/heads/${leaseBranch}`;
+		// Git uses the same refname lookup patterns for the lease and each
+		// remote destination. A short lease must bind only its intended member,
+		// including when Git finds a remote alias in place of that member.
+		const refLookupNames = (name: string) =>
+			[name, `refs/${name}`, `refs/tags/${name}`, `refs/heads/${name}`, `refs/remotes/${name}`, `refs/remotes/${name}/HEAD`];
+		const leaseNames = leaseBranch === undefined ? undefined : new Set(refLookupNames(leaseBranch));
+		for (const refspec of positional) {
+			const [source, target, extra] = refspec.split(":");
+			if (
+				source === undefined ||
+				target === undefined ||
+				extra !== undefined ||
+				targets.has(target) ||
+				!provesRefspec(source, target, undefined)
+			) {
+				return "prompt";
+			}
+			if (
+				leaseNames &&
+				refLookupNames(target).some(name => leaseNames.has(name) && (target !== leasedTarget || name !== target))
+			) {
+				return "prompt";
+			}
+			targets.add(target);
+		}
 		if (
-			(forced || forceRef) &&
-			!destination.startsWith("refs/heads/") &&
-			(!implicit || !hasOriginUpstream(branch, destination))
+			leasedTarget !== undefined &&
+			(!targets.has(leasedTarget) || !provesOriginLease(leaseBranch!, leasedTarget, expectation!))
 		) {
 			return "prompt";
 		}
-		if (isProtectedPushRef(destination)) return "prompt";
-		if (!isFeaturePushRef(destination)) {
-			semantic = false;
-			continue;
-		}
-		feature = true;
-		if (semantic && !provesRefspec(source, destination, branch)) return "prompt";
+		return "safe";
 	}
-	return feature && semantic ? "safe" : "plain-policy";
+	if (positional.length !== 1 || !semantic) return "prompt";
+	const [source, explicitTarget, extra] = positional[0]!.split(":");
+	if (!source || extra !== undefined || source.startsWith("+")) return "prompt";
+	if (source === "HEAD" && (explicitTarget !== undefined || lease !== undefined)) return "prompt";
+	const branch = sourceBranch(source);
+	if (branch === undefined) return "prompt";
+	const target = `refs/heads/${branch}`;
+	if (explicitTarget !== undefined) {
+		// An explicit full destination bypasses push.default; a short RHS
+		// can resolve to a tag or another remote ref before Git infers heads.
+		if (explicitTarget !== target) return "prompt";
+	} else if (
+		upstream &&
+		(config.get(`branch.${branch}.remote`) !== "origin" || config.get(`branch.${branch}.merge`) !== target)
+	) {
+		return "prompt";
+	}
+	if (!provesRefspec(source, target, branch)) return "prompt";
+	if (leaseBranch === undefined) return "safe";
+	return leaseBranch === branch && provesOriginLease(branch, target, expectation!) ? "safe" : "prompt";
 }
 
 function isGitConfigRead(args: readonly string[]): boolean {
