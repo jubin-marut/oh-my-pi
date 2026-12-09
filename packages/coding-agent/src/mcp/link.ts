@@ -54,9 +54,8 @@ const UpstreamStatus = type({
 	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
 });
 
-const DurableAdapterState = type("'rpc_inflight' | 'disconnected' | 'held' | 'unheld'");
 const DurableStatus = type({
-	adapter_state: DurableAdapterState,
+	adapter_state: "'rpc_inflight' | 'disconnected' | 'held' | 'unheld'",
 	connection_state: "'rpc_inflight' | 'connected' | 'disconnected'",
 	role_hold: "'unknown' | 'held' | 'unheld'",
 	listener_state: "'active' | 'dropped' | 'inactive'",
@@ -67,7 +66,7 @@ const DurableStatus = type({
 });
 
 type DurableLinkStatus =
-	| { kind: "reported"; generation: number | undefined; label: string | undefined; blocksHeld: boolean }
+	| { kind: "reported"; generation: number | undefined; label: string | undefined }
 	| { kind: "quarantined"; generation: number };
 
 /** Construction parameters of a {@link HostLink}. */
@@ -775,16 +774,12 @@ export class HostLink implements MCPTransport {
 			if (!isRecord(params) || pid === undefined || params[OmpMeta.childPid] !== pid) return;
 			const previous = this.#durableStatus;
 			if (previous?.kind === "quarantined") return;
-			const rawGeneration = params.link_generation;
-			const generation =
-				typeof rawGeneration === "number" && Number.isSafeInteger(rawGeneration) && rawGeneration >= 0
-					? rawGeneration
-					: undefined;
 			const watermark = previous?.generation;
 			const status = DurableStatus(params);
 			if (
-				generation === undefined ||
 				status instanceof type.errors ||
+				!Number.isSafeInteger(status.link_generation) ||
+				status.link_generation < 0 ||
 				!Number.isFinite(typeof status.observed_at === "number" ? status.observed_at : Date.parse(status.observed_at))
 			) {
 				// Invalid frames clear the observation, not the trusted watermark.
@@ -793,30 +788,25 @@ export class HostLink implements MCPTransport {
 					kind: "reported",
 					generation: watermark,
 					label: undefined,
-					blocksHeld:
-						(previous?.blocksHeld ?? false) ||
-						(watermark !== undefined && generation === watermark && !DurableAdapterState.allows(params.adapter_state)),
 				};
-			} else if (watermark !== undefined && generation < watermark) {
+			} else if (watermark !== undefined && status.link_generation < watermark) {
 				// After a valid regression, even higher generations can be delayed
 				// frames. Only a host-confirmed replacement clears quarantine.
 				this.#durableStatus = { kind: "quarantined", generation: watermark };
 			} else {
+				// The adapter serializes observations on one attachment. A valid
+				// report can resolve temporary uncertainty at the same generation.
 				const disconnected = status.connection_state === "disconnected" || status.adapter_state === "disconnected";
-				const blocksHeld = watermark === generation && (previous?.blocksHeld ?? false);
-				const claimsHeld = status.role_hold === "held" || status.adapter_state === "held";
 				const parts: string[] = [];
 				if (status.adapter_state === "rpc_inflight" && status.rpc_inflight !== null) parts.push("RPC in flight");
 				if (disconnected) parts.push("adapter disconnected");
-				if (blocksHeld && claimsHeld) parts.push("durable status unverified");
-				else if (status.role_hold === "unheld") parts.push("role lease unheld");
+				if (status.role_hold === "unheld") parts.push("role lease unheld");
 				else if (status.role_hold === "unknown") parts.push("lease unverified");
 				if (status.listener_state === "dropped") parts.push("listener dropped");
 				this.#durableStatus = {
 					kind: "reported",
-					generation,
+					generation: status.link_generation,
 					label: parts.join(", "),
-					blocksHeld: blocksHeld || disconnected,
 				};
 			}
 			for (const request of this.#pending.values()) request.onStateChanged?.();

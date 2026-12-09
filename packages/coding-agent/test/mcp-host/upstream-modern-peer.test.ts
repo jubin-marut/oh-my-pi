@@ -96,19 +96,41 @@ it.each([
 	});
 });
 
-it("keeps a disconnected generation from reporting held but does not hide its in-flight RPC", async () => {
+it("shows an in-flight RPC without assuming a disconnected generation has regained its lease", async () => {
 	await withDurableLink(1, true, async link => {
 		await emitDurableStatus(link, {
 			fields: { adapter_state: "disconnected", connection_state: "disconnected", role_hold: "unknown", listener_state: "active" },
 		});
 		expect(link.connectionState).toBe("adapter disconnected, lease unverified");
-		await emitDurableStatus(link, { rpc: true, fields: { role_hold: "held", listener_state: "active" } });
-		expect(link.connectionState).toBe("RPC in flight, durable status unverified");
+		await emitDurableStatus(link, { rpc: true, fields: { role_hold: "unknown", listener_state: "active" } });
+		expect(link.connectionState).toBe("RPC in flight, lease unverified");
+		await emitDurableStatus(link, { rpc: true, fields: { role_hold: "unheld", listener_state: "active" } });
+		expect(link.connectionState).toBe("RPC in flight, role lease unheld");
 		await emitDurableStatus(link, {
 			generation: 3,
 			fields: { adapter_state: "held", role_hold: "held", listener_state: "active" },
 		});
 		expect(link.connectionState).toBe("running");
+	});
+});
+
+it("recovers from a disconnect at the same generation and shows the next RPC on the same stdio child", async () => {
+	await withDurableLink(1, true, async link => {
+		const pid = link.status?.pid;
+		expect(pid).toBeGreaterThan(0);
+		await emitDurableStatus(link, {
+			generation: 6,
+			fields: { adapter_state: "disconnected", connection_state: "disconnected", role_hold: "unknown", listener_state: "active" },
+		});
+		expect(link.connectionState).toBe("adapter disconnected, lease unverified");
+		await emitDurableStatus(link, {
+			generation: 6,
+			fields: { adapter_state: "held", role_hold: "held", listener_state: "active" },
+		});
+		expect(link.connectionState).toBe("running");
+		await emitDurableStatus(link, { generation: 6, rpc: true, fields: { role_hold: "held", listener_state: "active" } });
+		expect(link.connectionState).toBe("RPC in flight");
+		expect(link.status?.pid).toBe(pid);
 	});
 });
 
@@ -123,13 +145,13 @@ it("clears temporary lease uncertainty on a verified same-generation report", as
 	});
 });
 
-it("does not let a same-generation held observation overwrite an unknown adapter state", async () => {
+it("lets a valid same-generation report replace an unrecognized adapter state", async () => {
 	await withDurableLink(1, true, async link => {
 		await emitDurableStatus(link, { fields: { listener_state: "active" } });
 		await emitDurableStatus(link, { fields: { adapter_state: "unknown", listener_state: "active" } });
 		expect(link.connectionState).toBe("durable status unverified");
 		await emitDurableStatus(link, { rpc: true, fields: { role_hold: "held", listener_state: "active" } });
-		expect(link.connectionState).toBe("RPC in flight, durable status unverified");
+		expect(link.connectionState).toBe("RPC in flight");
 		await emitDurableStatus(link, { generation: 3, rpc: true, fields: { role_hold: "held", listener_state: "active" } });
 		expect(link.connectionState).toBe("RPC in flight");
 	});
