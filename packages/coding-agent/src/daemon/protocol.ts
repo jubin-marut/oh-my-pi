@@ -263,6 +263,12 @@ export interface DaemonCompletionUnregisterOptions {
 	preservePending?: boolean;
 }
 
+/** A capability that must match the welcome on the connection sending an operation. */
+export interface DaemonModuleRequirement {
+	kind: string;
+	version: number;
+}
+
 /**
  * Process-wide connection to the daemon, from `daemonClient()` in `client.ts`.
  * It spawns the daemon when none answers, asks an older daemon to `upgrade`,
@@ -271,7 +277,11 @@ export interface DaemonCompletionUnregisterOptions {
  */
 export interface DaemonClient {
 	readonly welcome: DaemonWelcome;
-	request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>>;
+	request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		requirement?: DaemonModuleRequirement,
+	): Promise<DaemonResult<O["op"]>>;
 	/** Find-or-start; the returned lease dies with this client's connection. */
 	open(request: OpenRequest, signal?: AbortSignal): Promise<OpenResult>;
 	release(lease: string): Promise<void>;
@@ -282,7 +292,7 @@ export interface DaemonClient {
 		options?: { unit?: UnitRef; signal?: AbortSignal },
 	): Promise<T>;
 	/** Dial a second connection and turn it into a tunnel to `unit`. */
-	attach(unit: UnitRef, channel?: string, signal?: AbortSignal): Promise<DaemonTunnel>;
+	attach(unit: UnitRef, channel?: string, signal?: AbortSignal, requirement?: DaemonModuleRequirement): Promise<DaemonTunnel>;
 	onCompletion(
 		owner: string,
 		sink: (event: DaemonCompletionEvent) => Promise<void> | void,

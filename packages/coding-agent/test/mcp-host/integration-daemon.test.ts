@@ -7,8 +7,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { IpcConnection } from "@oh-my-pi/pi-natives";
+import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { daemonBuildId } from "@oh-my-pi/pi-coding-agent/daemon/build";
 import { daemonClient, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import { daemonEndpoint, daemonTokenPath } from "@oh-my-pi/pi-coding-agent/daemon/paths";
 import {
@@ -416,6 +417,98 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 			if (lease) await daemon.release(lease);
 		}
 	}, 3_000);
+
+	it.each(["control retry", "tunnel handshake"])("rechecks the active MCP daemon after a %s takeover", async takeover => {
+		let advertisedVersion = 2;
+		const connections = new Set<IpcConnection>();
+		const requestsOnV1: string[] = [];
+		const requestsOnV2: string[] = [];
+		const broker = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, conn => {
+			connections.add(conn);
+			let version: number | undefined;
+			conn.start(
+				line => {
+					if (version === undefined) {
+						version = advertisedVersion;
+						conn.send(JSON.stringify({
+							v: DAEMON_PROTOCOL_VERSION,
+							daemon: { pid: process.pid, build: daemonBuildId(), startedAt: version },
+							caps: { mcp: version },
+						}));
+						return;
+					}
+					const { id, op } = JSON.parse(line) as { id: string; op: string };
+					if (op !== "call" && op !== "open" && op !== "attach") {
+						conn.send(JSON.stringify({ id, ok: true, result: {} }));
+						return;
+					}
+					if (version === 1) {
+						requestsOnV1.push(op);
+						conn.send(JSON.stringify({ id, ok: false, error: "unexpected MCP frame on v1" }));
+						return;
+					}
+					requestsOnV2.push(op);
+					if (takeover === "control retry") {
+						advertisedVersion = 1;
+						conn.send(JSON.stringify({ id, ok: false, error: "Daemon is restarting" }));
+						conn.end();
+					} else if (op === "call") {
+						conn.send(JSON.stringify({ id, ok: true, result: { result: { era: "modern" } } }));
+					} else if (op === "open") {
+						// The successor now owns the raw tunnel endpoint; the original
+						// control socket's earlier welcome is still v2.
+						advertisedVersion = 1;
+						conn.send(JSON.stringify({ id, ok: true, result: { unit: { id: "old-unit" }, lease: "old-lease" } }));
+					}
+				},
+				() => connections.delete(conn),
+			);
+		});
+		let toolsCalled = 0;
+		const remote = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (request.method !== "POST") return new Response(null, { status: 405 });
+				const { id, method } = (await request.json()) as { id?: number; method: string };
+				if (id === undefined) return new Response(null, { status: 202 });
+				if (method === "server/discover") {
+					return Response.json({
+						jsonrpc: "2.0",
+						id,
+						result: { resultType: "complete", supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } },
+					});
+				}
+				if (method === "tools/call") toolsCalled++;
+				return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "local" }] } });
+			},
+		});
+		let link: HostLink | undefined;
+		try {
+			const access = await mcpHostAccess();
+			expect(access.shared).toBe(true);
+			link = new HostLink({
+				name: "takeover",
+				instance: "takeover",
+				access,
+				roots: () => [],
+				idleMs: 0,
+				spec: { transport: "http", url: `http://127.0.0.1:${remote.port}/mcp`, headers: {}, timeoutMs: 1_000 },
+			});
+			await link.connect();
+			expect(await link.request("tools/call", { name: "fixture", arguments: {} })).toEqual({
+				content: [{ type: "text", text: "local" }],
+			});
+			expect(toolsCalled).toBe(1);
+			expect(requestsOnV1).toEqual([]);
+			expect(requestsOnV2).toEqual(takeover === "control retry" ? ["call"] : ["call", "open"]);
+		} finally {
+			await link?.close();
+			await broker.close();
+			for (const conn of connections) conn.destroy();
+			await remote.stop(true);
+		}
+	}, 5_000);
 
 	it.each(["v1 client and v2 daemon", "v2 client and v1 daemon"])(
 		"keeps OAuth discovery and step-up local for a %s",

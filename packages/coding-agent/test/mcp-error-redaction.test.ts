@@ -84,6 +84,19 @@ it.each([
 	expect(malformed.split(newline + newline)[1]).toBe("[redacted invalid MCP error JSON]");
 });
 
+it("keeps allowed params from each combined authentication challenge", () => {
+	const value = [
+		"HTTP/1.1 401 Unauthorized",
+		'WWW-Authenticate: Basic realm="fixture, Bearer scopes=not-a-separate-challenge", password="fixture-private", Bearer scope="tools.read", error="insufficient_scope", resource_metadata="https://fixture.test/metadata?token=fixture-private"',
+		"",
+		'{"status":401}',
+	].join("\r\n");
+	const text = redactMCPErrorText(value);
+	expect(text).toContain('Basic realm="fixture, Bearer scopes=not-a-separate-challenge", [redacted], Bearer scope="tools.read"');
+	expect(text).toContain('error="insufficient_scope", resource_metadata="https://fixture.test/metadata"');
+	expect(text).not.toContain("fixture-private");
+});
+
 it("retains a JSON diagnostic and its outcome when a quoted value contains escaped quotes", () => {
 	const body = JSON.stringify({
 		outcome: "unknown",

@@ -217,7 +217,7 @@ function redactHttpDiagnosticBlock(value: string, depth: number): string | undef
 		const [, name, input] = field;
 		const key = name.toLowerCase();
 		if (key === "www-authenticate") {
-			lines.push(`${name}: ${displayAuthChallenge(input)}`);
+			lines.push(`${name}: ${displayAuthChallenges(input)}`);
 		} else if (TRACE_KEYS.test(key.replace(/^x-/, ""))) {
 			const id = safeTraceId(input);
 			if (id) lines.push(`${name}: ${id}`);
@@ -232,8 +232,30 @@ function redactHttpDiagnosticBlock(value: string, depth: number): string | undef
 	return lines.join(newline) + newline + newline + redactDiagnosticJson(value.slice(boundary.index + boundary[0].length), depth);
 }
 
+function displayAuthChallenges(value: string): string {
+	// A comma outside a quoted string starts another challenge only if the
+	// next item is not an auth-param. Never scan past an unterminated quote.
+	const item = /(?:[^",]+|"(?:\\.|[^"\\])*")*/y;
+	const parameterStart = /[ \t]*[a-z][\w-]*[ \t]*=/iy;
+	const challenges: string[] = [];
+	let start = 0;
+	let position = 0;
+	for (;;) {
+		item.lastIndex = position;
+		const match = item.exec(value);
+		if (!match || value[item.lastIndex] !== ",") break;
+		position = item.lastIndex + 1;
+		parameterStart.lastIndex = position;
+		if (parameterStart.test(value)) continue;
+		challenges.push(displayAuthChallenge(value.slice(start, position - 1).trim()));
+		start = position;
+	}
+	challenges.push(displayAuthChallenge(value.slice(start).trim()));
+	return challenges.join(", ");
+}
+
 function displayAuthChallenge(value: string): string {
-	const scheme = /^(Bearer|Basic)\b/i.exec(value)?.[0];
+	const scheme = /^(Bearer|Basic)(?=[ \t]|$)/i.exec(value)?.[0];
 	if (!scheme) return "[redacted]";
 	const parameter = /[ \t,]+([a-z][\w-]*)[ \t]*=[ \t]*("(?:\\.|[^"\\])*"|[\w.~+:/-]+)/iy;
 	let position = scheme.length;

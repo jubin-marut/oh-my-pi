@@ -27,6 +27,7 @@ import {
 	type DaemonCompletionUnregisterOptions,
 	type DaemonEvent,
 	type DaemonHello,
+	type DaemonModuleRequirement,
 	type DaemonNotifyEvent,
 	type DaemonOp,
 	type DaemonResponse,
@@ -76,6 +77,9 @@ const DAEMON_SHUTTING_DOWN = "Daemon is shutting down";
 /** The daemon answered a request with an error. */
 export class DaemonRejectedError extends Error {}
 
+/** The active connection cannot accept this module's wire format. The request was not sent. */
+export class DaemonModuleProtocolMismatchError extends Error {}
+
 /** A request got no answer in time; the daemon may still be carrying it out. */
 export class DaemonTimeoutError extends Error {}
 
@@ -112,6 +116,14 @@ interface Link {
 	welcome: DaemonWelcome;
 	/** Resolves once the connection closed. */
 	closed: Promise<void>;
+}
+
+function requireModuleProtocol(welcome: DaemonWelcome, requirement: DaemonModuleRequirement | undefined): void {
+	if (requirement && welcome.caps?.[requirement.kind] !== requirement.version) {
+		throw new DaemonModuleProtocolMismatchError(
+			`Daemon ${requirement.kind} module protocol ${requirement.version} required; request not sent`,
+		);
+	}
 }
 
 interface LinkHandlers {
@@ -443,25 +455,35 @@ class DaemonConnection implements DaemonClient {
 		return this.#ensureConnected();
 	}
 
-	async request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+	async request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		requirement?: DaemonModuleRequirement,
+	): Promise<DaemonResult<O["op"]>> {
 		try {
-			return await this.#request(operation, signal);
+			return await this.#request(operation, signal, requirement);
 		} catch (error) {
 			// Another client's `upgrade` (or a shutdown) began: retry once against the successor.
 			if (!(error instanceof DaemonRejectedError) || error.message !== DAEMON_RESTARTING) throw error;
 			const link = this.#link;
 			if (link) await untilAborted(Promise.race([link.closed, Bun.sleep(START_TIMEOUT_MS)]), signal, operation.op);
-			return this.#request(operation, signal);
+			return this.#request(operation, signal, requirement);
 		}
 	}
 
-	async #request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+	async #request<O extends DaemonOp>(
+		operation: O,
+		signal?: AbortSignal,
+		requirement?: DaemonModuleRequirement,
+	): Promise<DaemonResult<O["op"]>> {
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The connection attempt is shared: an abort stops this request waiting for it, not the attempt.
 		await untilAborted(this.#ensureConnected(), signal, operation.op);
-		const conn = this.#link?.conn;
-		if (!conn || conn.closed) throw new Error("Daemon connection is unavailable");
+		const link = this.#link;
+		if (!link || link.conn.closed) throw new Error("Daemon connection is unavailable");
 		if (signal?.aborted) throw abortError(operation.op);
+		requireModuleProtocol(link.welcome, requirement);
+		const { conn } = link;
 		const id = crypto.randomUUID();
 		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
 		const timeoutMs = requestTimeoutMs(operation);
@@ -514,7 +536,12 @@ class DaemonConnection implements DaemonClient {
 		return result.result as T;
 	}
 
-	async attach(unit: UnitRef, channel?: string, signal?: AbortSignal): Promise<DaemonTunnel> {
+	async attach(
+		unit: UnitRef,
+		channel?: string,
+		signal?: AbortSignal,
+		requirement?: DaemonModuleRequirement,
+	): Promise<DaemonTunnel> {
 		if (this.#closed) throw new Error("Daemon client is closed");
 		// The control connection proves (or brings up) a daemon of the right build.
 		await untilAborted(this.#ensureConnected(), signal, "attach");
@@ -581,12 +608,13 @@ class DaemonConnection implements DaemonClient {
 				if (tunnel) tunnel.end(reason);
 				else settle(new Error(`Daemon attach connection closed${reason ? `: ${reason}` : ""}`));
 			},
-		}).then(
-			() => {
-				if (!settled) conn.send(JSON.stringify({ id, op: "attach", unit, channel }));
-			},
-			(error: unknown) => settle(toError(error)),
-		);
+		})
+			.then(({ welcome }) => {
+				if (settled) return;
+				requireModuleProtocol(welcome, requirement);
+				conn.send(JSON.stringify({ id, op: "attach", unit, channel }));
+			})
+			.catch((error: unknown) => settle(toError(error)));
 		return promise;
 	}
 
