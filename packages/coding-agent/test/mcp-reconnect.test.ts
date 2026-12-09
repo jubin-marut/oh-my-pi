@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
 import { buildServerSpec, callTool, connectToServer, listTools } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import {
 	createMCPJsonRpcError,
@@ -23,9 +25,11 @@ import {
 } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPImageContent } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
 import type { MCPServerConnection, MCPToolCallResult, MCPToolDefinition, MCPTransport } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "./helpers/fetch-mock";
+import { createTestRegistry, disposeTestSessions } from "./helpers/t-agent-session-7";
 import { FakeHost, metaOf, paramsOf, REMOTE_SPEC, settled, unauthorized } from "./mcp-host/link-fake-host";
 
 /** Create a minimal mock transport where `request` is controlled by the caller. */
@@ -712,11 +716,26 @@ describe("a remote tool call that fails before it is sent", () => {
 	const noCtx = {} as Parameters<MCPTool["execute"]>[3];
 	let cleanup: (() => Promise<void>) | undefined;
 
+	function dialogContext(declinableFormDialog: NonNullable<CustomToolContext["ui"]>["declinableFormDialog"]): CustomToolContext {
+		const { modelRegistry } = createTestRegistry();
+		return {
+			sessionManager: SessionManager.inMemory(),
+			modelRegistry,
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: noop,
+			hasUI: true,
+			ui: { ...createNoOpUIContext(() => false), declinableFormDialog },
+		};
+	}
+
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		await cleanup?.();
 		cleanup = undefined;
 		await disposeLocalMcpHost();
+		await disposeTestSessions();
 	});
 
 	it.each(["endpoint", "workspace", "OAuth token"] as const)("fences a detached HTTP invocation when the %s changes", async changed => {
@@ -813,7 +832,7 @@ describe("a remote tool call that fails before it is sent", () => {
 			});
 			connection.transport.onAuthError = refresh;
 			const dialog = vi.fn(async () => ({ data: {} }));
-			const ctx = { hasUI: true, ui: { declinableFormDialog: dialog } } as Parameters<MCPTool["execute"]>[3];
+			const ctx = dialogContext(dialog);
 			const result = await new MCPTool(connection, TOOL_DEF).execute("refresh-with-input", {}, noop, ctx);
 			expect(refresh).toHaveBeenCalledTimes(1);
 			if (changed === "same route") {
@@ -901,7 +920,7 @@ describe("a remote tool call that fails before it is sent", () => {
 			availability === "ready" ? connected : Promise.withResolvers<MCPServerConnection>().promise,
 		);
 		const dialog = vi.fn(async () => ({ data: {} }));
-		const ctx = { hasUI: true, ui: { declinableFormDialog: dialog } } as Parameters<MCPTool["execute"]>[3];
+		const ctx = dialogContext(dialog);
 		const result = await new MCPTool(connected, TOOL_DEF, reconnect).execute("input-rounds", {}, noop, ctx);
 		expect(refusals).toBe(1);
 		expect(result.content[0]).toMatchObject({
