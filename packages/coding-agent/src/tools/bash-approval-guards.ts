@@ -362,6 +362,8 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	const positional: string[] = [];
 	let options = true;
 	let forced = false;
+	let lease: string | undefined;
+	let atomic = false;
 	let deleting = false;
 	let semantic = true;
 	let unsupported = false;
@@ -371,16 +373,19 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 			continue;
 		}
 		if (options && arg.startsWith("-")) {
+			if (/^(?:--no-verify|--push-option(?:=|$)|-[^-]*o)/u.test(arg)) return "prompt";
 			if (/^--force-with-lease(?:=|$)/u.test(arg)) {
 				forced = true;
-				const lease = arg.split("=", 2)[1]?.split(":", 1)[0];
-				if (lease && !isFeaturePushRef(lease)) semantic = false;
+				if (lease !== undefined) return "prompt";
+				lease = arg === "--force-with-lease" ? "" : arg.slice("--force-with-lease=".length);
 			} else if (/^(?:--force|--force-if-includes|-[uqvf]*f[uqvf]*)$/u.test(arg)) {
 				forced = true;
 				semantic = false;
 			} else if (/^(?:--delete|-d)$/u.test(arg)) {
 				deleting = true;
-			} else if (!/^(?:-[uqv]+|--set-upstream|--quiet|--verbose|--porcelain|--dry-run|--atomic)$/u.test(arg)) {
+			} else if (arg === "--atomic") {
+				atomic = true;
+			} else if (!/^(?:-[uqv]+|--set-upstream|--quiet|--verbose|--porcelain|--dry-run)$/u.test(arg)) {
 				unsupported = true;
 				semantic = false;
 			}
@@ -400,7 +405,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		if (source === "HEAD") return currentBranch;
 		const name = source.replace(/^refs\/heads\//u, "");
 		if (!name || (source.startsWith("refs/") && !source.startsWith("refs/heads/"))) return undefined;
-		if (name === currentBranch) return name;
+		if (name === currentBranch && lease === undefined) return name;
 		return approvalGitOutput(
 			git,
 			[
@@ -421,10 +426,6 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		const pushRemote = branch === undefined ? undefined : config.get(`branch.${branch}.pushremote`);
 		return pushRemote === undefined || pushRemote === "origin";
 	};
-	const hasOriginUpstream = (branch: string | undefined, destination: string): boolean =>
-		branch !== undefined &&
-		config.get(`branch.${branch}.remote`) === "origin" &&
-		config.get(`branch.${branch}.merge`) === `refs/heads/${destination.replace(/^refs\/heads\//u, "")}`;
 	const provesRefspec = (source: string, destination: string, branch: string | undefined): boolean => {
 		if (!isFeaturePushRef(destination)) return false;
 		const target = destination.replace(/^refs\/heads\//u, "");
@@ -465,12 +466,33 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		) {
 			return "prompt";
 		}
-		if (forced && !hasOriginUpstream(currentBranch, destination)) return "prompt";
+		if (forced) return "prompt";
 		return semantic && provesRefspec(currentBranch, destination, currentBranch) ? "safe" : "plain-policy";
+	}
+	// Preserve the existing atomic commit-SHA update, which has its own destination proof.
+	const atomicCommitPush =
+		atomic &&
+		positional.length > 1 &&
+		positional.every(refspec => /^[0-9a-fA-F]{40,64}:refs\/heads\//u.test(refspec));
+	if (atomicCommitPush) {
+		const leaseRef = lease?.split(":", 1)[0];
+		if (leaseRef && !isFeaturePushRef(leaseRef)) semantic = false;
+	} else {
+		const source = positional[0]!;
+		// Git DWIMs even an explicit refs/heads/* destination against remote refs.
+		// Do not exempt source:destination spellings from approval.
+		if (positional.length !== 1 || source.includes(":")) return "prompt";
+		if (lease !== undefined) {
+			const match = /^([^:]+):[0-9a-f]{7,40}$/iu.exec(lease);
+			// Use the short lease name so the lease cannot match a DWIM alias such
+			// as refs/tags/refs/heads/<branch> of the implicit push destination.
+			if (remote !== "origin" || source.startsWith("refs/") || !isFeaturePushRef(source) || match?.[1] !== source) {
+				return "prompt";
+			}
+		}
 	}
 	let feature = false;
 	for (const refspec of positional) {
-		if (refspec.startsWith(":")) return "plain-policy";
 		const forceRef = refspec.startsWith("+");
 		if (forceRef) semantic = false;
 		const parts = (forceRef ? refspec.slice(1) : refspec).split(":");
@@ -479,16 +501,8 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		const source = parts[0]!;
 		const branch = sourceBranch(source);
 		if (!safeSourceBranch(branch)) return "prompt";
-		const implicit = parts.length === 1;
 		const destination = parts[1] ?? (source === "HEAD" ? currentBranch : source);
 		if (!destination || destination === "HEAD") return "prompt";
-		if (
-			(forced || forceRef) &&
-			!destination.startsWith("refs/heads/") &&
-			(!implicit || !hasOriginUpstream(branch, destination))
-		) {
-			return "prompt";
-		}
 		if (isProtectedPushRef(destination)) return "prompt";
 		if (!isFeaturePushRef(destination)) {
 			semantic = false;
