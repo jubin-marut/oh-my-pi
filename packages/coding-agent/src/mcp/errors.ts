@@ -237,26 +237,34 @@ function displayAuthChallenges(value: string): string {
 	// next item is not an auth-param. Never scan past an unterminated quote.
 	const item = /(?:[^",]+|"(?:\\.|[^"\\])*")*/y;
 	const parameterStart = /[ \t]*[!#$%&'*+.^_`|~\w-]+[ \t]*=/y;
+	// Empty HTTP list members can occur before, between or after challenges.
+	const separators = /[ \t,]*/y;
 	const challenges: string[] = [];
-	let start = 0;
-	let position = 0;
-	for (;;) {
+	separators.exec(value);
+	let start = separators.lastIndex;
+	let position = start;
+	while (position < value.length) {
 		item.lastIndex = position;
 		item.exec(value);
 		if (item.lastIndex === value.length) break;
 		if (value[item.lastIndex] !== ",") return "[redacted]";
-		position = item.lastIndex + 1;
+		const end = item.lastIndex;
+		separators.lastIndex = end + 1;
+		separators.exec(value);
+		position = separators.lastIndex;
 		parameterStart.lastIndex = position;
 		if (parameterStart.test(value)) continue;
-		const display = displayAuthChallenge(value.slice(start, position - 1).trim());
+		const display = displayAuthChallenge(value.slice(start, end).trim());
 		if (display === undefined) return "[redacted]";
 		challenges.push(display);
 		start = position;
 	}
-	const display = displayAuthChallenge(value.slice(start).trim());
-	if (display === undefined) return "[redacted]";
-	challenges.push(display);
-	return challenges.join(", ");
+	if (start < value.length) {
+		const display = displayAuthChallenge(value.slice(start).trim());
+		if (display === undefined) return "[redacted]";
+		challenges.push(display);
+	}
+	return challenges.length ? challenges.join(", ") : "[redacted]";
 }
 
 function displayAuthChallenge(value: string): string | undefined {
@@ -270,19 +278,28 @@ function displayAuthChallenge(value: string): string | undefined {
 	if (payload === "[redacted]" || /^[\w.~+/-]+=*$/.test(payload)) return known ? `${scheme} [redacted]` : "[redacted]";
 	const parameter = /[ \t,]+([!#$%&'*+.^_`|~\w-]+)[ \t]*=[ \t]*("(?:\\.|[^"\\])*"|[!#$%&'*+.^_`|~\w-]+)(?=[ \t]*(?:,|$))/y;
 	let position = scheme.length;
-	let withheld = false;
-	const fields: string[] = [];
+	let repeated = false;
+	const parameters = new Map<string, string | undefined>();
 	for (;;) {
 		parameter.lastIndex = position;
 		const match = parameter.exec(value);
 		if (!match) break;
 		position = parameter.lastIndex;
 		const name = match[1].toLowerCase();
-		if (!DISPLAY_AUTH_PARAM.test(name)) {
+		// RFC 9110 allows one occurrence of each case-insensitive auth-param name.
+		if (parameters.has(name)) repeated = true;
+		else parameters.set(name, known && DISPLAY_AUTH_PARAM.test(name) ? match[2] : undefined);
+	}
+	// Validate the entire challenge before rendering any of its values.
+	if (position !== value.length) return undefined;
+	if (repeated || !known) return "[redacted]";
+	const fields: string[] = [];
+	let withheld = false;
+	for (const [name, raw] of parameters) {
+		if (raw === undefined) {
 			withheld = true;
 			continue;
 		}
-		const raw = match[2];
 		let text = raw.startsWith('"') ? raw.slice(1, -1).replace(/\\(.)/g, "$1") : raw;
 		if (name === "resource_metadata") {
 			const url = URL.parse(text);
@@ -295,10 +312,6 @@ function displayAuthChallenge(value: string): string | undefined {
 		}
 		fields.push(`${name}=${JSON.stringify(redactPlainMCPErrorText(text))}`);
 	}
-	// Don't retain even a seemingly safe prefix if the rest of the challenge
-	// was malformed: a stray quote could turn credential bytes into a value.
-	if (position !== value.length) return undefined;
-	if (!known) return "[redacted]";
 	if (withheld) fields.push("[redacted]");
 	return fields.length ? `${scheme} ${fields.join(", ")}` : scheme;
 }

@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import { formatMCPToolFailure, MCPTransportError, redactMCPErrorText } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	decodeHostError,
 	encodeHostError,
@@ -378,6 +378,61 @@ describe("modern Streamable HTTP binding", () => {
 			message: "HTTP 401: [redacted invalid MCP error JSON]",
 			httpAuth: { wwwAuthenticate: challenge },
 		});
+	});
+
+	it.each(
+		["LF", "CRLF"].flatMap(framing => [
+			{
+				framing,
+				scenario: "duplicate case-folded names",
+				challenge: 'Digest realm="fixture-hidden-one", ReAlM="fixture-hidden-two", Bearer realm="fixture-kept"',
+				expected: '[redacted], Bearer realm="fixture-kept"',
+			},
+			{
+				framing,
+				scenario: "empty list elements",
+				challenge: ', , Basic realm="fixture-kept", , Bearer scope="orders.read", , error="insufficient_scope", , ',
+				expected: 'Basic realm="fixture-kept", Bearer scope="orders.read", error="insufficient_scope"',
+			},
+		]),
+	)("redacts $framing diagnostic challenges with $scenario across the display paths", async ({
+		framing,
+		challenge,
+		expected,
+	}) => {
+		const newline = framing === "LF" ? "\n" : "\r\n";
+		const block = ["HTTP/1.1 401 Unauthorized", `WWW-Authenticate: ${challenge}`, "", '{"status":401}'].join(newline);
+		const diagnostic = new MCPTransportError({
+			transport: "http", stage: "receive", failure: "http_status", message: block, retryable: false, code: 401,
+		});
+		const { url } = serve(({ body }) => {
+			if (body.method === "server/discover") {
+				return json(body.id, { supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } });
+			}
+			return new Response(block, { status: 401 });
+		});
+		const spec = httpSpec(url);
+		const store = McpStore.memory();
+		store.setEra(mcpPublicIdentity(spec), "modern");
+		const host = new LocalMcpHost({ store, upstreams: mcpUpstreams });
+		const link = hostLink(host, spec);
+		try {
+			await link.connect();
+			const received = await rejectionOf(link.request("tools/call", { name: "fixture", arguments: {} }));
+			expect(received).toMatchObject({ failure: "http_status", code: 401 });
+			if (!(received instanceof MCPTransportError)) throw received;
+			for (const display of [
+				redactMCPErrorText(block),
+				formatMCPToolFailure(diagnostic, "fixture", "checkpoint"),
+				received.message,
+			]) {
+				expect(display).toContain(`WWW-Authenticate: ${expected}${newline}${newline}{"status":401}`);
+				expect(display).not.toContain("fixture-hidden-");
+			}
+		} finally {
+			await link.close();
+			await host.dispose();
+		}
 	});
 
 	it.each(["plain text", "JSON-RPC"] as const)("preserves HTTP 429 challenges through HostLink for %s", async shape => {
