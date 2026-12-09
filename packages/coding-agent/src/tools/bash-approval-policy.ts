@@ -112,6 +112,7 @@ const SHELL_INTERPRETER_COMMANDS = new Set([...POSIX_SHELLS, "busybox", "env", "
 export const NON_POSIX_CONTROL_RE = /[\n\r;&|<>`$()]/u;
 const ZSH_SHELL_RE = /(?:^|[\\/])zsh(?:\.exe)?$/i;
 const PYTHON_BIN_RE = /^python\d*(?:\.\d+)*$/u;
+const PYTHON_PROFILE_BIN_RE = /(?:^|[-_])python\d*(?:\.\d+)*$/iu;
 const GENERIC_REINTERPRET_FLAG_RE = /^(?:-[^-]*[ce]|--(?:command|eval)(?:=|$))/u;
 // A reinterpret flag inside a quoted payload (`make SHELL='sh -c "a;b"'`).
 const EMBEDDED_REINTERPRET_FLAG_RE = /\s(?:-[^-\s]*[ce]|--(?:command|eval))(?:[=\s]|$)/u;
@@ -373,6 +374,12 @@ function scanShortCluster(
 	return rejects ? "reject" : "ok";
 }
 
+type ArgumentUncertainty = Pick<ApprovalSimpleCommand, "unknownWordIndices" | "globWordIndices">;
+
+function isUncertainArgument(uncertain: ArgumentUncertainty | undefined, index: number): boolean {
+	return uncertain?.unknownWordIndices.includes(index) === true || uncertain?.globWordIndices.includes(index) === true;
+}
+
 // getopt_long-style parsers (GNU tar/sort/env, git) accept unambiguous long-option
 // prefixes (`--to-com`), so exec flags match by prefix.
 function scanOptionFlags(
@@ -380,8 +387,10 @@ function scanOptionFlags(
 	startIndex: number,
 	spec: ExecFlagSpec,
 	globIndices?: ReadonlySet<number>,
+	uncertain?: ArgumentUncertainty,
 ): boolean {
 	for (let i = startIndex; i < argv.length; i++) {
+		if (isUncertainArgument(uncertain, i)) return true;
 		const arg = argv[i]!;
 		if (arg === "--") break;
 		if (globIndices?.has(i) && canGlobExpandToOption(arg)) return true;
@@ -544,6 +553,168 @@ function hasGitReinterpretableArg(
 	return false;
 }
 
+// uv's global options are accepted both before and after `run`. Only skip
+// options whose arity is known; unsupported flags (including alternate
+// dispatch modes such as --module) cannot certify an executable position.
+const UV_GLOBAL_ARITY: Readonly<Partial<Record<string, 0 | 1>>> = {
+	"--quiet": 0,
+	"--verbose": 0,
+	"--no-cache": 0,
+	"--managed-python": 0,
+	"--no-managed-python": 0,
+	"--no-python-downloads": 0,
+	"--system-certs": 0,
+	"--offline": 0,
+	"--no-progress": 0,
+	"--no-config": 0,
+	"--cache-dir": 1,
+	"--color": 1,
+	"--allow-insecure-host": 1,
+	"--directory": 1,
+	"--project": 1,
+	"--config-file": 1,
+};
+const UV_RUN_ARITY: Readonly<Partial<Record<string, 0 | 1>>> = {
+	"--all-extras": 0,
+	"--no-dev": 0,
+	"--only-dev": 0,
+	"--no-default-groups": 0,
+	"--all-groups": 0,
+	"--no-editable": 0,
+	"--exact": 0,
+	"--no-env-file": 0,
+	"--isolated": 0,
+	"--active": 0,
+	"--no-sync": 0,
+	"--locked": 0,
+	"--frozen": 0,
+	"--all-packages": 0,
+	"--no-project": 0,
+	"--no-index": 0,
+	"--upgrade": 0,
+	"--no-sources": 0,
+	"--reinstall": 0,
+	"--compile-bytecode": 0,
+	"--no-build-isolation": 0,
+	"--no-build": 0,
+	"--no-binary": 0,
+	"--require-build-hashes": 0,
+	"--refresh": 0,
+	"--extra": 1,
+	"--no-extra": 1,
+	"--group": 1,
+	"--no-group": 1,
+	"--only-group": 1,
+	"--no-editable-package": 1,
+	"--env-file": 1,
+	"--with": 1,
+	"--with-editable": 1,
+	"--with-requirements": 1,
+	"--package": 1,
+	"--python-platform": 1,
+	"--index": 1,
+	"--default-index": 1,
+	"--index-url": 1,
+	"--extra-index-url": 1,
+	"--find-links": 1,
+	"--index-strategy": 1,
+	"--keyring-provider": 1,
+	"--upgrade-package": 1,
+	"--upgrade-group": 1,
+	"--resolution": 1,
+	"--prerelease": 1,
+	"--prerelease-package": 1,
+	"--fork-strategy": 1,
+	"--exclude-newer": 1,
+	"--exclude-newer-package": 1,
+	"--no-sources-package": 1,
+	"--reinstall-package": 1,
+	"--link-mode": 1,
+	"--config-setting": 1,
+	"--config-settings-package": 1,
+	"--no-build-isolation-package": 1,
+	"--no-build-package": 1,
+	"--no-binary-package": 1,
+	"--refresh-package": 1,
+	"--python": 1,
+};
+
+/** First positional word after a known uv option prefix. */
+function uvOptionsEnd(
+	argv: readonly string[],
+	start: number,
+	run: boolean,
+	uncertain?: ArgumentUncertainty,
+): number | "unproven" {
+	for (let i = start; i < argv.length; i++) {
+		if (isUncertainArgument(uncertain, i)) return "unproven";
+		const arg = argv[i]!;
+		if (!arg.startsWith("-") || arg === "-") return i;
+		if (arg === "--") return run ? i + 1 : argv.length;
+
+		let consumesNext = false;
+		if (arg.startsWith("--")) {
+			if (arg === "--help" || (!run && arg === "--version")) return argv.length;
+			const equals = arg.indexOf("=");
+			const option = equals < 0 ? arg : arg.slice(0, equals);
+			const arity = UV_GLOBAL_ARITY[option] ?? (run ? UV_RUN_ARITY[option] : undefined);
+			if (arity === undefined || (arity === 0 && equals >= 0)) return "unproven";
+			consumesNext = arity === 1 && equals < 0;
+		} else {
+			for (let j = 1; j < arg.length; j++) {
+				const flag = arg[j]!;
+				if (flag === "h" || (!run && flag === "V")) return argv.length;
+				if ("nqv".includes(flag) || (run && flag === "U")) continue;
+				if (!run || !"wifPCp".includes(flag)) return "unproven";
+				consumesNext = j === arg.length - 1;
+				break; // Any attached text is this flag's value, not another option.
+			}
+		}
+		if (consumesNext) {
+			const value = argv[++i];
+			if (value === undefined || (value.startsWith("-") && value !== "-") || isUncertainArgument(uncertain, i)) {
+				return "unproven";
+			}
+		}
+	}
+	return argv.length;
+}
+
+function uvRunOperand(argv: readonly string[], offset: number, uncertain?: ArgumentUncertainty): number | "unproven" | undefined {
+	const subcommand = uvOptionsEnd(argv, offset + 1, false, uncertain);
+	if (subcommand === "unproven") return subcommand;
+	if (argv[subcommand] !== "run") return undefined;
+	const operand = uvOptionsEnd(argv, subcommand + 1, true, uncertain);
+	if (operand === "unproven" || isUncertainArgument(uncertain, operand)) return "unproven";
+	return operand < argv.length ? operand : undefined;
+}
+
+/** Whether an executable spelling is a Python interpreter or a named profile wrapper. */
+export function isPythonApprovalExecutable(executable: string): boolean {
+	return PYTHON_PROFILE_BIN_RE.test(commandBasename(executable));
+}
+
+/** Identify direct inline Python or a uv dispatch whose interpreter cannot be certified. */
+export function classifyInlinePythonExecution(
+	argv: readonly string[],
+	offset = 0,
+	uncertain?: ArgumentUncertainty,
+): "direct" | "delegated" | undefined {
+	const program = commandBasename(argv[offset] ?? "");
+	if (PYTHON_PROFILE_BIN_RE.test(program) && scanOptionFlags(argv, offset + 1, EXEC_FLAG_SPECS.python!, undefined, uncertain)) {
+		return "direct";
+	}
+	if (program.toLowerCase() !== "uv") return undefined;
+	// uv chooses its interpreter (possibly from the project), so pinning
+	// uv's executable cannot certify which Python will execute the code.
+	const operand = uvRunOperand(argv, offset, uncertain);
+	if (operand === "unproven") return "delegated";
+	return operand !== undefined && isPythonApprovalExecutable(argv[operand]!) &&
+		scanOptionFlags(argv, operand + 1, EXEC_FLAG_SPECS.python!, undefined, uncertain)
+		? "delegated"
+		: undefined;
+}
+
 /** Returns `true` when `argv` passes code-execution or argument-reinterpretation flags to a launcher or command. */
 export function hasReinterpretableExecutionArg(argv: readonly string[], globWordIndices?: readonly number[]): boolean {
 	const globSet = globWordIndices && globWordIndices.length > 0 ? new Set(globWordIndices) : undefined;
@@ -618,6 +789,7 @@ export function hasReinterpretableExecutionArg(argv: readonly string[], globWord
 			: name;
 	const spec = Object.hasOwn(EXEC_FLAG_SPECS, specKey) ? EXEC_FLAG_SPECS[specKey] : undefined;
 	if (spec) return scanOptionFlags(argv, offset + 1, spec, globSet);
+	if (classifyInlinePythonExecution(argv, offset)) return true;
 	// Fail-closed floor for unlisted wrappers (e.g. `docker exec c sh -c`, `uv run bash -c`, `npx -c`, `su -c`).
 	// Their `--` separates the wrapper's options from the wrapped command (`uv run -- bash -c`), so keep scanning.
 	for (let i = offset + 1; i < argv.length; i++) {

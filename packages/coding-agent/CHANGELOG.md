@@ -16,6 +16,7 @@
 - Approved `git worktree add` commands no longer ask again just because Bash routes them through omp to create a copy-on-write checkout.
 - Bash commands require approval before piping into a stage that cannot be proven safe; trusted read-only filters still work without an extra prompt.
 - In auto-approve mode, Bash no longer adds an extra prompt after `cd` when embedded `timeout` or `env` launches a trusted executable with literal arguments and no rule requires approval.
+- Inline Python in Bash uses the same approval mode alone or in a longer script, and prompts if its Python executable cannot be pinned to a trusted path.
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.
 - Proven-safe Git feature pushes no longer prompt just because tests or repository scripts run first in the same worktree.
 - Proven-safe Git feature pushes no longer prompt just for combining stdout and stderr or discarding stderr, including after a leading `cd <worktree> &&`.
