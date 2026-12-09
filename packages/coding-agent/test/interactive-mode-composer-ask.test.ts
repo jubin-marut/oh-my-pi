@@ -100,7 +100,7 @@ describe("composer under a waiting ask", () => {
 	});
 
 	// An extension command or `agent_end` handler opens it with no turn to interrupt and no signal.
-	it("cancels an ask opened with no turn running on the composer's Esc (#21272)", async () => {
+	it("refocuses a standalone ask on composer Escape and cancels it with Alt+X", async () => {
 		const form = h.mode.getToolUIContext()?.formDialog?.(FORM);
 		if (!form) throw new Error("the interactive mode offers no form dialog");
 		let settled = false;
@@ -117,8 +117,11 @@ describe("composer under a waiting ask", () => {
 		expect(h.mode.shell.focused()).toBe(h.mode.composer.field);
 		expect(settled).toBe(false);
 
-		// The composer's Esc, with no turn to interrupt, cancels the ask.
 		h.term.press("escape");
+		await h.term.settle();
+		expect(h.mode.shell.focused()?.props().role).toBe("omp.ask.card");
+		expect(settled).toBe(false);
+		h.term.press("alt+x");
 		await h.term.settle();
 		expect(settled).toBe(true);
 		expect(await result).toBeUndefined();

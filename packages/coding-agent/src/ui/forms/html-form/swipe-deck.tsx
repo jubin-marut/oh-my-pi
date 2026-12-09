@@ -10,7 +10,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { cardTitle } from "../../../tools/html-form/data";
-import { actionKeyId, confirmKbd } from "../../keys/hints";
+import { actionKeyId, kbdOf } from "../../keys/hints";
 import { ActionButton } from "../../overlays/panels/common";
 import "../../styles/forms";
 import type { SwipeDeckLook } from "../../styles/forms/swipe-deck";
@@ -129,13 +129,11 @@ function Deck(props: {
 		if (index + 1 < model.cards.length) children.push(card(index + 1, "omp.swipe.next", `k${index + 1}`));
 		children.push(card(index, "omp.swipe.card", `k${index}`));
 	} else {
-		const send = keyTitle(actionKeyId("tui.select.confirm", "enter"));
 		children.push(
 			<col key="done" role="omp.swipe.done" gap="sm" align="center">
 				<text role="omp.swipe.done.title" text="That's every card" />
 				<text role="omp.swipe.done.tally" spans={tallySpans(model)} />
 				<col role="omp.swipe.done.keys" align="center">
-					<text role="omp.ask.text" spans={[{ s: "muted", t: `${send} sends your answers` }]} />
 					<text role="omp.ask.text" spans={[{ s: "muted", t: "↺ changes the last one" }]} />
 				</col>
 			</col>,
@@ -161,7 +159,9 @@ function pipSpans(model: SwipeDeckModel): TspSpan[] {
 
 /** The round buttons under the stack (Tern centres them): undo, no, skip, yes. */
 function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
+	const confirm = actionKeyId("tui.select.confirm", "");
 	const { model } = props;
+	const undoSelected = model.actionSelected() === "undo";
 	const index = model.current();
 	const top = model.cards[index];
 	const done = top === undefined ? "Every card is decided" : undefined;
@@ -171,7 +171,9 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 				id="undo"
 				label="↺"
 				tone="warning"
-				title={`Undo  ${keyTitle("backspace")}`}
+				title={undoSelected ? (confirm ? `Undo  ${keyTitle(confirm)}` : "Undo") : `Undo  ${keyTitle("backspace")}`}
+				mark={undoSelected ? "pick" : undefined}
+				keys={undoSelected && confirm ? kbdOf(confirm) : undefined}
 				disabled={index === 0 ? "Nothing to undo yet" : undefined}
 			/>
 			<ActionButton
@@ -199,6 +201,9 @@ function Actions(props: {
 	readonly discardOnTimeout?: boolean;
 }): JSXNode {
 	const finished = props.model.finished();
+	const action = props.model.actionSelected();
+	const confirm = actionKeyId("tui.select.confirm", "");
+	const submitKey = finished && !action ? confirm : "";
 	return (
 		<row key="actions" role="omp.actions" align="center" gap="sm">
 			{props.remaining !== undefined ? (
@@ -209,15 +214,18 @@ function Actions(props: {
 				/>
 			) : null}
 			<spacer grow={1} />
-			<ActionButton id="cancel" label="Cancel" title="Cancel" />
+			<ActionButton
+				id="cancel"
+				label="Cancel"
+				keys={action === "cancel" && confirm ? kbdOf(confirm) : undefined}
+				mark={action === "cancel" ? "pick" : undefined}
+			/>
 			<ActionButton
 				id="submit"
 				label="Submit"
-				tone={finished ? "accent" : undefined}
-				title={
-					finished ? `Submit  ${keyTitle(actionKeyId("tui.select.confirm", "enter"))}` : "Submit the cards so far"
-				}
-				keys={finished ? confirmKbd() : undefined}
+				tone={finished && !action ? "accent" : undefined}
+				title={submitKey ? `Submit  ${keyTitle(submitKey)}` : finished ? "Submit" : "Submit the cards so far"}
+				keys={submitKey ? kbdOf(submitKey) : undefined}
 			/>
 		</row>
 	);

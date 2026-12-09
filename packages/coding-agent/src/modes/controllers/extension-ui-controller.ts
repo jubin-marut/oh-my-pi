@@ -52,7 +52,6 @@ import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "..
 import {
 	cardQuestion,
 	choiceValue,
-	defaultFormData,
 	fieldError,
 	fieldQuestions,
 	type HtmlFormData,
@@ -79,7 +78,7 @@ import {
 } from "../../ui/forms/html-form";
 import { htmlFormKeyHints } from "../../ui/styles/forms/html-form";
 import { swipeDeckKeyHints } from "../../ui/styles/forms/swipe-deck";
-import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
+import { actionKey, formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
 import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/approval-dialog";
 import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
 import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
@@ -122,7 +121,7 @@ const ASK_SKIP_NOTICE = "Sending your message skips these questions";
 /** The local ask shown above the composer (`#mountAsk`). */
 interface MountedAsk {
 	readonly node: UiNode;
-	/** Settles the ask unanswered, as its Cancel does (the composer's Esc with no turn to interrupt). */
+	/** Settles the ask unanswered, as its Cancel button does. */
 	cancel(): void;
 	/** The view draws whether it holds the keys (the HTML form's faint state). */
 	setFocused?(focused: boolean): void;
@@ -175,23 +174,6 @@ function askClock(timeout: number | undefined): () => number {
 		onCleanup(() => clearInterval(ticker));
 	}
 	return now;
-}
-
-/** What a form held beyond its defaults (changed values, saved notes); undefined when nothing was given. */
-function givenFormAnswers(
-	form: HtmlForm,
-	current: HtmlFormData,
-	notes: OptionNote[],
-): ExtensionFormDialogResult | undefined {
-	const defaults = defaultFormData(form);
-	const data: HtmlFormData = {};
-	let changed = notes.length > 0;
-	for (const name in current) {
-		if (Bun.deepEquals(current[name], defaults[name])) continue;
-		data[name] = current[name]!;
-		changed = true;
-	}
-	return changed ? withNotes(data, notes) : undefined;
 }
 
 /** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
@@ -375,7 +357,7 @@ export class ExtensionUiController {
 		const contextActions: ExtensionContextActions = {
 			getModel: () => session.model,
 			isIdle: () => !session.isStreaming,
-			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
+			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL, source: "extension" }),
 			hasPendingMessages: () => session.queuedMessageCount > 0,
 			shutdown: () => this.ctx.requestShutdown(),
 			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
@@ -850,8 +832,7 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * Cancels the ask waiting above the composer, as its Cancel does; false when none waits. The
-	 * composer's Esc calls it when no turn runs whose interrupt would cancel the ask (#21272).
+	 * Cancels the ask waiting above the composer, as its Cancel button does; false when none waits.
 	 */
 	cancelAsk(): boolean {
 		const ask = this.#ask.peek();
@@ -905,12 +886,29 @@ export class ExtensionUiController {
 		const slot = this.ctx.shell.dock.slot("ask");
 		let node: UiNode | undefined;
 		slot.set(() => (node = singleNode(view())));
-		const ask: MountedAsk = { node: node!, cancel, setFocused, keyHints };
+		const ask: MountedAsk = {
+			node: node!,
+			cancel,
+			setFocused,
+			keyHints: () => {
+				const shortcut = actionKey("app.ask.cancel", this.ctx.keybindings);
+				const keys = keyHints?.();
+				return shortcut ? `${shortcut} cancel${keys ? ` · ${keys}` : ""}` : keys ?? "";
+			},
+		};
 		this.#ask.set(ask);
+		const stopCancelKey = this.ctx.interceptInput(event => {
+			if (event.type !== "key" || !this.ctx.keybindings.matches(event.key, "app.ask.cancel")) return false;
+			const focused = this.ctx.shell.focused();
+			if (!focused || (focused !== ask.node && !within(focused, ask.node))) return false;
+			if (event.key.kind === "press") cancel();
+			return true;
+		});
 		this.ctx.statusLine.setAwaitingAnswer(true);
 		if (this.ctx.composer.text().trim()) setFocused?.(false);
 		else this.focusAsk();
 		return () => {
+			stopCancelKey();
 			if (this.#ask.peek() === ask) this.#ask.set(undefined);
 			slot.clear();
 			this.ctx.statusLine.setAwaitingAnswer(this.#ask.peek() !== undefined);
@@ -1016,11 +1014,6 @@ export class ExtensionUiController {
 					: undefined;
 			return () => {
 				stopNotePaste?.();
-				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
-				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), model.notes());
-					if (given) dialogOptions.onAbandon?.(given);
-				}
 				unmount();
 			};
 		});
@@ -1068,14 +1061,7 @@ export class ExtensionUiController {
 				focused => model.focused.set(focused),
 				() => swipeDeckKeyHints(model),
 			);
-			return () => {
-				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
-				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.data(), []);
-					if (given) dialogOptions.onAbandon?.(given);
-				}
-				unmount();
-			};
+			return unmount;
 		});
 	}
 

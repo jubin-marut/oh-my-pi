@@ -513,6 +513,8 @@ export class Agent {
 
 	streamFn: StreamFn;
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
+	/** Called once before an active run's abort signal is raised. */
+	onAbort?: (source?: string) => void;
 	/** Prepare actual queue deliveries after dequeue gates; commit runs only while ownership remains valid. */
 	prepareQueuedMessages?: PrepareQueuedMessages;
 	/**
@@ -1731,9 +1733,11 @@ export class Agent {
 	 * tools that can move their work into a background job do so instead of being
 	 * killed; they observe it before the abort.
 	 */
-	abort(reason?: unknown, options?: { detachTools?: boolean }) {
+	abort(reason?: unknown, options?: { detachTools?: boolean; source?: string }) {
+		const controller = this.#abortController;
+		if (controller && !controller.signal.aborted) this.onAbort?.(options?.source);
 		if (options?.detachTools) this.#detachController?.abort();
-		this.#abortController?.abort(reason);
+		controller?.abort(reason);
 	}
 
 	waitForIdle(): Promise<void> {

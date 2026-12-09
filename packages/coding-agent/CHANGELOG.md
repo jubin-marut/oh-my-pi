@@ -25,6 +25,7 @@
 - Bash can approve cleanup of registered, unlocked review worktrees and deletion of numeric local PR refs with `--no-deref`. Forced removal still prompts for local changes, untracked or ignored files, or a Git operation in progress.
 - Bash no longer blocks quoted arguments or heredoc text just because they mention a critical command.
 - Space mutes or unmutes `/live` again after an approval or another prompt closes.
+- Composer Esc returns to an open `ask` without stopping the turn. Every ask has a keyboard-selectable Cancel action, independent of the Alt+X shortcut.
 
 ## [19.4.2] - 2026-12-03
 

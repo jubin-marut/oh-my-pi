@@ -199,15 +199,13 @@ describe("ExtensionUiController form dialog", () => {
 		expect(h.askSlot()).toBe(false);
 	});
 
-	it("tears the form down when the signal aborts and reports what was answered", async () => {
+	it("tears the form down without submitting when the signal aborts", async () => {
 		const h = makeHarness();
 		const abort = new AbortController();
-		const onAbandon = vi.fn();
-		const pending = h.controller.showFormDialog(formHtml, { signal: abort.signal, onAbandon });
+		const pending = h.controller.showFormDialog(formHtml, { signal: abort.signal });
 		h.press("down", "space");
 		abort.abort();
 		expect(await pending).toBeUndefined();
-		expect(onAbandon).toHaveBeenCalledWith({ data: { db: "postgres" } });
 		expect(h.askSlot()).toBe(false);
 		expect(h.composerFocused()).toBe(true);
 	});

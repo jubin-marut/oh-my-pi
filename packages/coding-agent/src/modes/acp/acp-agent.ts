@@ -1577,7 +1577,7 @@ export class AcpAgent implements Agent {
 		// AgentSession.abort() there can reset or interrupt a replacement
 		// prompt that started after the first cleanup.
 		if (promptTurn && (!promptTurn.settled || promptTurn.cleanup)) {
-			const cleanup = this.#beginCancelCleanup(record, promptTurn);
+			const cleanup = this.#beginCancelCleanup(record, promptTurn, USER_INTERRUPT_LABEL, "acp-client");
 			try {
 				await cleanup;
 			} catch (error: unknown) {
@@ -1603,7 +1603,10 @@ export class AcpAgent implements Agent {
 			this.#cancelCleanupTimeoutMs,
 		);
 		try {
-			await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeoutGate.promise]);
+			await Promise.race([
+				record.session.abort({ reason: USER_INTERRUPT_LABEL, source: "acp-client" }),
+				timeoutGate.promise,
+			]);
 		} catch (error: unknown) {
 			logger.warn("ACP cancel cleanup timed out; closing session", {
 				acpSessionId: record.protocolSessionId,
@@ -1623,6 +1626,7 @@ export class AcpAgent implements Agent {
 		record: ManagedSessionRecord,
 		promptTurn: PromptTurnState,
 		reason: string = USER_INTERRUPT_LABEL,
+		source = "acp-lifecycle",
 	): Promise<void> {
 		if (promptTurn.cleanup) {
 			return promptTurn.cleanup;
@@ -1630,7 +1634,7 @@ export class AcpAgent implements Agent {
 		promptTurn.cancelRequested = true;
 		promptTurn.abortController.abort();
 		promptTurn.unsubscribe?.();
-		const cleanup = this.#runCancelCleanup(record, promptTurn, reason);
+		const cleanup = this.#runCancelCleanup(record, promptTurn, reason, source);
 		promptTurn.cleanup = cleanup;
 		this.#finishPrompt(record, {
 			stopReason: "cancelled",
@@ -1639,7 +1643,12 @@ export class AcpAgent implements Agent {
 		return cleanup;
 	}
 
-	async #runCancelCleanup(record: ManagedSessionRecord, promptTurn: PromptTurnState, reason: string): Promise<void> {
+	async #runCancelCleanup(
+		record: ManagedSessionRecord,
+		promptTurn: PromptTurnState,
+		reason: string,
+		source: string,
+	): Promise<void> {
 		let timer: NodeJS.Timeout | undefined;
 		const timeout = new Promise<never>((_, reject) => {
 			timer = setTimeout(
@@ -1648,7 +1657,7 @@ export class AcpAgent implements Agent {
 			);
 		});
 		try {
-			await Promise.race([record.session.abort({ reason }), timeout]);
+			await Promise.race([record.session.abort({ reason, source }), timeout]);
 		} finally {
 			if (timer) clearTimeout(timer);
 			// Order matters: clear `cleanup` before evicting the slot so the slot-eviction
@@ -3343,7 +3352,7 @@ export class AcpAgent implements Agent {
 				getModel: () => record.session.model,
 				isIdle: () => !record.session.isStreaming,
 				abort: () => {
-					void record.session.abort({ reason: USER_INTERRUPT_LABEL });
+					void record.session.abort({ reason: USER_INTERRUPT_LABEL, source: "extension" });
 				},
 				hasPendingMessages: () => record.session.queuedMessageCount > 0,
 				shutdown: () => {},

@@ -6,7 +6,7 @@
 import { expect, test, vi } from "bun:test";
 import { nativeShell } from "../../helpers/native-shell";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
-import { batch, createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
+import { batch, createRoot, resolveChildren, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { styledSpans } from "@oh-my-pi/pi-tui/text/styled-spans";
 import { sliceCells } from "@oh-my-pi/pi-tui/text/width";
@@ -15,6 +15,7 @@ import { CORPUS_NOW } from "@oh-my-pi/pi-tui/testing/corpus";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
 import { formMedia, HtmlFormDialog, HtmlFormModel } from "../../../src/ui/forms/html-form";
+import { singleNode } from "../../../src/ui/extensions/render-output";
 import "../../../src/ui/styles/panels/ask-dialog";
 import { figureWorkSettled } from "../../../src/ui/transcript/figures";
 import { corpusSuite, type Driver, type Mounted, settle } from "../setup/harness";
@@ -181,6 +182,26 @@ test("native form checkboxes and option-note menus reach the submitted answers",
 	expect(onSubmit).toHaveBeenCalledWith({ parts: ["leg"] }, [
 		expect.objectContaining({ name: "parts", value: "leg", text: "repair" }),
 	]);
+});
+
+test("native solo text form shows Enter only on Cancel once it is selected", async () => {
+	await using ui = await nativeShell();
+	const onSubmit = vi.fn();
+	const onCancel = vi.fn();
+	const model = new HtmlFormModel(parseHtmlForm('<form><input name="answer" aria-label="Answer"></form>'), {
+		onSubmit,
+		onCancel,
+	});
+	let card: UiNode | undefined;
+	ui.shell.dock.slot("ask").set(() => (card = singleNode(HtmlFormDialog({ model }))));
+	ui.shell.focus(card!);
+	expect(ui.node("button", "submit").p.keys).toEqual(["enter"]);
+	ui.type("\t\x1b[C");
+	expect(ui.node("button", "cancel").p.keys).toEqual(["enter"]);
+	expect(ui.node("button", "submit").p.keys).toBeUndefined();
+	ui.type("\r");
+	expect(onCancel).toHaveBeenCalledTimes(1);
+	expect(onSubmit).not.toHaveBeenCalled();
 });
 
 test.each<[string, string, number, string[]]>([

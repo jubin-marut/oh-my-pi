@@ -8,7 +8,7 @@ import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { createInputContext, type InputContextOptions, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
-const INTERRUPT = { reason: USER_INTERRUPT_LABEL };
+const INTERRUPT = { reason: USER_INTERRUPT_LABEL, source: "composer-escape" };
 
 /** A context with key and submit handlers installed and an `onInputCallback`; `esc()` interrupts. */
 function setup(options: InputContextOptions = {}) {
@@ -328,9 +328,11 @@ describe("InputController escape behavior", () => {
 	});
 
 	it("returns a focused subagent view to main on Esc without aborting it or its maintenance (#2819)", () => {
-		const t = setup({ ctx: { focusedAgentId: "Worker" }, session: { isCompacting: true, isRetrying: true } });
+		const focusAsk = vi.fn(() => true);
+		const t = setup({ ctx: { focusedAgentId: "Worker", focusAsk }, session: { isCompacting: true, isRetrying: true } });
 		t.esc();
 		expect(t.ctx.unfocusSession).toHaveBeenCalledTimes(1);
+		expect(focusAsk).not.toHaveBeenCalled();
 		for (const abort of ["abort", "abortCompaction", "abortRetry"] as const)
 			expect(t.session[abort]).not.toHaveBeenCalled();
 	});

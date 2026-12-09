@@ -4210,7 +4210,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			isIdle: () => !session.isStreaming,
 			hasQueuedMessages: () => session.queuedMessageCount > 0,
 			abort: () => {
-				session.abort({ reason: USER_INTERRUPT_LABEL });
+				session.abort({ reason: USER_INTERRUPT_LABEL, source: "tool" });
 			},
 			settings,
 			localProtocolOptions,

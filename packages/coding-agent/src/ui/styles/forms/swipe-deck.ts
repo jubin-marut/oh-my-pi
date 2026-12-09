@@ -76,11 +76,17 @@ const GLYPH: Record<Verdict, string> = { yes: "♥", no: "✕", skip: "↑" };
 
 /** The keys deciding the top card (sending once every card is decided) and undoing the last verdict. */
 function deckKeys(model: SwipeDeckModel): string[] {
+	const down = actionKey("tui.select.down") || formatKeyHint("down");
+	const confirm = actionKey("tui.select.confirm");
+	const action = model.actionSelected();
+	if (action === "cancel") return [confirm ? `${confirm} Cancel` : "Cancel selected"];
+	if (action === "undo") return [confirm ? `${confirm} Undo` : "Undo selected", `${down} to Cancel`];
 	const top = model.cards[model.current()];
 	const keys = top
 		? [`${formatKeyHint("left")} ${top.no}`, `${formatKeyHint("right")} ${top.yes}`, `${formatKeyHint("up")} skip`]
-		: [`${formatKeyHint("enter")} send`];
+		: confirm ? [`${confirm} send`] : [];
 	if (model.current() > 0) keys.push(`${formatKeyHint("backspace")} undo`);
+	keys.push(`${down} for Undo and Cancel`);
 	return keys;
 }
 
@@ -291,7 +297,7 @@ function deckRows(
 	const face = (at: number): Face => {
 		const card = model.cards[at];
 		if (card) return cardFace(card, at, width, height, layout);
-		const keys = [`${formatKeyHint("enter")} send`, `${formatKeyHint("backspace")} undo`];
+		const keys = model.actionSelected() === undefined ? [`${formatKeyHint("backspace")} undo`] : [];
 		return doneFace(model, { width, height }, keys, palette);
 	};
 	const blank: Face = { width, height, cells: [] };

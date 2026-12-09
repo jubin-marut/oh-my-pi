@@ -181,6 +181,8 @@ interface PromptImagePaste {
 	finish(): void;
 }
 
+type InterruptSource = "composer-escape" | "interrupt-binding" | "stop-action";
+
 const SHELL_PROMPT_COMMAND_RE =
 	/^(?:\.{0,2}\/|~\/|cd(?:\s|$)|sudo(?:\s|$)|git(?:\s|$)|bun(?:\s|$)|npm(?:\s|$)|pnpm(?:\s|$)|yarn(?:\s|$)|node(?:\s|$)|python\d*(?:\s|$)|cargo(?:\s|$)|go(?:\s|$)|make(?:\s|$)|docker(?:\s|$)|kubectl(?:\s|$))/;
 const SHELL_PROMPT_OPERATOR_RE = /(?:^|\s)(?:&&|\|\||\||2>&1|[<>]{1,2})(?:\s|$)/;
@@ -366,8 +368,8 @@ export class InputController {
 		};
 	}
 
-	#abortStreamingTurn(): void {
-		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+	#abortStreamingTurn(source: InterruptSource): void {
+		void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, source });
 	}
 
 	/** Paste `text` read from the clipboard into the composer: one big enough to collapse goes through the large-paste flow. */
@@ -712,7 +714,9 @@ export class InputController {
 		// Visual mode; only then is Esc the interrupt.
 		if (km.matches(key, "app.interrupt") && !this.ctx.composer.completing() && !this.#vimHoldsEscape()) {
 			// A draft addressed to an agent drops its address first; the next Esc interrupts.
-			if (!this.ctx.composer.clearAddress()) this.handleInterrupt();
+			if (!this.ctx.composer.clearAddress()) {
+				this.handleInterrupt(key.id === "escape" ? "composer-escape" : "interrupt-binding");
+			}
 			return true;
 		}
 		if (km.matches(key, "app.clear")) {
@@ -796,7 +800,7 @@ export class InputController {
 	/** Editor actions outside the status bar. */
 	#onComposerAction(act: string): boolean {
 		if (act === "interrupt") {
-			this.handleInterrupt();
+			this.handleInterrupt("stop-action");
 			return true;
 		}
 		// The viewing header: an ancestor crumb, or back to main.
@@ -959,8 +963,8 @@ export class InputController {
 		}
 	}
 
-	/** The interrupt (Esc in the composer, the working row's stop control): cancels side panels, maintenance, the loop, the turn; twice on an empty draft, the rewind. */
-	handleInterrupt(): void {
+	/** Interrupt from the composer key or the working row's explicit stop control. */
+	handleInterrupt(source: InterruptSource = "composer-escape"): void {
 		// `/mcp test` advertises Esc until each owner's post-settlement grace expires.
 		// Cancel every overlapping test before any main-turn or side-channel action.
 		if (this.ctx.mcpTestEscapeHandlers.size > 0) {
@@ -1005,6 +1009,10 @@ export class InputController {
 			return;
 		}
 
+		// The form's Esc gave its keys to the composer. Give them back rather than treating
+		// another Esc as consent to discard the form and stop the turn.
+		if (source === "composer-escape" && !this.ctx.focusedAgentId && this.ctx.focusAsk()) return;
+
 		if (!this.ctx.focusedAgentId) {
 			const viewSession = this.ctx.viewSession;
 			let aborted = false;
@@ -1033,7 +1041,7 @@ export class InputController {
 			// fires. Loop stays enabled (paused) — the next manual prompt
 			// resumes with a new body.
 			if (this.ctx.session.isStreaming) {
-				this.#abortStreamingTurn();
+				this.#abortStreamingTurn(source);
 			}
 			this.ctx.pauseLoop();
 			this.ctx.cancelPendingSubmission();
@@ -1070,7 +1078,7 @@ export class InputController {
 		// before the loader's abort.
 		const awaitingAsyncWork = this.ctx.eventController.isAwaitingAsyncWork();
 		if (this.ctx.working === "turn" && !awaitingAsyncWork) {
-			this.restoreQueuedMessagesToEditor({ abort: true });
+			this.restoreQueuedMessagesToEditor({ interrupt: source });
 		} else if (this.ctx.session.isBashRunning) {
 			this.ctx.session.abortBash();
 		} else if (this.ctx.isBashMode) {
@@ -1092,9 +1100,9 @@ export class InputController {
 			// land in context for the next prompt instead of starting a turn.
 			void this.ctx.eventController.stopAwaitingAsyncWork();
 		} else if (this.ctx.session.isStreaming) {
-			this.#abortStreamingTurn();
+			this.#abortStreamingTurn(source);
 		} else if (this.ctx.cancelAsk()) {
-			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
+			// An explicit stop can also dismiss an extension's standalone ask.
 			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.composer.text().trim()) {
 			// Esc must not destroy an in-progress draft.
@@ -1444,6 +1452,7 @@ export class InputController {
 				if (this.ctx.session.hasInterruptibleInput) {
 					const aborting = this.ctx.session.abort({
 						reason: USER_INTERRUPT_LABEL,
+						source: "empty-submit",
 						deliverQueuedMessages: true,
 						detachTools: true,
 					});
@@ -2631,12 +2640,15 @@ export class InputController {
 		}
 	}
 
-	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+	restoreQueuedMessagesToEditor(options?: {
+		interrupt?: InterruptSource;
+		currentText?: string;
+	}): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
 		// On Esc (abort) the abort below records queued extension/agent messages in the
 		// transcript without a turn, so the post-abort drain can't auto-resume on them;
 		// plain Alt+Up dequeue leaves them queued for the continuing stream.
-		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.abort });
+		const { steering, followUp } = this.ctx.session.clearQueue({ forInterrupt: options?.interrupt !== undefined });
 		// Messages typed while compacting live in `compactionQueuedMessages`, not the
 		// agent queue `clearQueue()` drains — but the pending bar shows the same
 		// "Alt+Up to edit" hint for them (ui-helpers `updatePendingMessagesDisplay`).
@@ -2654,8 +2666,12 @@ export class InputController {
 			...compactionQueued.filter(e => e.mode === "followUp"),
 		];
 		const restored = this.#restoreEntriesToEditor(allQueued, { currentText: options?.currentText });
-		if (options?.abort) {
-			void this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, detachTools: allQueued.length > 0 });
+		if (options?.interrupt) {
+			void this.ctx.session.abort({
+				reason: USER_INTERRUPT_LABEL,
+				source: options.interrupt,
+				detachTools: allQueued.length > 0,
+			});
 		}
 		return restored;
 	}

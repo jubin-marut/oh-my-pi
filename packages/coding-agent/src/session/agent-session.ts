@@ -2497,6 +2497,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
+		this.agent.onAbort = source => this.#logTurnAbort(source ?? "agent");
 		this.scopedModelsFromSettings = config.scopedModelsFromSettings ?? false;
 		this.tokenRate = new TokenRateMeter(text => this.agent.tokenizer.countTokens(text));
 		this.#reseedTokenRate();
@@ -7774,7 +7775,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// stopping it: label it as interrupted so `omp --restore` goes on with it.
 		const abortReason = cutsTurnOff(options.reason) ? INTERRUPTED_TURN_ERROR : undefined;
 		const postPromptDrain = this.#cancelPostPromptTasks(abortReason);
-		this.agent.abort(abortReason);
+		const exitReason = options.reason;
+		const signal =
+			exitReason === postmortem.Reason.SIGINT ||
+			exitReason === postmortem.Reason.SIGTERM ||
+			exitReason === postmortem.Reason.SIGHUP;
+		this.agent.abort(abortReason, { source: signal ? "signal" : "dispose" });
 		try {
 			await withTimeout(
 				postPromptDrain,
@@ -13621,6 +13627,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	#logTurnAbort(source: string): void {
+		const { pendingToolCalls, messages } = this.agent.state;
+		const askPending =
+			pendingToolCalls.size > 0 &&
+			messages.findLast(
+				message =>
+					message.role === "assistant" &&
+					message.content.some(
+						block => block.type === "toolCall" && block.name === "ask" && pendingToolCalls.has(block.id),
+					),
+			) !== undefined;
+		logger.info("Turn abort requested", { sessionId: this.sessionId, source, askPending });
+	}
+
 	/**
 	 * Abort current operation and wait for agent to become idle.
 	 *
@@ -13632,6 +13652,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;
+		/** Origin for diagnostics, separate from the operator-facing abort reason. */
+		source?: string;
 		/** Force queued user follow-ups into the continuation after a user interrupt. */
 		deliverQueuedMessages?: boolean;
 		/**
@@ -13649,6 +13671,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// every later background completion for the rest of the session. A paused run counts:
 		// stopping it ends the wait, so the jobs it awaited fold their results into context.
 		const pausedRun = this.#runActive && !this.isStreaming;
+		const source = options?.source ?? "session";
+		if (pausedRun || (this.isStreaming && !this.agent.state.isStreaming)) this.#logTurnAbort(source);
 		if (userInterrupt && (this.isStreaming || this.agent.hasQueuedMessages() || pausedRun)) {
 			this.#advisors.autoResumeSuppressed = true;
 			// The post-turn unwind (`isStreaming` without a live loop) already settled its turn.
@@ -13697,7 +13721,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.abortEval();
 			const computerControlRevocation = revokeComputerControlForOwner(this.#eval.getKernelOwnerId());
 			const postPromptDrain = this.#cancelPostPromptTasks(options?.reason);
-			this.agent.abort(options?.reason, { detachTools: options?.detachTools });
+			this.agent.abort(options?.reason, { detachTools: options?.detachTools, source });
 			await Promise.all([postPromptDrain, computerControlRevocation]);
 			await this.agent.waitForIdle();
 			this.#persistToolResultsEndedWhileDisconnected();
