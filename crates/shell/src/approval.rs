@@ -51,6 +51,9 @@ pub struct ApprovalSimpleCommand {
 pub struct ApprovalAndClause {
 	pub text:                   String,
 	pub simple:                 Option<ApprovalSimpleCommand>,
+	/// A single simple command with non-stateful redirects. Argument expansion
+	/// is deliberately not a restriction on this structural view.
+	pub redirected_simple:      Option<ApprovalSimpleCommand>,
 	/// True when the clause's stages could not be proven free of shell-state
 	/// mutations.
 	pub syntactically_stateful: bool,
@@ -612,6 +615,7 @@ fn analyze_and_clause(
 			return ApprovalAndClause {
 				text,
 				simple,
+				redirected_simple: None,
 				syntactically_stateful: false,
 				stage_commands,
 				restriction_segments,
@@ -627,6 +631,7 @@ fn analyze_and_clause(
 		return ApprovalAndClause {
 			text,
 			simple,
+			redirected_simple: None,
 			syntactically_stateful: stage_commands.is_empty(),
 			stage_commands,
 			restriction_segments,
@@ -634,6 +639,7 @@ fn analyze_and_clause(
 	}
 
 	let mut stage_commands = Vec::new();
+	let mut redirected_simple = None;
 	if !pipeline.bang() && pipeline.time().is_none() {
 		for stage in pipeline.stages() {
 			let CommandKind::Simple(s) = stage.kind() else {
@@ -655,7 +661,18 @@ fn analyze_and_clause(
 						RedirTarget::HereDoc(_) => false,
 					}
 			});
-			if !parsed.expansion_free || !redirs_safe {
+			if !redirs_safe {
+				stage_commands.clear();
+				break;
+			}
+			if single_stage.is_some() && !stage.redirs().is_empty() {
+				if parsed.expansion_free {
+					stage_commands.push(parsed.argv.clone());
+				}
+				redirected_simple = Some(parsed);
+				break;
+			}
+			if !parsed.expansion_free {
 				stage_commands.clear();
 				break;
 			}
@@ -666,6 +683,7 @@ fn analyze_and_clause(
 	ApprovalAndClause {
 		text,
 		simple,
+		redirected_simple,
 		syntactically_stateful: stage_commands.is_empty(),
 		stage_commands,
 		restriction_segments,
@@ -1553,6 +1571,21 @@ mod tests {
 		assert!(chain[0].simple.is_none());
 		assert!(!chain[0].syntactically_stateful);
 		assert_eq!(chain[0].stage_commands, [vec!["echo", "hi"]]);
+
+		let redir_braces = analyze_approval("ls -d /x/{a,b} 2>/dev/null && git status", ApprovalDialect::Bash);
+		let chain = redir_braces.and_chain.expect("chain");
+		let ls = chain[0].redirected_simple.as_ref().expect("redirected simple command");
+		assert_eq!(ls.argv, ["ls", "-d", "/x/{a,b}"]);
+		assert_eq!(ls.unknown_word_indices, [2]);
+		assert!(chain[0].stage_commands.is_empty());
+
+		for command in [
+			"ls -d /x/{a,b} 2>\"$output\" && git status",
+			"ls -d /x/{a,b} {output}>/dev/null && git status",
+		] {
+			let analysis = analyze_approval(command, ApprovalDialect::Bash);
+			assert!(analysis.and_chain.expect("chain")[0].redirected_simple.is_none(), "{command}");
+		}
 	}
 
 	#[test]

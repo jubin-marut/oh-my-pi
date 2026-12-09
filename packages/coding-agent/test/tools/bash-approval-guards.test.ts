@@ -702,6 +702,36 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("prompt");
 		});
 	});
+	it("keeps expansions local to the command unless they can change shell state", async () => {
+		await withGitRepo(async repo => {
+			const bash = createBashTool({
+				"bash.allowCompoundCommands": true,
+				"bash.patterns": [
+					{ match: "git -* push *", approval: "prompt" },
+					{ match: "git push *", approval: "prompt" },
+				],
+			}, { cwd: repo });
+			const remove = `git -C ${repo} push origin --delete omp/a omp/b`;
+			const push = `git -C ${repo} push origin feature/topic`;
+			const andChain = `ls -d /x/{a,b} 2>/dev/null && ${remove}`;
+			const units = extractCommandUnits(andChain, analyzeBashApproval(andChain), {
+				directory: repo, uncertain: false, sawSymlink: false,
+			}).units;
+			expect(units[0]).toMatchObject({ argv: ["ls", "-d", "/x/{a,b}"], unknown: [2] });
+			for (const [command, policy] of [
+				[`ls -d /x/{a,b} 2>/dev/null; ${remove}`, "allow"],
+				[andChain, "allow"],
+				[`ls *; ${push}`, "allow"],
+				[`ls "$X" 2>/dev/null; ${push}`, "allow"],
+				["cd /x/{a,b}; git push origin feature/topic", "prompt"],
+				['export X={a,b}; git -C "$X" push origin feature/topic', "prompt"],
+				[`ls "\${X:=/tmp}" 2>/dev/null; ${push}`, "prompt"],
+				[`ls -d /x/{a,b} {FD}>/dev/null; ${push}`, "prompt"],
+			] as const) {
+				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe(policy);
+			}
+		});
+	});
 	it("tracks cd <worktree> across multiline commit + push commands in rawSegments", async () => {
 		await withGitRepo(async cwd => {
 			const bash = createBashTool(

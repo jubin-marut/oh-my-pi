@@ -242,6 +242,8 @@ impl From<CoreApprovalSimpleCommand> for ApprovalSimpleCommand {
 pub struct ApprovalAndClause {
 	pub text:                   String,
 	pub simple:                 Option<ApprovalSimpleCommand>,
+	/// A single safely redirected simple command, with operand uncertainty retained.
+	pub redirected_simple:      Option<ApprovalSimpleCommand>,
 	pub syntactically_stateful: bool,
 	pub stage_commands:         Vec<Vec<String>>,
 	pub restriction_segments:   Vec<String>,
@@ -252,6 +254,7 @@ impl From<CoreApprovalAndClause> for ApprovalAndClause {
 		Self {
 			text:                   v.text,
 			simple:                 v.simple.map(Into::into),
+			redirected_simple:      v.redirected_simple.map(Into::into),
 			syntactically_stateful: v.syntactically_stateful,
 			stage_commands:         v.stage_commands,
 			restriction_segments:   v.restriction_segments,
