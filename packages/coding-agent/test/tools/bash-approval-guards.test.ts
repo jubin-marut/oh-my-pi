@@ -926,29 +926,51 @@ describe("v19.4.1 semantic bash approval guards", () => {
 	});
 	it.each(["yolo", "always-ask"] as const)("checks every destination in an atomic commit-SHA push in %s", async mode => {
 		await withGitRepo(async (cwd, git) => {
-			const sha = git(["rev-parse", "HEAD"]).trim();
-			const bash = createBashTool(
+			const sha = git(["rev-parse", "HEAD"]);
+			const leased = `${sha}:refs/heads/agents/topic`;
+			const backup = `${sha}:refs/heads/memory/backup-${sha.slice(0, 8)}`;
+			git(["update-ref", "refs/remotes/origin/agents/topic", sha]);
+			git(["update-ref", "refs/remotes/origin/agents/unrelated", sha]);
+			git(["update-ref", "refs/remotes/origin/heads/agents/topic", sha]);
+			const broadPrompt = createBashTool(
 				{ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] },
 				{ cwd },
 			);
-			expect(
-				(await resolveApproval(
-					bash,
-					{
-						command: `git -C ${cwd} push --force-with-lease=refs/heads/agents/topic:${sha} --atomic origin ${sha}:refs/heads/memory/backup-${sha.slice(0, 8)} ${sha}:refs/heads/agents/topic`,
-					},
-					mode,
-				)).policy,
-			).toBe("allow");
-			expect(
-				(await resolveApproval(
-					bash,
-					{
-						command: `git -C ${cwd} push --force-with-lease=refs/heads/agents/topic:${sha} --atomic origin ${sha}:refs/heads/agents/topic ${sha}:refs/heads/main`,
-					},
-					mode,
-				)).policy,
-			).toBe("prompt");
+			const safe = `git -C ${cwd} push --atomic --force-with-lease=agents/topic:${sha} origin ${backup} ${leased}`;
+			expect((await resolveApproval(broadPrompt, { command: safe }, mode)).policy).toBe("allow");
+			const unconfigured = createBashTool({}, { cwd });
+			for (const args of [
+				`--force-with-lease=agents/topic:${"f".repeat(40)} origin ${leased} ${backup}`,
+				`--force-with-lease=agents/unrelated:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/main:${sha} origin ${leased} ${sha}:refs/heads/main`,
+				`--force-with-lease=agents/topic:${sha} origin ${leased} ${sha}:refs/heads/main`,
+				`--force-with-lease=refs/heads/agents/topic:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=heads/agents/topic:${sha} origin ${leased} ${sha}:refs/heads/heads/agents/topic`,
+			]) {
+				const command = `git push --atomic ${args}`;
+				expect((await resolveApproval(unconfigured, { command }, mode)).policy, command).toBe("prompt");
+			}
+		});
+	});
+	it("an atomic lease does not force-update its unleased backup branch", async () => {
+		await withGitRepo(async (repo, git) => {
+			const leased = "refs/heads/agents/topic";
+			const backup = "refs/heads/memory/backup";
+			const remote = path.join(repo, "remote.git");
+			const old = git(["rev-parse", "HEAD"]);
+			git(["commit", "--allow-empty", "--no-gpg-sign", "-m", "advance"]);
+			const next = git(["rev-parse", "HEAD"]);
+			git(["clone", "--bare", repo, remote]);
+			git(["remote", "set-url", "origin", remote]);
+			git([`--git-dir=${remote}`, "update-ref", leased, next]);
+			git([`--git-dir=${remote}`, "update-ref", backup, next]);
+			const result = Bun.spawnSync([
+				"git", "-C", repo, "push", "--dry-run", "--porcelain", "--atomic",
+				`--force-with-lease=agents/topic:${next}`, "origin", `${old}:${leased}`, `${old}:${backup}`,
+			]);
+			expect(result.exitCode).toBe(1);
+			expect(result.stdout.toString()).toContain(`\n!\t${old}:${backup}\t[rejected] (non-fast-forward)`);
 		});
 	});
 	it("allows proven feature push chained with non-git commands under broad git push * rules, while still prompting protected pushes", async () => {

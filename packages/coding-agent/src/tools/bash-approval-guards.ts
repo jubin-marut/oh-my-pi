@@ -428,12 +428,12 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		const target = destination.replace(/^refs\/heads\//u, "");
 		const name = source === "HEAD" ? "HEAD" : source.replace(/^refs\/heads\//u, "");
 		if (source === "HEAD" || (/^[0-9a-f]{40,64}$/iu.test(source) && destination.startsWith("refs/heads/"))) {
-			if (
-				approvalGitOutput(git, ["rev-parse", "--verify", "--end-of-options", `${source}^{commit}`], true) ===
-				undefined
-			) {
-				return false;
-			}
+			const object = approvalGitOutput(
+				git,
+				["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${source}^{commit}`],
+				true,
+			);
+			if (object === undefined || (branch === undefined && object !== source.toLowerCase())) return false;
 		} else if (branch === undefined) return false;
 		if (!approvalGitRefAbsent(git, `refs/tags/${name}`)) return false;
 		if (target !== name && !approvalGitRefAbsent(git, `refs/tags/${target}`)) return false;
@@ -465,19 +465,68 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		if (forced) return "prompt";
 		return semantic && provesRefspec(currentBranch, destination, currentBranch) ? "safe" : "plain-policy";
 	}
-	// Preserve the existing atomic commit-SHA update, which has its own destination proof.
+	const pin = lease === undefined ? undefined : /^([^:]+):([0-9a-fA-F]{7,40})$/u.exec(lease);
+	const leaseBranch = pin?.[1];
+	const expectation = pin?.[2];
+	if (lease !== undefined && (remote !== "origin" || !leaseBranch || !expectation || !isFeaturePushRef(leaseBranch))) {
+		return "prompt";
+	}
+	const provesOriginLease = (branch: string, target: string, sha: string): boolean => {
+		// Read the fetch mapping, not branch.*.pushRemote or @{push}: the
+		// command explicitly selected origin.
+		const tracking = `refs/remotes/origin/${branch}`;
+		const fetch = approvalGitOutput(git, ["config", "--null", "--get-all", "remote.origin.fetch"], true);
+		const mapping = fetch?.replace(/^\+/u, "");
+		if (mapping !== "refs/heads/*:refs/remotes/origin/*\0" && mapping !== `${target}:${tracking}\0`) return false;
+		const tracked = approvalGitOutput(git, ["show-ref", "--verify", "--hash", tracking], true);
+		if (!tracked || !tracked.startsWith(sha.toLowerCase())) return false;
+		const expected = approvalGitOutput(
+			git,
+			["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${sha}^{commit}`],
+			true,
+		);
+		return expected === tracked;
+	};
 	const atomicCommitPush =
 		atomic &&
 		positional.length > 1 &&
-		positional.every(refspec => /^[0-9a-fA-F]{40,64}:refs\/heads\//u.test(refspec));
+		positional.every(refspec => /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}):refs\/heads\//u.test(refspec));
 	if (atomicCommitPush) {
-		const leaseRef = lease?.split(":", 1)[0];
-		if (leaseRef && !isFeaturePushRef(leaseRef)) return "plain-policy";
+		if (!semantic) return "prompt";
+		const targets = new Set<string>();
+		const leasedTarget = leaseBranch === undefined ? undefined : `refs/heads/${leaseBranch}`;
+		// Git uses the same refname lookup patterns for the lease and each
+		// remote destination. A short lease must bind only its intended member,
+		// including when Git finds a remote alias in place of that member.
+		const refLookupNames = (name: string) =>
+			[name, `refs/${name}`, `refs/tags/${name}`, `refs/heads/${name}`, `refs/remotes/${name}`, `refs/remotes/${name}/HEAD`];
+		const leaseNames = leaseBranch === undefined ? undefined : new Set(refLookupNames(leaseBranch));
 		for (const refspec of positional) {
 			const [source, target, extra] = refspec.split(":");
-			if (extra !== undefined || !provesRefspec(source!, target!, undefined)) return "prompt";
+			if (
+				source === undefined ||
+				target === undefined ||
+				extra !== undefined ||
+				targets.has(target) ||
+				!provesRefspec(source, target, undefined)
+			) {
+				return "prompt";
+			}
+			if (
+				leaseNames &&
+				refLookupNames(target).some(name => leaseNames.has(name) && (target !== leasedTarget || name !== target))
+			) {
+				return "prompt";
+			}
+			targets.add(target);
 		}
-		return semantic ? "safe" : "plain-policy";
+		if (
+			leasedTarget !== undefined &&
+			(!targets.has(leasedTarget) || !provesOriginLease(leaseBranch!, leasedTarget, expectation!))
+		) {
+			return "prompt";
+		}
+		return "safe";
 	}
 	if (positional.length !== 1 || !semantic) return "prompt";
 	const [source, explicitTarget, extra] = positional[0]!.split(":");
@@ -497,23 +546,8 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		return "prompt";
 	}
 	if (!provesRefspec(source, target, branch)) return "prompt";
-	if (lease === undefined) return "safe";
-	const match = /^([^:]+):([0-9a-fA-F]{7,40})$/u.exec(lease);
-	if (remote !== "origin" || match?.[1] !== branch) return "prompt";
-	// Read the fetch mapping, not branch.*.pushRemote or @{push}: the command
-	// explicitly selected origin. Only trust an unambiguous mapping to its tracking ref.
-	const tracking = `refs/remotes/origin/${branch}`;
-	const fetch = approvalGitOutput(git, ["config", "--null", "--get-all", "remote.origin.fetch"], true);
-	const mapping = fetch?.replace(/^\+/u, "");
-	if (mapping !== "refs/heads/*:refs/remotes/origin/*\0" && mapping !== `${target}:${tracking}\0`) return "prompt";
-	const tracked = approvalGitOutput(git, ["show-ref", "--verify", "--hash", tracking], true);
-	if (!tracked || !tracked.startsWith(match[2]!.toLowerCase())) return "prompt";
-	const expected = approvalGitOutput(
-		git,
-		["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${match[2]}^{commit}`],
-		true,
-	);
-	return expected === tracked ? "safe" : "prompt";
+	if (leaseBranch === undefined) return "safe";
+	return leaseBranch === branch && provesOriginLease(branch, target, expectation!) ? "safe" : "prompt";
 }
 
 function isGitConfigRead(args: readonly string[]): boolean {
