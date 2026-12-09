@@ -10,13 +10,14 @@
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { McpLeaseIdentity, McpLeaseSnapshot } from "../daemon/protocol";
-import { createMCPJsonRpcError, MCPTransportError, type MCPTransportKind } from "./errors";
+import { createMCPJsonRpcError, MCPTransportError, type MCPTransportKind, mcpToolTimeoutMessage } from "./errors";
 import { mcpHostAccess } from "./host/access";
 import {
 	decodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
 	matchesMcpLease,
+	MCP_DURABLE_STATUS_METHOD,
 	MCP_OWN_TOOL_LEASE_CHANGED,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
@@ -52,6 +53,21 @@ const UpstreamStatus = type({
 	links: "number",
 	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
 });
+
+const DurableStatus = type({
+	adapter_state: "'rpc_inflight' | 'disconnected' | 'held' | 'unheld'",
+	connection_state: "'rpc_inflight' | 'connected' | 'disconnected'",
+	role_hold: "'unknown' | 'held' | 'unheld'",
+	listener_state: "'active' | 'dropped' | 'inactive'",
+	rpc_inflight: "object | null",
+	observed_at: "number | string",
+	link_generation: "number",
+	[OmpMeta.childPid]: "number",
+});
+
+type DurableLinkStatus =
+	| { kind: "reported"; generation: number | undefined; label: string | undefined }
+	| { kind: "quarantined"; generation: number };
 
 /** Construction parameters of a {@link HostLink}. */
 export interface HostLinkOptions {
@@ -92,10 +108,12 @@ export class McpUpstreamChangedError extends Error {
 }
 
 interface PendingRequest {
+	method: string;
 	upstream?: McpUpstreamIdentity;
 	resolve(value: unknown): void;
 	reject(error: Error): void;
 	onProgress?: MCPRequestOptions["onProgress"];
+	onStateChanged?: () => void;
 	/** The host acknowledged this `subscriptions/listen`: it is a stream now and has no deadline. */
 	acknowledged?: () => void;
 }
@@ -184,6 +202,7 @@ export class HostLink implements MCPTransport {
 	 */
 	#recovering: number | undefined;
 	#status: McpUpstreamStatus | undefined;
+	#durableStatus: DurableLinkStatus | undefined;
 	#lastId = 0;
 	#everAttached = false;
 	#closed = false;
@@ -227,6 +246,22 @@ export class HostLink implements MCPTransport {
 		return this.#retaking !== undefined;
 	}
 
+	/** Live transport state; an attached transport does not attest to an application lease. */
+	get connectionState(): string {
+		if (!this.#attached) return this.#retaking ? "detached, reconnecting" : "detached";
+		if (
+			this.#durableStatus?.kind === "quarantined" ||
+			(this.#durableStatus?.kind === "reported" && this.#durableStatus.label === undefined)
+		) {
+			for (const pending of this.#pending.values()) {
+				if (pending.method === "tools/call") return "RPC in flight, durable status unverified";
+			}
+			return "durable status unverified";
+		}
+		if (this.#status?.state !== "running") return this.#status?.state ?? "attached";
+		return this.#durableStatus?.label || "running";
+	}
+
 	/** The server this link currently reaches. */
 	get spec(): McpServerSpec {
 		return this.#spec;
@@ -262,19 +297,26 @@ export class HostLink implements MCPTransport {
 		if (!attached) return { ok: false, refused: "detached" };
 		if (this.#spec.transport !== "stdio") return { ok: false, refused: "not-ready" };
 
-		const lease = await attached.host.ownLease?.(true);
+		const startedAt = Date.now();
+		const method = "tools/call";
+		const params = { name: toolName, arguments: args };
+		const deadline = resolveMCPRequestDeadline(this.#timeout, method, params);
+		const timeoutError = (limitMs: number) => this.#timeoutError(limitMs, toolName);
+		const lease = await this.#awaitShared(attached.host.ownLease?.(true), signal, deadline.timeoutMs, startedAt, timeoutError);
 		const preflight = check();
 		if (preflight) return { ok: false, refused: preflight };
 		if (this.#attached !== attached) return { ok: false, refused: "lease-changed" };
 		if (!lease) return { ok: false, refused: "not-ready" };
 		if (!matchesMcpLease(lease, expect)) return { ok: false, refused: "lease-changed" };
 
-		const method = "tools/call";
-		const params = { name: toolName, arguments: args };
-		const deadline = resolveMCPRequestDeadline(this.#timeout, method, params);
+		const remaining = deadline.maxTotalMs - (Date.now() - startedAt);
+		if (remaining <= 0) throw timeoutError(deadline.maxTotalMs);
 		let reply: { result: MCPToolCallResult } | { error: unknown };
 		try {
-			const result = await this.#exchange<MCPToolCallResult>(method, params, { signal }, deadline, undefined, {
+			const result = await this.#exchange<MCPToolCallResult>(method, params, { signal }, {
+				timeoutMs: Math.min(deadline.timeoutMs, remaining),
+				maxTotalMs: remaining,
+			}, undefined, {
 				attached,
 				expect,
 				check,
@@ -290,7 +332,9 @@ export class HostLink implements MCPTransport {
 		}
 
 		if (signal?.aborted) return { ok: false, refused: "cancelled" };
-		const leaseAfter = this.#attached === attached ? await attached.host.ownLease?.(true) : undefined;
+		const leaseAfter = this.#attached === attached
+			? await this.#awaitShared(attached.host.ownLease?.(true), signal, deadline.maxTotalMs, startedAt, timeoutError)
+			: undefined;
 		if (signal?.aborted) return { ok: false, refused: "cancelled" };
 		if (this.#attached !== attached || !leaseAfter || !matchesMcpLease(leaseAfter, expect)) {
 			return { ok: false, refused: "lease-changed" };
@@ -323,6 +367,9 @@ export class HostLink implements MCPTransport {
 		options?: MCPRequestOptions,
 	): Promise<T> {
 		const deadline = resolveMCPRequestDeadline(this.#timeout, method, params);
+		const startedAt = Date.now();
+		const toolName = method === "tools/call" && typeof params?.name === "string" ? params.name : undefined;
+		const timeoutError = (limitMs: number) => this.#timeoutError(limitMs, toolName);
 		const ran = { generation: this.#generation };
 		try {
 			return await this.#exchange<T>(method, params, options, deadline, ran);
@@ -332,10 +379,18 @@ export class HostLink implements MCPTransport {
 				this.#refreshAuth(ran.generation),
 				options?.signal,
 				deadline.timeoutMs,
-				Date.now(),
+				startedAt,
+				timeoutError,
 			);
 			if (!refreshed) throw error;
-			return await this.#exchange<T>(method, params, options, deadline, ran);
+			const remaining = isMCPTimeoutEnabled(deadline.maxTotalMs)
+				? startedAt + deadline.maxTotalMs - Date.now()
+				: 0;
+			if (isMCPTimeoutEnabled(deadline.maxTotalMs) && remaining <= 0) throw timeoutError(deadline.maxTotalMs);
+			return await this.#exchange<T>(method, params, options, {
+				timeoutMs: Math.min(deadline.timeoutMs, remaining),
+				maxTotalMs: remaining,
+			}, ran);
 		}
 	}
 
@@ -420,12 +475,14 @@ export class HostLink implements MCPTransport {
 		});
 	}
 
-	#timeoutError(limitMs: number): MCPTransportError {
+	#timeoutError(limitMs: number, toolName?: string): MCPTransportError {
 		return new MCPTransportError({
 			transport: this.#kind,
 			stage: "receive",
 			failure: "timeout",
-			message: `Request timeout after ${limitMs}ms`,
+			message: toolName === undefined
+				? `Request timeout after ${limitMs}ms`
+				: mcpToolTimeoutMessage(`${this.#name}/${toolName}`, limitMs, this.connectionState),
 			retryable: false,
 		});
 	}
@@ -492,6 +549,8 @@ export class HostLink implements MCPTransport {
 		const attached: Attached = { host, era, backlog: [], draining: false };
 		const decoder = new JsonLineDecoder();
 		this.#attached = attached;
+		this.#status = undefined;
+		this.#durableStatus = undefined;
 		this.#upstream = {};
 		this.#everAttached = true;
 		host.tunnel.start(
@@ -706,15 +765,62 @@ export class HostLink implements MCPTransport {
 			});
 		}
 		const rpc: JsonRpcError = { code: error.code, message: error.message, data: error.data };
-		return decodeHostError(rpc) ?? createMCPJsonRpcError(this.#kind, rpc);
+		const wireError = error.httpAuth === undefined && error.traceId === undefined
+			? rpc
+			: { ...rpc, httpAuth: error.httpAuth, traceId: error.traceId };
+		return decodeHostError(wireError, this.#kind) ?? createMCPJsonRpcError(this.#kind, rpc);
 	}
 
 	#notified(method: string, params: unknown): void {
+		if (method === MCP_DURABLE_STATUS_METHOD && this.#spec.transport === "stdio" && this.#spec.stateful) {
+			const pid = this.#upstream.pid;
+			if (!isRecord(params) || pid === undefined || params[OmpMeta.childPid] !== pid) return;
+			const previous = this.#durableStatus;
+			if (previous?.kind === "quarantined") return;
+			const watermark = previous?.generation;
+			const status = DurableStatus(params);
+			if (
+				status instanceof type.errors ||
+				!Number.isSafeInteger(status.link_generation) ||
+				status.link_generation < 0 ||
+				!Number.isFinite(typeof status.observed_at === "number" ? status.observed_at : Date.parse(status.observed_at))
+			) {
+				// Invalid frames clear the observation, not the trusted watermark.
+				// They cannot quarantine an attachment or establish a generation.
+				this.#durableStatus = {
+					kind: "reported",
+					generation: watermark,
+					label: undefined,
+				};
+			} else if (watermark !== undefined && status.link_generation < watermark) {
+				// After a valid regression, even higher generations can be delayed
+				// frames. Only a host-confirmed replacement clears quarantine.
+				this.#durableStatus = { kind: "quarantined", generation: watermark };
+			} else {
+				// The adapter serializes observations on one attachment. A valid
+				// report can resolve temporary uncertainty at the same generation.
+				const disconnected = status.connection_state === "disconnected" || status.adapter_state === "disconnected";
+				const parts: string[] = [];
+				if (status.adapter_state === "rpc_inflight" && status.rpc_inflight !== null) parts.push("RPC in flight");
+				if (disconnected) parts.push("adapter disconnected");
+				if (status.role_hold === "unheld") parts.push("role lease unheld");
+				else if (status.role_hold === "unknown") parts.push("lease unverified");
+				if (status.listener_state === "dropped") parts.push("listener dropped");
+				this.#durableStatus = {
+					kind: "reported",
+					generation: status.link_generation,
+					label: parts.join(", "),
+				};
+			}
+			for (const request of this.#pending.values()) request.onStateChanged?.();
+			return;
+		}
 		if (method === MCP_STATUS_METHOD) {
 			const status = UpstreamStatus(params);
 			if (status instanceof type.errors) return;
 			this.#status = status;
 			if (status.state === "running" && status.pid !== undefined) {
+				if (status.pid !== this.#upstream.pid) this.#durableStatus = undefined;
 				if (this.#upstream.pid !== undefined && this.#upstream.pid !== status.pid) {
 					this.#upstream = { pid: status.pid };
 					for (const request of this.#pending.values()) {
@@ -725,6 +831,7 @@ export class HostLink implements MCPTransport {
 				}
 			}
 			this.onStatus?.(status);
+			for (const request of this.#pending.values()) request.onStateChanged?.();
 			return;
 		}
 		if (method === MCPNotificationMethods.PROGRESS) {
@@ -803,10 +910,11 @@ export class HostLink implements MCPTransport {
 	 * and deadline allow. Giving up leaves the work running for the others.
 	 */
 	async #awaitShared<T>(
-		shared: Promise<T>,
+		shared: Promise<T> | T,
 		signal: AbortSignal | undefined,
 		timeoutMs: number,
 		startedAt: number,
+		timeoutError = (limitMs: number) => this.#timeoutError(limitMs),
 	): Promise<T> {
 		if (signal?.aborted) throw abortReason(signal);
 		const { promise: gaveUp, reject } = Promise.withResolvers<never>();
@@ -816,8 +924,8 @@ export class HostLink implements MCPTransport {
 		let timer: NodeJS.Timeout | undefined;
 		if (isMCPTimeoutEnabled(timeoutMs)) {
 			const remaining = startedAt + timeoutMs - Date.now();
-			if (remaining <= 0) throw this.#timeoutError(timeoutMs);
-			timer = setTimeout(() => reject(this.#timeoutError(timeoutMs)), remaining);
+			if (remaining <= 0) throw timeoutError(timeoutMs);
+			timer = setTimeout(() => reject(timeoutError(timeoutMs)), remaining);
 		}
 		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
@@ -838,10 +946,23 @@ export class HostLink implements MCPTransport {
 	): Promise<T> {
 		const signal = options?.signal;
 		const startedAt = Date.now();
-		// A newer attachment may start being taken while this one is awaited.
-		while (!owned && this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+		const toolName = method === "tools/call" && typeof params?.name === "string" ? params.name : undefined;
+		const timeoutError = (limitMs: number) => this.#timeoutError(limitMs, toolName);
+		// A tool call on a detached link fails now, even if the link is recovering for later calls.
+		if (toolName === undefined) {
+			while (!owned && this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+		}
 		const attached = owned?.attached ?? this.#attached;
-		if (!attached) throw this.#notConnected();
+		if (!attached) {
+			if (toolName === undefined) throw this.#notConnected();
+			throw new MCPTransportError({
+				transport: this.#kind,
+				stage: "connect",
+				failure: "closed",
+				message: `MCP ${this.#name}/${toolName} was not sent (connection: ${this.connectionState})`,
+				retryable: false,
+			});
+		}
 		if (signal?.aborted) throw abortReason(signal);
 		const upstream = method === LISTEN_METHOD ? undefined : this.#upstream;
 
@@ -965,20 +1086,24 @@ export class HostLink implements MCPTransport {
 			const now = Date.now();
 			const delay = Math.min(deadline.timeoutMs, startedAt + deadline.maxTotalMs - now);
 			expiresAt = now + delay;
-			if (delay <= 0) return;
 			const limit = delay < deadline.timeoutMs ? deadline.maxTotalMs : deadline.timeoutMs;
 			clearTimeout(timer);
-			timer = setTimeout(() => {
-				if (settle(this.#timeoutError(limit))) sendCancellation(`Request timed out after ${limit}ms`);
-			}, delay);
+			const expire = () => {
+				if (settle(timeoutError(limit))) sendCancellation(`Request timed out after ${limit}ms`);
+			};
+			if (delay <= 0) expire();
+			else timer = setTimeout(expire, delay);
+			if (!settled) options?.onRequestTiming?.(id, expiresAt);
 		};
 
 		this.#pending.set(id, {
+			method,
 			upstream,
+			onStateChanged: options?.onRequestTiming && (() => options.onRequestTiming?.(id, expiresAt)),
 			onProgress: progressSink
 				? progress => {
 						if (timer) armTimer();
-						progressSink(progress);
+						if (!settled) progressSink(progress);
 					}
 				: undefined,
 			// Until acknowledged a listen is a request like any other; afterwards it is a stream one side ends.
@@ -997,6 +1122,7 @@ export class HostLink implements MCPTransport {
 			},
 		});
 		if (isMCPTimeoutEnabled(deadline.timeoutMs)) armTimer();
+		if (settled) return promise;
 		signal?.addEventListener("abort", onAbort, { once: true });
 
 		try {

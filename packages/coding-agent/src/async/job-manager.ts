@@ -246,6 +246,8 @@ export interface AsyncJobProcess {
 	 * poll, and always with the shell visualization off.
 	 */
 	trace?(): ShellTrace | undefined;
+	/** Live labels for session commands the shell is currently waiting on. */
+	waitingFor?(): readonly string[];
 }
 
 /** Delivery callback for a settled job's result text. */

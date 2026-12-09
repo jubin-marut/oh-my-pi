@@ -42,8 +42,10 @@ describe("InteractiveMode live working label", () => {
 			.filter(line => line.length > 0);
 
 	/** Run a prompt that starts a background job and finish its submission; the run then waits on the job. */
-	async function runOnJob(showPause: boolean): Promise<string> {
-		const jobId = jobs.register("bash", "sleep 150", async () => await jobGate.promise);
+	async function runOnJob(showPause: boolean, waitingFor?: () => string[]): Promise<string> {
+		const jobId = jobs.register("bash", "sleep 150", async () => await jobGate.promise, {
+			process: waitingFor ? { command: "fixture", cwd: ".", pids: () => [], waitingFor } : undefined,
+		});
 		const input = h.mode.startPendingSubmission({ text: "start the long job" });
 		await h.session.prompt(input.text);
 		await h.session.waitForIdle();
@@ -77,6 +79,16 @@ describe("InteractiveMode live working label", () => {
 		expect(statusRows()).toEqual([expect.stringContaining("Creating worktree on wt/test…")]);
 		h.mode.clearWorking("maintenance");
 		expect(statusRows()).toEqual(waiting);
+	});
+
+	it("names a background MCP wait even when durable status is unverified or the link detached", async () => {
+		let state = "";
+		await runOnJob(true, () => [`MCP fixture/checkpoint${state}`]);
+		expect(statusRows()).toEqual([expect.stringContaining("Waiting for MCP fixture/checkpoint")]);
+		state = " (durable status unverified)";
+		expect(statusRows()).toEqual([expect.stringContaining("Waiting for MCP fixture/checkpoint (durable status unverified)")]);
+		state = " (detached)";
+		expect(statusRows()).toEqual([expect.stringContaining("Waiting for MCP fixture/checkpoint (detached)")]);
 	});
 
 	it("names no wait when a row comes down in a gap the run did not yield in", async () => {

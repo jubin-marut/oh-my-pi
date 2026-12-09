@@ -4,6 +4,8 @@ const DEFAULT_MCP_TIMEOUT_MS = 30_000;
 const DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS = 600_000;
 /** Hard cap on a default-deadline tool call that keeps reporting progress. */
 const DEFAULT_MCP_TOOL_CALL_MAX_TOTAL_MS = 3_600_000;
+/** Largest delay accepted by the runtime's timers without integer overflow. */
+const MAX_TIMER_MS = 2_147_483_647;
 const MCP_TIMEOUT_ENV = "OMP_MCP_TIMEOUT_MS";
 const DEFAULT_MCP_STARTUP_TIMEOUT_MS = 250;
 const MCP_STARTUP_TIMEOUT_ENV = "OMP_MCP_STARTUP_TIMEOUT_MS";
@@ -52,11 +54,9 @@ export interface MCPRequestDeadline {
 }
 
 /**
- * Deadline for one request. A configured timeout (`OMP_MCP_TIMEOUT_MS` or the server's `timeout`) is a
- * hard cap, as are handshakes and listings. A `tools/call` without one gets
- * {@link DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS}, restarted by progress up to
- * {@link DEFAULT_MCP_TOOL_CALL_MAX_TOTAL_MS}. Neither is ever shorter than the wait the call's own
- * arguments request.
+ * Deadline for one request. A positive configured timeout is a hard cap. A tool
+ * call with no positive timeout (including `0`) uses the bounded defaults.
+ * Progress can extend the default idle limit, but not the total limit.
  */
 export function resolveMCPRequestDeadline(
 	configTimeout: number | undefined,
@@ -68,11 +68,15 @@ export function resolveMCPRequestDeadline(
 		const timeoutMs = configured ?? DEFAULT_MCP_TIMEOUT_MS;
 		return { timeoutMs, maxTotalMs: timeoutMs };
 	}
-	const base = configured ?? DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS;
-	if (!isMCPTimeoutEnabled(base)) return { timeoutMs: base, maxTotalMs: base };
+	if (configured !== undefined && Number.isFinite(configured) && configured > 0) {
+		const timeoutMs = Math.min(configured, MAX_TIMER_MS);
+		return { timeoutMs, maxTotalMs: timeoutMs };
+	}
 	const requested = requestedToolTimeoutMs(params?.arguments);
-	const timeoutMs = requested === undefined ? base : Math.max(base, requested + TOOL_TIMEOUT_ARG_MARGIN_MS);
-	const maxTotalMs = configured === undefined ? Math.max(timeoutMs, DEFAULT_MCP_TOOL_CALL_MAX_TOTAL_MS) : timeoutMs;
+	const timeoutMs = requested === undefined
+		? DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS
+		: Math.min(MAX_TIMER_MS, Math.max(DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS, requested + TOOL_TIMEOUT_ARG_MARGIN_MS));
+	const maxTotalMs = Math.max(timeoutMs, DEFAULT_MCP_TOOL_CALL_MAX_TOTAL_MS);
 	return { timeoutMs, maxTotalMs };
 }
 

@@ -73,6 +73,8 @@ import {
 	UrlFsError,
 } from "../internal-urls/url-filesystem";
 import { PipeTextSources, TextTap } from "../job-widgets";
+import { mcpToolTimeoutMessage } from "../mcp/errors";
+import { type RuntimeWait, startRuntimeWait } from "../session/runtime-waits";
 import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
 import type {
 	ClientBridge,
@@ -1271,6 +1273,34 @@ class VerdictHold {
 class ToolCommandRecorder {
 	#records: Array<ToolCommandDispatch | undefined> = [];
 	#finished = new Set<number>();
+	#mcpWaits = new Map<number, { label: string; connection: () => string }>();
+	#expiredMcpWaits: string[] | undefined;
+
+	beginMcpWait(index: number, label: string, connection: () => string): (shellTimeout?: string) => void {
+		this.#mcpWaits.set(index, { label, connection });
+		return shellTimeout => {
+			this.#mcpWaits.delete(index);
+			// The JS timer can fire just before the native shell drops its still-pending callback.
+			if (shellTimeout !== undefined) (this.#expiredMcpWaits ??= []).push(shellTimeout);
+		};
+	}
+
+	mcpWaitLabels(): string[] {
+		return Array.from(this.#mcpWaits.values(), ({ label, connection }) => {
+			const state = connection();
+			return state === "attached" || state === "running" ? `MCP ${label}` : `MCP ${label} (${state})`;
+		});
+	}
+
+	mcpTimeouts(timeoutSec: number | undefined): string[] | undefined {
+		if (timeoutSec === undefined || this.#mcpWaits.size === 0) return this.#expiredMcpWaits;
+		return [
+			...(this.#expiredMcpWaits ?? []),
+			...Array.from(this.#mcpWaits.values(), ({ label, connection }) =>
+				mcpToolTimeoutMessage(label, timeoutSec * 1000, connection()),
+			),
+		];
+	}
 
 	/** Record a finished dispatch. */
 	finish(dispatch: ToolCommandDispatch, index: number): void {
@@ -1925,6 +1955,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			toolCallId: string;
 			signal: AbortSignal | undefined;
 			context: AgentToolContext | undefined;
+			jobId?: string;
+			deadline?: ShellDeadline;
 			recorder: ToolCommandRecorder;
 			onChange?: () => void;
 		},
@@ -1933,12 +1965,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const namespaces = { services: this.#launchEnabled, mcp: this.#mcpEnabled };
 		const o2ctl = (namespaces.services || namespaces.mcp) && !names.includes(O2CTL_COMMAND);
 		if (names.length === 0 && !o2ctl) return undefined;
-		const { recorder, onChange } = options;
+		const { recorder, onChange, deadline } = options;
 		const tools = createToolCommandHandler({
 			session: this.session,
 			toolCallId: options.toolCallId,
 			signal: options.signal,
 			context: options.context && { ...options.context, parentToolCallId: options.toolCallId },
+			shellMcpWait: {
+				jobId: options.jobId,
+				remainingMs: deadline && (() => deadline.remainingMs()),
+				begin: (index, label, connection) => recorder.beginMcpWait(index, label, connection),
+			},
 			onDispatch: (dispatch, index) => {
 				recorder.finish(dispatch, index);
 				onChange?.();
@@ -2142,6 +2179,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			toolCallId?: string;
 			/** Tool command dispatches of the run, in invocation order. */
 			toolCommands?: readonly ToolCommandDispatch[];
+			mcpTimeouts?: readonly string[];
 			/** What the run did through the embedded shell's filesystem. */
 			access?: BashRunAccess;
 		},
@@ -2230,6 +2268,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const lead = outputLines[0];
 			if (lead !== `[${message}]` && !lead.startsWith(`[${message}]\n`)) {
 				outputLines.push("", `[${message}]`);
+			}
+			for (const timeout of options.mcpTimeouts ?? []) {
+				if (!outputText.includes(timeout)) outputLines.push("", timeout);
 			}
 			const timeoutOutputText = await enforceInlineByteCap(outputLines.join("\n"), inlineCap);
 			const timeoutBuilder = toolResult(details).content([
@@ -2454,11 +2495,25 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			}),
 			awaitingVerdict: () => verdictWait(deadline, backgrounded ? undefined : onAwaitingVerdict),
 		};
+		const jobStartedAt = Date.now();
+		let jobWait: RuntimeWait | undefined;
+		const trackBackground = (jobId: string): void => {
+			const remaining = deadline?.remainingMs();
+			jobWait = startRuntimeWait({
+				wait_kind: "background_job",
+				session_id: options.sessionId ?? null,
+				tool_call_id: options.toolCallId,
+				parent_job_id: jobId,
+				mcp_server: null,
+				mcp_method: null,
+			}, jobStartedAt, remaining == null ? null : Date.now() + remaining, null);
+		};
 
 		const jobId = manager.register(
 			"bash",
 			label,
 			async ({ jobId, signal: runSignal, reportProgress }) => {
+				if (backgrounded) trackBackground(jobId);
 				// Records the job's progress and shows it on the call's card: plain output
 				// while the call still waits on it, the job frame (`details.async`) once
 				// backgrounded, so the card keeps filling and settles with the job.
@@ -2533,9 +2588,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						speech: sessionShellSpeech(this.session),
 						commands: this.#shellCommands(options.toolCommands, {
 							toolCallId: options.toolCallId,
+							jobId,
 							// The job's own signal: the run outlives a call that returned when it was backgrounded.
 							signal: runSignal,
 							context: toolContext,
+							deadline,
 							recorder: toolCommandRecorder,
 							onChange: () => {
 								void report(latestText, {
@@ -2548,6 +2605,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						sanitizeOutput,
 						onChunk: chunk => {
 							outputModified = Date.now();
+							jobWait?.progress();
 							if (!sanitizeOutput || notifier) notifyTap.append(chunk);
 							notifier?.poll();
 						},
@@ -2591,6 +2649,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						replies: backgrounded ? undefined : replies,
 						toolCallId: options.toolCallId,
 						toolCommands: toolCommandRecorder.list(),
+						mcpTimeouts: result.timedOut ? toolCommandRecorder.mcpTimeouts(options.timeoutSec) : undefined,
 						access,
 					});
 					const finalResult = (toolSecrets?.transformResult(rawResult, "bash") ?? rawResult) as typeof rawResult;
@@ -2605,6 +2664,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					// waiter (which renders it, footer included) before deciding
 					// the job's terminal state.
 					completion.resolve({ kind: "completed", result: finalResult });
+					jobWait?.finish(finalResult.details?.timedOut ? "timed_out" : finalResult.isError ? "failed" : "completed");
 					if (finalResult.isError === true) {
 						// A non-zero exit is a completed command that failed. Re-enter
 						// the failure path so the job manager records it as failed and
@@ -2617,6 +2677,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					return finalText;
 				} catch (error) {
+					jobWait?.finish(runSignal.aborted ? "cancelled" : "failed");
 					const rawMessage = error instanceof Error ? error.message : String(error);
 					const message = sanitizeOutput?.(rawMessage) ?? rawMessage;
 					const failure = message === rawMessage ? error : new Error(message);
@@ -2639,6 +2700,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					streams,
 					outputModified: () => outputModified,
 					trace: () => liveTrace ?? latestProgressDetails?.trace,
+					waitingFor: () => toolCommandRecorder.mcpWaitLabels(),
 				},
 				intent: options.intent,
 				widgetInputs: {
@@ -2661,6 +2723,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			notices,
 			background: () => {
 				backgrounded = true;
+				trackBackground(jobId);
 			},
 			replies,
 			toolCommands: () => toolCommandRecorder.list(),
@@ -3576,6 +3639,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						toolCallId,
 						signal,
 						context: ctx && { ...ctx, awaitingVerdict: () => verdictWait(deadline) },
+						deadline,
 						recorder: toolCommandRecorder,
 						onChange: emitFrame,
 					}),
@@ -3627,6 +3691,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			wallTimeMs,
 			replies,
 			toolCommands: toolCommandRecorder.list(),
+			mcpTimeouts: result.timedOut ? toolCommandRecorder.mcpTimeouts(timeoutSec) : undefined,
 			toolCallId,
 			sanitizeOutput,
 			access,

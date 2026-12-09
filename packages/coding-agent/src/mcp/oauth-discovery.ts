@@ -8,6 +8,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { withTimeoutSignal } from "../utils/fetch-timeout";
+import { MCPTransportError, parseLegacyMCPHttpAuth } from "./errors";
 
 /** Per-request abort deadline for each OAuth discovery metadata fetch. */
 const DISCOVERY_FETCH_TIMEOUT_MS = 10_000;
@@ -57,12 +58,18 @@ export interface AuthDetectionResult {
 	message?: string;
 }
 
-export function extractMcpAuthServerUrl(error: Error, serverUrl?: string): string | undefined {
-	const match = error.message.match(/Mcp-Auth-Server:\s*([^;\]\s]+)/i);
-	if (!match?.[1]) return undefined;
+function httpAuthOf(error: Error) {
+	return error instanceof MCPTransportError ? error.httpAuth : parseLegacyMCPHttpAuth(error.message);
+}
 
+export function extractMcpAuthServerUrl(error: Error, serverUrl?: string): string | undefined {
+	return authServerUrlOf(httpAuthOf(error)?.mcpAuthServer, serverUrl);
+}
+
+function authServerUrlOf(authServer: string | undefined, serverUrl?: string): string | undefined {
+	if (!authServer) return undefined;
 	try {
-		return new URL(match[1], serverUrl).toString();
+		return new URL(authServer, serverUrl).toString();
 	} catch {
 		return undefined;
 	}
@@ -77,11 +84,15 @@ export function extractMcpAuthServerUrl(error: Error, serverUrl?: string): strin
  * `undefined` when the challenge does not carry one.
  */
 export function extractOAuthChallengeScopes(error: Error): string | undefined {
-	const entries = error.message.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g);
-	for (const [, rawKey, value] of entries) {
-		const key = rawKey.toLowerCase();
-		if ((key === "scope" || key === "scopes") && value.trim() !== "") {
-			return value;
+	const challenge = httpAuthOf(error)?.wwwAuthenticate;
+	return challenge === undefined ? undefined : scopesOfChallenges([challenge]);
+}
+
+function scopesOfChallenges(challenges: readonly string[]): string | undefined {
+	for (const challenge of challenges) {
+		for (const [, rawKey, value] of challenge.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g)) {
+			const key = rawKey.toLowerCase();
+			if ((key === "scope" || key === "scopes") && value.trim() !== "") return value;
 		}
 	}
 	return undefined;
@@ -107,8 +118,11 @@ export function insufficientScopeOf(challenges: readonly string[]): string | und
  * Looks for WWW-Authenticate header format or JSON error bodies.
  */
 export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
-	const errorMsg = error.message;
+	const auth = httpAuthOf(error);
+	return endpointsOf(auth?.jsonBody, auth?.wwwAuthenticate === undefined ? [] : [auth.wwwAuthenticate]);
+}
 
+function endpointsOf(jsonBody: string | undefined, challenges: readonly string[]): OAuthEndpoints | null {
 	const readEndpointsFromObject = (obj: Record<string, unknown>): OAuthEndpoints | null => {
 		const authorizationUrl =
 			(obj.authorization_url as string | undefined) ||
@@ -170,11 +184,9 @@ export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
 	};
 
 	try {
-		// Try to parse as JSON error response
-		// Many MCP servers return JSON with OAuth endpoints in error body
-		const jsonMatch = errorMsg.match(/\{[\s\S]*\}/);
-		if (jsonMatch) {
-			const errorBody = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+		// JSON error bodies take precedence over challenge endpoint parameters.
+		if (jsonBody !== undefined) {
+			const errorBody = JSON.parse(jsonBody) as Record<string, unknown>;
 
 			// Check for OAuth endpoints in error body
 			if (errorBody.oauth || errorBody.authorization || errorBody.auth) {
@@ -202,48 +214,33 @@ export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
 		// Not JSON, continue with other detection methods
 	}
 
-	const challengeEntries = Array.from(errorMsg.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g));
-	if (challengeEntries.length > 0) {
-		const challengeValues = new Map<string, string>();
-		for (const [, rawKey, value] of challengeEntries) {
+	const challengeValues = new Map<string, string>();
+	for (const challenge of challenges) {
+		for (const [, rawKey, value] of challenge.matchAll(/([a-zA-Z_][a-zA-Z0-9_-]*)="([^"]+)"/g)) {
 			challengeValues.set(rawKey.toLowerCase(), value);
-		}
-
-		const authorizationUrl =
-			challengeValues.get("authorization_uri") ||
-			challengeValues.get("authorization_url") ||
-			challengeValues.get("authorization_endpoint") ||
-			challengeValues.get("authorize_url") ||
-			challengeValues.get("realm");
-		const tokenUrl =
-			challengeValues.get("token_url") || challengeValues.get("token_uri") || challengeValues.get("token_endpoint");
-		const resource = challengeValues.get("resource") || challengeValues.get("resource_uri");
-
-		if (authorizationUrl && tokenUrl) {
-			return {
-				authorizationUrl,
-				tokenUrl,
-				issuerUrl: challengeValues.get("issuer") || challengeValues.get("issuer_url"),
-				registrationUrl:
-					challengeValues.get("registration_endpoint") ||
-					challengeValues.get("registration_url") ||
-					challengeValues.get("registration_uri"),
-				clientId: challengeValues.get("client_id") || clientIdFromAuthUrl(authorizationUrl),
-				scopes: challengeValues.get("scope") || challengeValues.get("scopes") || scopeFromAuthUrl(authorizationUrl),
-				resource,
-			};
 		}
 	}
 
-	// Try to extract from WWW-Authenticate header format
-	// Example: Bearer realm="https://auth.example.com/oauth/authorize" token_url="https://auth.example.com/oauth/token"
-	const wwwAuthMatch = errorMsg.match(/realm="([^"]+)".*token_url="([^"]+)"/);
-	if (wwwAuthMatch) {
+	const authorizationUrl =
+		challengeValues.get("authorization_uri") ||
+		challengeValues.get("authorization_url") ||
+		challengeValues.get("authorization_endpoint") ||
+		challengeValues.get("authorize_url") ||
+		challengeValues.get("realm");
+	const tokenUrl =
+		challengeValues.get("token_url") || challengeValues.get("token_uri") || challengeValues.get("token_endpoint");
+	if (authorizationUrl && tokenUrl) {
 		return {
-			authorizationUrl: wwwAuthMatch[1],
-			tokenUrl: wwwAuthMatch[2],
-			clientId: clientIdFromAuthUrl(wwwAuthMatch[1]),
-			scopes: scopeFromAuthUrl(wwwAuthMatch[1]),
+			authorizationUrl,
+			tokenUrl,
+			issuerUrl: challengeValues.get("issuer") || challengeValues.get("issuer_url"),
+			registrationUrl:
+				challengeValues.get("registration_endpoint") ||
+				challengeValues.get("registration_url") ||
+				challengeValues.get("registration_uri"),
+			clientId: challengeValues.get("client_id") || clientIdFromAuthUrl(authorizationUrl),
+			scopes: challengeValues.get("scope") || challengeValues.get("scopes") || scopeFromAuthUrl(authorizationUrl),
+			resource: challengeValues.get("resource") || challengeValues.get("resource_uri"),
 		};
 	}
 
@@ -254,23 +251,38 @@ export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
  * Analyze an error to determine authentication requirements.
  * Returns structured info about what auth is needed.
  */
-export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectionResult {
+export function analyzeAuthError(
+	error: Error,
+	serverUrl?: string,
+	toolChallenges?: readonly string[],
+): AuthDetectionResult {
 	// No auth required unless the error carries an HTTP auth status / auth-failure phrasing.
 	if (!AIError.is(AIError.classify(error), AIError.Flag.AuthFailed)) {
 		return { requiresAuth: false };
 	}
 
-	const authServerUrl = extractMcpAuthServerUrl(error, serverUrl);
-	// Extract resource_metadata URL from challenge entries in error message
-	const resourceMetaMatch = error.message.match(/resource_metadata\s*=\s*"([^"]+)"/i);
+	const headers = httpAuthOf(error);
+	// Preserve probe-then-tool semantics. Resource and fallback scope hints
+	// use the first advertised value; later tool endpoint params can override
+	// probe defaults. Never parse a second copy from the display diagnostic.
+	const challenges =
+		headers?.wwwAuthenticate === undefined
+			? (toolChallenges ?? [])
+			: [headers.wwwAuthenticate, ...(toolChallenges ?? [])];
+	const authServerUrl = authServerUrlOf(headers?.mcpAuthServer, serverUrl);
+	let advertisedResource: string | undefined;
+	for (const challenge of challenges) {
+		advertisedResource = challenge.match(/resource_metadata\s*=\s*"([^"]+)"/i)?.[1];
+		if (advertisedResource !== undefined) break;
+	}
 	// RFC 9728 / MCP: when WWW-Authenticate omits resource_metadata, still probe
 	// the path-inserted protected-resource URL. Origin-root authorization-server
 	// documents on shared gateways often name a different issuer.
-	const resourceMetadataUrl = resourceMetaMatch?.[1] ?? rfc9728ProtectedResourceMetadataUrl(serverUrl);
+	const resourceMetadataUrl = advertisedResource ?? rfc9728ProtectedResourceMetadataUrl(serverUrl);
 
 	// Try to extract OAuth endpoints
-	const oauth = extractOAuthEndpoints(error);
-	const challengeScopes = extractOAuthChallengeScopes(error);
+	const oauth = endpointsOf(headers?.jsonBody, challenges);
+	const challengeScopes = scopesOfChallenges(challenges);
 
 	if (oauth) {
 		const mergedScopes = oauth.scopes ?? challengeScopes;

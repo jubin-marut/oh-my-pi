@@ -535,9 +535,8 @@ export class HttpUpstream implements MCPTransport {
 	}
 
 	/**
-	 * The error for a non-2xx POST response. The message keeps the
-	 * `HTTP <status>: <body> [WWW-Authenticate: …; Mcp-Auth-Server: …]` form
-	 * OAuth discovery parses.
+	 * The error for a non-2xx POST response. The display message is bounded
+	 * and redacted; OAuth discovery consumes the original challenge headers.
 	 *
 	 * A modern server reports protocol errors (header mismatch, unsupported
 	 * version, unknown method) as a JSON-RPC error body under a 4xx status:
@@ -549,21 +548,22 @@ export class HttpUpstream implements MCPTransport {
 		const text = await response.text();
 		const wwwAuthenticate = response.headers.get("WWW-Authenticate");
 		const mcpAuthServer = response.headers.get("Mcp-Auth-Server");
-		const authHints = [
-			wwwAuthenticate ? `WWW-Authenticate: ${wwwAuthenticate}` : null,
-			mcpAuthServer ? `Mcp-Auth-Server: ${mcpAuthServer}` : null,
-		]
-			.filter(Boolean)
-			.join("; ");
-		const suffix = authHints ? ` [${authHints}]` : "";
 		const statusError = new MCPTransportError({
 			transport: "http",
 			stage: "receive",
 			failure: "http_status",
-			message: `HTTP ${status}: ${text}${suffix}`,
+			message: `HTTP ${status}: ${text}`,
 			retryable: status === 404 || status === 502 || status === 503,
 			code: status,
 			traceId,
+			httpAuth:
+				wwwAuthenticate !== null || mcpAuthServer !== null || status === 401 || status === 403
+					? {
+							wwwAuthenticate: wwwAuthenticate ?? undefined,
+							mcpAuthServer: mcpAuthServer ?? undefined,
+							jsonBody: (status === 401 || status === 403) && text.trimStart().startsWith("{") ? text : undefined,
+						}
+					: undefined,
 		});
 		if (this.#mode === "legacy" || status === 401 || status === 403) return statusError;
 		let parsed: unknown;
@@ -584,6 +584,7 @@ export class HttpUpstream implements MCPTransport {
 			code: rpcError.code,
 			data: rpcError.data,
 			traceId: rpcError.traceId,
+			httpAuth: statusError.httpAuth,
 			rpc,
 			cause: statusError,
 		});

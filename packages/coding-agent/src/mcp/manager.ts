@@ -1331,9 +1331,9 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/**
-	 * Observer for `name`'s tools. A call completes only after the tool refresh
-	 * it provoked lands, then its session sees every tool the server now serves,
-	 * if the open of its view the call started in still lasts.
+	 * Observer for `name`'s tools. Grants from a refresh land in the call's
+	 * view if that view is still open, even if the caller has stopped waiting
+	 * for the catalog after receiving its tool result.
 	 */
 	#observeToolCall(name: string): MCPToolCallObserver {
 		return toolCallId => {

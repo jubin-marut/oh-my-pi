@@ -6,15 +6,35 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
-import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
-import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
-import { MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { type } from "@oh-my-pi/omptype";
+import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { daemonBuildId } from "@oh-my-pi/pi-coding-agent/daemon/build";
+import { daemonClient, probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import { daemonEndpoint, daemonTokenPath } from "@oh-my-pi/pi-coding-agent/daemon/paths";
+import {
+	DAEMON_PROTOCOL_VERSION,
+	type DaemonOp,
+	GLOBAL_SCOPE,
+	type UnitSnapshot,
+} from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import { holdSharedMcp, mcpHostAccess } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
+import {
+	encodeJsonLine,
+	JsonLineDecoder,
+	MCP_HOST_ERROR_CODE,
+	MCP_MODULE_KIND,
+	type McpHostAccess,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { analyzeAuthError } from "@oh-my-pi/pi-coding-agent/mcp/oauth-discovery";
+import { MCPErrorCode, MCP_LEGACY_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
-import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import type { JsonRpcError, MCPServerConfig, MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { rejectionOf } from "../helpers/rejection";
 import { TOOL_NAME as LEGACY_TOOL, TOOL_RESULT as LEGACY_RESULT } from "../fixtures/instructions-mcp";
 
 const MODERN_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "modern-mcp.ts");
@@ -34,6 +54,69 @@ const CONFIGS: Record<string, MCPStdioServerConfig> = {
 	[MODERN]: { type: "stdio", command: process.execPath, args: [MODERN_FIXTURE], extensionCallable: ["whoami"] },
 	[LEGACY]: { type: "stdio", command: process.execPath, args: [LEGACY_FIXTURE] },
 };
+
+const V1_DAEMON_SCRIPT = `
+import { mcpModule } from ${JSON.stringify(path.join(SRC, "daemon", "modules", "mcp.ts"))};
+import { startDaemonFromEnvironment } from ${JSON.stringify(path.join(SRC, "daemon", "server.ts"))};
+mcpModule.version = 1;
+mcpModule.call = mcpModule.open = () => { throw new Error("MCP client must not attach across module versions"); };
+await startDaemonFromEnvironment();
+`;
+
+// Shipped 0661ae28 host/contract.ts validator and decoder. The v1 link
+// surfaces non-envelope errors as ordinary upstream JSON-RPC errors.
+const V1HostError = type({
+	transport: "'http' | 'stdio' | 'unknown'",
+	stage: "'connect' | 'send' | 'receive' | 'decode' | 'protocol'",
+	failure:
+		"'connect' | 'timeout' | 'eof' | 'reset' | 'malformed_response' | 'json_rpc' | 'http_status' | 'closed' | 'unknown'",
+	retryable: "boolean",
+	"code?": "string | number",
+	"data?": "string",
+	"traceId?": "string",
+	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
+});
+
+function decodeV1HostError(error: JsonRpcError) {
+	if (error.code !== 1001) return undefined;
+	const data = V1HostError(error.data);
+	if (data instanceof type.errors) return undefined;
+	return {
+		transport: data.transport,
+		stage: data.stage,
+		failure: data.failure,
+		message: error.message,
+		retryable: data.retryable,
+		code: data.code,
+		data: data.data,
+		traceId: data.traceId,
+	};
+}
+
+// For the two response types in this fixture, produce the v1 local host
+// wire: HTTP refusal with the real challenge suffix, or the upstream RPC root.
+async function v1LocalRequest(url: string, method: string, token?: string, scenario?: number) {
+	const response = await fetch(url, {
+		method: "POST",
+		headers: { "Content-Type": "application/json", ...(token ? { Authorization: token } : {}) },
+		body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { arguments: { scenario } } }),
+	});
+	const text = await response.text();
+	if (response.ok) return { result: JSON.parse(text).result };
+	const status = response.status;
+	if (status !== 401 && status !== 403) return { wire: JSON.parse(text).error as JsonRpcError };
+	const challenge = response.headers.get("WWW-Authenticate");
+	return {
+		wire: {
+			code: 1001,
+			message: `HTTP ${status}: ${text}${challenge ? ` [WWW-Authenticate: ${challenge}]` : ""}`,
+			data: {
+				transport: "http", stage: "receive", failure: "http_status", retryable: false,
+				code: status, traceId: response.headers.get("x-request-id"),
+			},
+		} satisfies JsonRpcError,
+	};
+}
 
 /**
  * A session in an OS process of its own: attaches to the modern server through
@@ -64,6 +147,53 @@ await manager.disconnectAll();
 shared.release();
 process.exit(0);
 `;
+
+/** V1 clients read only code/message/data on a response error and ignore wire additions. */
+function observeWireErrors(
+	host: McpHostAccess,
+	oldFormat: boolean,
+	observed: Record<string, unknown>[],
+): McpHostAccess {
+	return {
+		shared: host.shared,
+		resolve: (spec, signal) => host.resolve(spec, signal),
+		onReconnect: sink => host.onReconnect(sink),
+		async attach(request, signal) {
+			const attachment = await host.attach(request, signal);
+			const tunnel = attachment.tunnel;
+			const decoder = new JsonLineDecoder();
+			const encoder = new TextEncoder();
+			return {
+				...attachment,
+				tunnel: {
+					send: data => tunnel.send(data),
+					drained: () => tunnel.drained(),
+					close: () => tunnel.close(),
+					start(onData, onClose) {
+						tunnel.start(chunk => {
+							for (const line of decoder.push(chunk)) {
+								const message = JSON.parse(line);
+								if (isRecord(message.error)) {
+									observed.push(message.error);
+									if (oldFormat) {
+										const { code, message: text, data } = message.error;
+										if (code === MCP_HOST_ERROR_CODE && isRecord(data)) {
+											const { httpAuth: _ignored, ...v1Data } = data;
+											message.error = { code, message: text, data: v1Data };
+										} else {
+											message.error = { code, message: text, data };
+										}
+									}
+								}
+								onData(encoder.encode(encodeJsonLine(message)));
+							}
+						}, onClose);
+					},
+				},
+			};
+		},
+	};
+}
 
 describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	let harness: IsolatedDaemon;
@@ -129,6 +259,429 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		for (const unit of units) harness.track(...unit.pids);
 		return units;
 	}
+
+	it("preserves upstream JSON-RPC roots and recovery while v2 clients receive HTTP challenge metadata", async () => {
+		const authServer = "https://issuer.example.test";
+		const scoped = 'Bearer error="insufficient_scope", scope="fixture.write"';
+		const unscoped = 'Bearer error="invalid_token"';
+		const statuses = [
+			{ id: "unauthorized", status: 401, challenge: unscoped },
+			{ id: "scoped", status: 403, challenge: scoped },
+			{ id: "unscoped", status: 403, challenge: unscoped },
+			{ id: "limited", status: 429, challenge: scoped },
+			{ id: "failed", status: 500, challenge: scoped },
+		];
+		const versionError = {
+			code: MCPErrorCode.UnsupportedProtocolVersion,
+			message: "Use the legacy protocol",
+			data: { supported: [MCP_LEGACY_PROTOCOL_VERSION] },
+		};
+		const rpcError = { code: -32042, message: "Upstream error", data: { request_id: "fixture-request" } };
+		const calls: string[] = [];
+		let legacyOnly = false;
+		const remote = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (request.method === "DELETE") return new Response(null, { status: 204 });
+				if (request.method !== "POST") return new Response(null, { status: 405 });
+				const body = await request.json() as { id?: number; method: string; params?: { arguments?: { scenario?: string } } };
+				const respond = (payload: object, init?: ResponseInit) =>
+					Response.json({ jsonrpc: "2.0", id: body.id, ...payload }, init);
+				switch (body.method) {
+					case "server/discover":
+						return legacyOnly
+							? respond({ error: versionError }, { status: 400 })
+							: respond({ result: { resultType: "complete", supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } } });
+					case "tools/list":
+						return respond({ result: { tools: [{ name: "fixture" }] } });
+					case "initialize":
+						return respond({ result: { protocolVersion: MCP_LEGACY_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } } });
+					case "notifications/initialized":
+						return new Response(null, { status: 202 });
+					case "tools/call": {
+						const scenario = body.params?.arguments?.scenario;
+						calls.push(scenario ?? "missing");
+						if (scenario === "legacy" && request.headers.get("Mcp-Protocol-Version") === MCP_LEGACY_PROTOCOL_VERSION) {
+							return respond({ result: { content: [{ type: "text", text: "recovered" }] } });
+						}
+						if (scenario === "recover") {
+							legacyOnly = true;
+							return respond({ error: versionError }, { status: 400, headers: { "WWW-Authenticate": unscoped } });
+						}
+						const entry = statuses.find(status => status.id === scenario);
+						if (!entry) throw new Error("Unknown fixture scenario");
+						return respond({ error: rpcError }, {
+							status: entry.status,
+							headers: { "WWW-Authenticate": entry.challenge, "Mcp-Auth-Server": authServer, "X-Request-Id": "fixture-wire" },
+						});
+					}
+					default:
+						throw new Error(`Unexpected fixture method ${body.method}`);
+				}
+			},
+		});
+		const links: HostLink[] = [];
+		try {
+			harness.track((await daemonClient()).welcome.daemon.pid);
+			const host = await mcpHostAccess();
+			expect(host.shared).toBe(true);
+			const toolCall = (link: HostLink, scenario: string) =>
+				link.request("tools/call", { name: "fixture", arguments: { scenario } });
+			for (const oldFormat of [false, true]) {
+				const observed: Record<string, unknown>[] = [];
+				const link = new HostLink({
+					name: "wire-compatibility",
+					instance: oldFormat ? "v1" : "current",
+					spec: { transport: "http", url: `http://127.0.0.1:${remote.port}/mcp`, headers: {}, timeoutMs: 5_000 },
+					roots: () => [],
+					idleMs: 0,
+					access: observeWireErrors(host, oldFormat, observed),
+				});
+				links.push(link);
+				await link.connect();
+				for (const { id, status, challenge } of statuses) {
+					const failure = await rejectionOf(toolCall(link, id));
+					const refused = status === 401 || status === 403;
+					// V1 has always reserved the envelope for explicit HTTP auth
+					// refusals, even when their body happens to be JSON-RPC.
+					// Decode the captured v2 frame verbatim for comparison only:
+					// negotiated transport never hands this frame to a v1 client.
+					expect(observed.at(-1)?.code).toBe(refused ? MCP_HOST_ERROR_CODE : rpcError.code);
+					const exact = observed.at(-1) as unknown as JsonRpcError;
+					const shipped = decodeV1HostError(exact);
+					if (!refused) expect(shipped).toBeUndefined();
+					else expect(shipped).toMatchObject({ failure: "http_status", code: status, traceId: "fixture-wire" });
+					expect(failure).toMatchObject(refused
+						? { failure: "http_status", code: status }
+						: { failure: "json_rpc", rpc: rpcError });
+					if (!oldFormat) {
+						expect(failure).toMatchObject({
+							traceId: "fixture-wire",
+							httpAuth: { wwwAuthenticate: challenge, mcpAuthServer: authServer },
+						});
+					}
+				}
+				if (oldFormat) {
+					await expect(toolCall(link, "recover")).rejects.toMatchObject({ rpc: versionError });
+					expect(observed.at(-1)?.code).toBe(versionError.code);
+					expect(await toolCall(link, "legacy")).toMatchObject({ content: [{ text: "recovered" }] });
+				}
+				await link.close();
+			}
+			expect(calls).toEqual([...statuses, ...statuses].map(status => status.id).concat("recover", "legacy"));
+		} finally {
+			for (const link of links) await link.close();
+			await remote.stop(true);
+		}
+	}, DAEMON_TEST_TIMEOUT_MS);
+
+	it("blocks a stale v1 connection from opening, probing, or attaching to a v2 daemon after reconnect", async () => {
+		const daemon = await daemonClient();
+		harness.track(daemon.welcome.daemon.pid);
+		const params = {
+			spec: { transport: "http", url: "http://127.0.0.1:1/mcp", headers: {}, timeoutMs: 5 },
+			era: "modern",
+			name: "stale-client",
+			idleMs: 0,
+		};
+		const open = { kind: MCP_MODULE_KIND, scope: GLOBAL_SCOPE, key: "stale-client", params };
+		const { unit, lease } = await daemon.open(open);
+		const conn = await IpcConnection.connect(daemonEndpoint(), { framing: "lines", timeoutMs: 1_000 });
+		let pending = Promise.withResolvers<unknown>();
+		conn.start(
+			line => pending.resolve(JSON.parse(line)),
+			() => pending.reject(new Error("test daemon closed the v1 connection")),
+		);
+		try {
+			const token = (await Bun.file(daemonTokenPath()).text()).trim();
+			conn.send(JSON.stringify({
+				v: DAEMON_PROTOCOL_VERSION, token, client: { pid: process.pid, build: "v1", exe: [] },
+			}));
+			expect(await pending.promise).toMatchObject({ caps: { mcp: 2 } });
+			const requests: DaemonOp[] = [
+				{ op: "call", module: MCP_MODULE_KIND, method: "resolve", params: params.spec },
+				{ op: "open", ...open },
+				{ op: "attach", unit: unit.id, channel: lease },
+			];
+			for (const request of requests) {
+				pending = Promise.withResolvers<unknown>();
+				conn.send(JSON.stringify({ id: request.op, ...request }));
+				expect(await pending.promise).toEqual({
+					id: request.op, ok: false, error: "MCP module protocol 2 required",
+				});
+			}
+			expect(await mcpUnits()).toMatchObject([{ id: unit.id, leases: 1 }]);
+		} finally {
+			conn.destroy();
+			if (lease) await daemon.release(lease);
+		}
+	}, 3_000);
+
+	it.each([
+		{ takeover: "call retry", caps: 1, compatible: ["call"] },
+		{ takeover: "call retry", caps: null, compatible: ["call"] },
+		{ takeover: "open retry", caps: 42, compatible: ["call", "open"] },
+		{ takeover: "tunnel handshake", caps: 1, compatible: ["call", "open"] },
+		{ takeover: "tunnel handshake", caps: null, compatible: ["call", "open"] },
+		{ takeover: "initial welcome", caps: null, compatible: [] },
+	])("rejects incompatible MCP cap $caps during $takeover and uses the local host", async ({ takeover, caps, compatible }) => {
+		let advertisedVersion: number | null = takeover === "initial welcome" ? caps : 2;
+		const connections = new Set<IpcConnection>();
+		const incompatibleRequests: string[] = [];
+		const compatibleRequests: string[] = [];
+		const broker = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, conn => {
+			connections.add(conn);
+			let version: number | null | undefined;
+			conn.start(
+				line => {
+					if (version === undefined) {
+						version = advertisedVersion;
+						conn.send(JSON.stringify({
+							v: DAEMON_PROTOCOL_VERSION,
+							daemon: { pid: process.pid, build: daemonBuildId(), startedAt: version ?? 0 },
+							...(version === null ? {} : { caps: { mcp: version } }),
+						}));
+						return;
+					}
+					const { id, op } = JSON.parse(line) as { id: string; op: string };
+					if (op !== "call" && op !== "open" && op !== "attach") {
+						conn.send(JSON.stringify({ id, ok: true, result: {} }));
+						return;
+					}
+					if (version !== 2) {
+						incompatibleRequests.push(op);
+						conn.send(JSON.stringify({ id, ok: false, error: "unexpected MCP frame on incompatible daemon" }));
+						return;
+					}
+					compatibleRequests.push(op);
+					if (takeover === `${op} retry`) {
+						advertisedVersion = caps;
+						conn.send(JSON.stringify({ id, ok: false, error: "Daemon is restarting" }));
+						conn.end();
+					} else if (op === "call") {
+						conn.send(JSON.stringify({ id, ok: true, result: { result: { era: "modern" } } }));
+					} else if (op === "open") {
+						// The successor now owns the raw tunnel endpoint; the original
+						// control socket's earlier welcome is still v2.
+						advertisedVersion = caps;
+						conn.send(JSON.stringify({ id, ok: true, result: { unit: { id: "old-unit" }, lease: "old-lease" } }));
+					}
+				},
+				() => connections.delete(conn),
+			);
+		});
+		const token = "Bearer fixture-takeover";
+		const toolCredentials: Array<string | null> = [];
+		const remote = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (request.method !== "POST") return new Response(null, { status: 405 });
+				const { id, method } = (await request.json()) as { id?: number; method: string };
+				if (id === undefined) return new Response(null, { status: 202 });
+				if (method === "server/discover") {
+					return Response.json({
+						jsonrpc: "2.0",
+						id,
+						result: { resultType: "complete", supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } },
+					});
+				}
+				if (method === "tools/call") toolCredentials.push(request.headers.get("Authorization"));
+				return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "local" }] } });
+			},
+		});
+		let link: HostLink | undefined;
+		try {
+			const access = await mcpHostAccess();
+			expect(access.shared).toBe(takeover !== "initial welcome");
+			link = new HostLink({
+				name: "takeover",
+				instance: "takeover",
+				access,
+				roots: () => [],
+				idleMs: 0,
+				spec: {
+					transport: "http",
+					url: `http://127.0.0.1:${remote.port}/mcp`,
+					headers: { Authorization: token },
+					timeoutMs: 1_000,
+				},
+			});
+			await link.connect();
+			expect(await link.request("tools/call", { name: "fixture", arguments: {} })).toEqual({
+				content: [{ type: "text", text: "local" }],
+			});
+			expect(toolCredentials).toEqual([token]);
+			expect(incompatibleRequests).toEqual([]);
+			expect(compatibleRequests).toEqual(compatible);
+		} finally {
+			await link?.close();
+			await broker.close();
+			for (const conn of connections) conn.destroy();
+			await remote.stop(true);
+		}
+	}, 5_000);
+
+	it.each(["v1 client and v2 daemon", "v2 client and v1 daemon"])(
+		"keeps OAuth discovery and step-up local for a %s",
+		async pairing => {
+			const v1Client = pairing.startsWith("v1");
+			if (!v1Client) {
+				children.push(Bun.spawn([process.execPath, "-e", V1_DAEMON_SCRIPT], { env: process.env }));
+				const probe = await waitFor(() => probeDaemon(), "the v1 daemon", 3_000);
+				probe.close();
+			}
+			const daemon = await daemonClient();
+			const identity = daemon.welcome.daemon;
+			harness.track(identity.pid);
+			expect(daemon.welcome.caps.mcp).toBe(v1Client ? 2 : 1);
+			if (v1Client) {
+				// Exact v1 mcpHostAccess gate, from the shipped 0661ae28.
+				expect(daemon.welcome.caps.mcp === 1).toBe(false);
+			} else {
+				expect((await mcpHostAccess()).shared).toBe(false);
+			}
+
+			const scoped = 'Bearer error="insufficient_scope", scope="fixture.write"';
+			const calls: Array<{ scenario: number; token: string | null }> = [];
+			const paths: string[] = [];
+			const remote = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				async fetch(request) {
+					const endpoint = new URL(request.url);
+					if (request.method === "GET" && endpoint.pathname === "/nondefault-resource") {
+						paths.push(endpoint.pathname);
+						return Response.json({ resource: new URL("/mcp", request.url).href });
+					}
+					if (request.method !== "POST") return new Response(null, { status: 405 });
+					const body = (await request.json()) as {
+						id: number;
+						method: string;
+						params?: { arguments?: { scenario?: number } };
+					};
+					const reply = (payload: object, init?: ResponseInit) =>
+						Response.json({ jsonrpc: "2.0", id: body.id, ...payload }, init);
+					const token = request.headers.get("Authorization");
+					if (body.method === "server/discover") {
+						if (!token) {
+							return new Response("Unauthorized", {
+								status: 401,
+								headers: {
+									"WWW-Authenticate": `Bearer resource_metadata="${new URL("/nondefault-resource", request.url)}"`,
+									"x-request-id": "fixture-discovery",
+								},
+							});
+						}
+						return reply({
+							result: {
+								resultType: "complete",
+								supportedVersions: [MCP_PROTOCOL_VERSION],
+								capabilities: { tools: {} },
+							},
+						});
+					}
+					if (body.method === "tools/list") {
+						return reply({
+							result: {
+								tools: [{
+									name: "fixture",
+									inputSchema: { type: "object", properties: { scenario: { type: "number" } } },
+								}],
+							},
+						});
+					}
+					if (body.method !== "tools/call") return new Response(null, { status: 202 });
+					const scenario = body.params?.arguments?.scenario ?? 0;
+					calls.push({ scenario, token });
+					if (token === "Bearer read-write" && scenario === 403) {
+						return reply({ result: { content: [{ type: "text", text: "saved" }] } });
+					}
+					const headers = { "WWW-Authenticate": scoped, "x-request-id": "fixture-call" };
+					if (scenario === 403) return new Response("Forbidden", { status: 403, headers });
+					return reply(
+						{ error: { code: -32042, message: "Not run", data: { reason: "fixture" } } },
+						{ status: scenario, headers },
+					);
+				},
+			});
+			const url = `http://127.0.0.1:${remote.port}/mcp`;
+			const config: MCPServerConfig = { type: "http", url, headers: { Authorization: "Bearer read-only" } };
+			const consent: string[] = [];
+			const statusCases = [429, 500, 403];
+			let metadataUrl: string | undefined;
+			try {
+				if (v1Client) {
+					const { wire } = await v1LocalRequest(url, "server/discover");
+					const discovery = decodeV1HostError(wire!);
+					expect(discovery).toMatchObject({ code: 401, traceId: "fixture-discovery" });
+					// Shipped oauth-discovery.ts reads this from the legacy wire message.
+					metadataUrl = discovery?.message.match(/resource_metadata\s*=\s*"([^"]+)"/i)?.[1];
+					for (const status of statusCases) {
+						const refused = (await v1LocalRequest(url, "tools/call", "Bearer read-only", status)).wire!;
+						const diagnostic = decodeV1HostError(refused);
+						if (status !== 403) {
+							expect(diagnostic).toBeUndefined();
+							expect(refused).toEqual({ code: -32042, message: "Not run", data: { reason: "fixture" } });
+							continue;
+						}
+						expect(diagnostic).toMatchObject({ code: 403, traceId: "fixture-call" });
+						// Shipped tool-bridge.ts accepts the suffix on an HTTP refusal only.
+						const challenge = diagnostic?.message.match(/\[WWW-Authenticate: (.*?)(?:; Mcp-Auth-Server: [^\]]*)?\]$/)?.[1];
+						if (diagnostic?.failure === "http_status" && challenge?.includes('error="insufficient_scope"')) {
+							consent.push(challenge);
+							expect((await v1LocalRequest(url, "tools/call", "Bearer read-write", status)).result)
+								.toEqual({ content: [{ type: "text", text: "saved" }] });
+						}
+					}
+				} else {
+					const link = new HostLink({
+						name: "discovery",
+						instance: "discovery",
+						roots: () => [],
+						idleMs: 0,
+						spec: { transport: "http", url, headers: {}, timeoutMs: 1_000 },
+					});
+					try {
+						const error = await rejectionOf(link.connect());
+						if (!(error instanceof Error)) throw error;
+						metadataUrl = analyzeAuthError(error, url).resourceMetadataUrl;
+					} finally {
+						await link.close();
+					}
+					manager.setAuthHandler(async (_name, challenge) => {
+						consent.push(...challenge.wwwAuthenticate);
+						return { ...config, headers: { Authorization: "Bearer read-write" } };
+					});
+					await manager.connectServers({ auth: config }, {});
+					const tool = manager.getTools().find(candidate => candidate.mcpToolName === "fixture");
+					if (!tool) throw new Error("fixture tool not registered");
+					for (const status of statusCases) {
+						const result = await tool.execute(`call-${status}`, { scenario: status }, noop, noCtx);
+						if (status === 403) expect(result.content).toEqual([{ type: "text", text: "saved" }]);
+						else expect(result.isError).toBe(true);
+					}
+				}
+				expect(metadataUrl).toBe(`http://127.0.0.1:${remote.port}/nondefault-resource`);
+				expect((await fetch(metadataUrl!)).ok).toBe(true);
+				expect(paths).toEqual(["/nondefault-resource"]);
+				expect(consent).toEqual([scoped]);
+				expect(calls).toEqual([
+					{ scenario: 429, token: "Bearer read-only" },
+					{ scenario: 500, token: "Bearer read-only" },
+					{ scenario: 403, token: "Bearer read-only" },
+					{ scenario: 403, token: "Bearer read-write" },
+				]);
+				expect(await mcpUnits()).toEqual([]);
+				expect((await daemonClient()).welcome.daemon).toEqual(identity);
+			} finally {
+				await manager.disconnectAll();
+				await remote.stop(true);
+			}
+		},
+		DAEMON_TEST_TIMEOUT_MS,
+	);
 
 	it(
 		"lists a manager's servers as leased mcp units carrying the server pids",

@@ -75,7 +75,7 @@ export type MCPRequestIdFormat = "string" | "number";
 interface MCPServerConfigBase {
 	/** Whether this server is enabled (default: true) */
 	enabled?: boolean;
-	/** MCP request timeout in milliseconds (default: 30000, 0 to disable) */
+	/** Request timeout in milliseconds. Zero disables non-tool request deadlines; tool calls use bounded defaults. */
 	timeout?: number;
 	/**
 	 * Encoding for outgoing JSON-RPC request ids (default: `"number"`).
@@ -325,6 +325,8 @@ export interface MCPRequestOptions {
 	 * notifications are tagged with that id.
 	 */
 	onRequestId?: (id: string | number) => void;
+	/** Observe the tool request id and its current (Unix ms) deadline without inspecting wire payloads. */
+	onRequestTiming?: (id: number, deadlineAt: number) => void;
 	/** Client capabilities declared in this request's `_meta`; {@link MCP_CLIENT_CAPABILITIES} when absent. */
 	capabilities?: MCPClientCapabilities;
 }

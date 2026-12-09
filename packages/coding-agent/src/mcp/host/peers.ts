@@ -20,7 +20,7 @@ import {
 	subscriptionIdOf,
 } from "../protocol";
 import { type MCPInitializeResult, MCPNotificationMethods, type MCPRequestOptions } from "../types";
-import type { McpEra, McpServerSpec, McpUpstreamExit } from "./contract";
+import { MCP_DURABLE_STATUS_METHOD, type McpEra, type McpServerSpec, type McpUpstreamExit } from "./contract";
 import { encodeMcpHeaderValue, HttpUpstream } from "./http-upstream";
 import { openLegacySession, parseInitializeResult } from "./legacy-session";
 import type {
@@ -158,6 +158,12 @@ function subscriptionFilterOf(value: unknown): MCPSubscriptionFilter {
 	return filter;
 }
 
+function supportsDurableStatus(capabilities: unknown): boolean {
+	if (!isRecord(capabilities) || !isRecord(capabilities.experimental)) return false;
+	const status = capabilities.experimental.durableStatus;
+	return isRecord(status) && status.method === MCP_DURABLE_STATUS_METHOD && status.version === 1;
+}
+
 /**
  * One upstream as both peers use it: requests that always fail with an
  * {@link MCPTransportError}, progress delivered only until the request is
@@ -170,7 +176,7 @@ class PeerWire {
 	/** Every server notification except progress. */
 	onNotification: (method: string, params: Record<string, unknown>) => void = () => {};
 
-	constructor(upstream: Upstream) {
+	constructor(upstream: Upstream, private readonly advertiseDurableStatus = false) {
 		this.upstream = upstream;
 		if (upstream instanceof StdioUpstream) {
 			this.kind = "stdio";
@@ -207,6 +213,19 @@ class PeerWire {
 		options?: McpPeerRequestOptions & Pick<MCPRequestOptions, "onRequestId">,
 	): Promise<Record<string, unknown>> {
 		const onProgress = options?.onProgress;
+		if (this.advertiseDurableStatus && isRecord(params._meta)) {
+			const meta = params._meta;
+			const advertised = meta[MCPMeta.clientCapabilities];
+			const capabilities = isRecord(advertised) ? advertised : {};
+			const experimental = isRecord(capabilities.experimental) ? capabilities.experimental : {};
+			params = {
+				...params,
+				_meta: {
+					...meta,
+					[MCPMeta.clientCapabilities]: { ...capabilities, experimental: { ...experimental, durableStatus: true } },
+				},
+			};
+		}
 		try {
 			const result = await this.upstream.request<unknown>(method, params, {
 				signal: options?.signal,
@@ -409,8 +428,9 @@ class ModernPeer implements McpPeer {
 	readonly #paramHeaders = new Map<string, ParamHeader[]>();
 	readonly #toolsLoadTimeoutMs: number;
 	#toolsLoad: ToolsLoad | undefined;
+	#durableStatusEnabled = false;
 
-	constructor(wire: PeerWire, timeoutMs: number) {
+	constructor(wire: PeerWire, timeoutMs: number, private readonly durableStatus: McpPeerDeps["durableStatus"]) {
 		this.#wire = wire;
 		this.#toolsLoadTimeoutMs = timeoutMs > 0 ? timeoutMs : TOOLS_LOAD_TIMEOUT_MS;
 		this.closed = wire.closed;
@@ -428,6 +448,10 @@ class ModernPeer implements McpPeer {
 	}
 
 	#onNotification(method: string, params: Record<string, unknown>): void {
+		if (method === MCP_DURABLE_STATUS_METHOD && this.durableStatus) {
+			if (this.#durableStatusEnabled) this.durableStatus(this.pid, params);
+			return;
+		}
 		if (method === "notifications/cancelled") {
 			// A server tears a subscription down by cancelling its listen request.
 			const id = params.requestId;
@@ -451,6 +475,11 @@ class ModernPeer implements McpPeer {
 		params: Record<string, unknown>,
 		options?: McpPeerRequestOptions,
 	): Promise<Record<string, unknown>> {
+		if (method === "server/discover" && this.durableStatus) {
+			const result = await this.#wire.call(method, params, options);
+			this.#durableStatusEnabled = supportsDurableStatus(result.capabilities);
+			return result;
+		}
 		if (!(this.#wire.upstream instanceof HttpUpstream)) return this.#wire.call(method, params, options);
 		if (method === "tools/list") {
 			return this.#admitTools(await this.#wire.call(method, params, options), params.cursor === undefined);
@@ -666,7 +695,12 @@ class LegacyPeer implements McpPeer {
 	 * notifications the server sent before this peer existed: during the
 	 * handshake, or before a re-exec.
 	 */
-	constructor(wire: PeerWire, session: MCPInitializeResult, earlier: ServerNotification[]) {
+	constructor(
+		wire: PeerWire,
+		session: MCPInitializeResult,
+		earlier: ServerNotification[],
+		private readonly durableStatus: McpPeerDeps["durableStatus"],
+	) {
 		this.#wire = wire;
 		this.#session = session;
 		this.closed = wire.closed;
@@ -683,6 +717,10 @@ class LegacyPeer implements McpPeer {
 	}
 
 	#onNotification(method: string, params: Record<string, unknown>): void {
+		if (method === MCP_DURABLE_STATUS_METHOD && this.durableStatus) {
+			if (supportsDurableStatus(this.#session.capabilities)) this.durableStatus(this.pid, params);
+			return;
+		}
 		// A handshake-era server cancels only requests of its own; there is nothing of ours to end.
 		if (method === "notifications/cancelled") return;
 		if (!Object.hasOwn(LEGACY_FILTERED_NOTIFICATIONS, method)) {
@@ -1016,10 +1054,10 @@ export const mcpUpstreams: McpUpstreams = {
 
 	async start(spec, era, deps, signal) {
 		const upstream = upstreamFor(spec, era);
-		const wire = new PeerWire(upstream);
+		const wire = new PeerWire(upstream, era === "modern" && deps.durableStatus !== undefined);
 		try {
 			if (era === "modern") {
-				const peer = new ModernPeer(wire, spec.timeoutMs);
+				const peer = new ModernPeer(wire, spec.timeoutMs, deps.durableStatus);
 				await connectUpstream(upstream, deps, signal);
 				return peer;
 			}
@@ -1030,7 +1068,7 @@ export const mcpUpstreams: McpUpstreams = {
 				earlier.push({ method, params });
 			};
 			await connectUpstream(upstream, deps, signal);
-			return new LegacyPeer(wire, await openLegacySession(upstream, signal), earlier);
+			return new LegacyPeer(wire, await openLegacySession(upstream, signal), earlier, deps.durableStatus);
 		} catch (error) {
 			// Covers an abort mid-handshake too: the child must not outlive a start nobody waits for.
 			await upstream.close().catch(() => {});
@@ -1064,9 +1102,9 @@ export const mcpUpstreams: McpUpstreams = {
 		}
 
 		const upstream = new StdioUpstream(spec);
-		const wire = new PeerWire(upstream);
+		const wire = new PeerWire(upstream, era === "modern" && deps.durableStatus !== undefined);
 		if (!session) {
-			const peer = new ModernPeer(wire, spec.timeoutMs);
+			const peer = new ModernPeer(wire, spec.timeoutMs, deps.durableStatus);
 			upstream.adopt(child, position);
 			// The sessions that owned these streams are gone; the unit opens its own again.
 			for (const id of Array.isArray(saved.listens) ? saved.listens : []) {
@@ -1083,7 +1121,7 @@ export const mcpUpstreams: McpUpstreams = {
 				earlier.push({ method: entry.method, params: entry.params });
 			}
 		}
-		const peer = new LegacyPeer(wire, session, earlier);
+		const peer = new LegacyPeer(wire, session, earlier, deps.durableStatus);
 		upstream.adopt(child, position);
 		for (const uri of Array.isArray(saved.subscribed) ? saved.subscribed : []) {
 			if (typeof uri === "string") void wire.call("resources/unsubscribe", { uri }).catch(() => {});

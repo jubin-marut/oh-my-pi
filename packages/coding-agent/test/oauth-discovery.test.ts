@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import { decodeHostError, MCP_HOST_ERROR_CODE } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import {
 	analyzeAuthError,
 	discoverOAuthEndpoints,
@@ -181,7 +183,7 @@ describe("resource_metadata chain", () => {
 	it("extracts resource_metadata and challenge scopes from auth errors", () => {
 		const plain = analyzeAuthError(
 			new Error(
-				`HTTP 401: WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}"`,
+				`HTTP 401: denied [WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}"]`,
 			),
 		);
 		expect(plain).toMatchObject({
@@ -213,6 +215,74 @@ describe("resource_metadata chain", () => {
 			authorizationUrl: "https://auth.example.com/oauth/auth",
 			tokenUrl: "https://auth.example.com/oauth/token",
 		});
+	});
+
+	it("uses the original token URL even if display redaction changed it", () => {
+		const issuer = "https://auth.example.test";
+		const probe = `Bearer realm="${issuer}/authorize", token_url="${issuer}/token"`;
+		const error = new MCPTransportError({
+			transport: "http",
+			stage: "receive",
+			failure: "http_status",
+			retryable: false,
+			code: 401,
+			message: `HTTP 401: denied [WWW-Authenticate: ${probe}]`,
+			httpAuth: { wwwAuthenticate: probe },
+		});
+		expect(error.message).toContain('token_url="[redacted]"');
+		expect(analyzeAuthError(error).oauth).toMatchObject(endpoints(issuer));
+	});
+
+	it.each(["legacy", "current"])("keeps the same probe and tool precedence on a %s host", era => {
+		const probe = "https://probe.example.test";
+		const tool = "https://tool.example.test";
+		const probeFailure = (challenge: string) => {
+			const error = decodeHostError({
+				code: MCP_HOST_ERROR_CODE,
+				message: `HTTP 401: denied [WWW-Authenticate: ${challenge}]`,
+				data: {
+					transport: "http",
+					stage: "receive",
+					failure: "http_status",
+					retryable: false,
+					code: 401,
+					...(era === "current" ? { httpAuth: { wwwAuthenticate: challenge } } : {}),
+				},
+			});
+			if (!error) throw new Error("Expected a decoded probe failure");
+			return error;
+		};
+		const probeScope = `scope="probe.read", resource_metadata="${probe}/prm"`;
+		const error = probeFailure(`Bearer realm="${probe}/authorize", token_url="${probe}/token", ${probeScope}`);
+		const explicit = analyzeAuthError(error, undefined, [
+			`Bearer realm="${tool}/authorize", token_url="${tool}/token", scope="tool.write", resource_metadata="${tool}/prm"`,
+		]);
+		expect(explicit.resourceMetadataUrl).toBe(`${probe}/prm`);
+		expect(explicit.oauth).toMatchObject({ ...endpoints(tool), scopes: "tool.write" });
+
+		const noEndpoints = probeFailure(`Bearer ${probeScope}`);
+		const detection = analyzeAuthError(noEndpoints, undefined, [
+			`Bearer scope="tool.write", resource_metadata="${tool}/prm"`,
+		]);
+		expect(detection).toMatchObject({ scopes: "probe.read", resourceMetadataUrl: `${probe}/prm` });
+	});
+
+	it.each(["scope", "scopes"])("reads %s from a later original challenge without losing the first token URL", param => {
+		const issuer = "https://token.example.test";
+		const challenges = [
+			`Bearer realm="${issuer}/authorize", token_url="${issuer}/token"`,
+			`Bearer error="insufficient_scope", ${param}="cabinet.write"`,
+		].join(", ");
+		const error = new MCPTransportError({
+			transport: "http",
+			stage: "receive",
+			failure: "http_status",
+			retryable: false,
+			code: 403,
+			message: `HTTP 403: denied [WWW-Authenticate: ${challenges}]`,
+			httpAuth: { wwwAuthenticate: challenges },
+		});
+		expect(analyzeAuthError(error).oauth).toMatchObject({ ...endpoints(issuer), scopes: "cabinet.write" });
 	});
 
 	it("fetches scopes from resource_metadata, and returns undefined when the fetch fails or lacks scopes", async () => {
@@ -344,7 +414,7 @@ describe("resource_metadata chain", () => {
 });
 
 it("resolves a relative Mcp-Auth-Server against the server URL, and only with one", () => {
-	const error = new Error("HTTP 401: WWW-Authenticate: Bearer; Mcp-Auth-Server: /my-service/oauth");
+	const error = new Error("HTTP 401: denied [WWW-Authenticate: Bearer; Mcp-Auth-Server: /my-service/oauth]");
 	expect(extractMcpAuthServerUrl(error)).toBeUndefined();
 	expect(extractMcpAuthServerUrl(error, "https://gateway.example.com/my-service/mcp")).toBe(
 		"https://gateway.example.com/my-service/oauth",

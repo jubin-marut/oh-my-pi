@@ -212,9 +212,22 @@ function describeWaitedIds(ids: readonly string[], noun: string): string | undef
  * jobs, child agents, queued results or peer messages); short enough for a
  * narrow terminal.
  */
-function formatAsyncWaitLabel(sources: WakeSources | undefined): string {
+function formatAsyncWaitLabel(
+	sources: WakeSources | undefined,
+	waitingFor: (jobId: string) => readonly string[] | undefined,
+): string {
+	const jobs: string[] = [];
+	const calls: string[] = [];
+	for (const id of sources?.jobs ?? []) {
+		const waits = waitingFor(id);
+		if (waits?.length) {
+			for (const wait of waits) calls.push(previewLine(sanitizeText(wait), TRUNCATE_LENGTHS.LINE));
+		} else jobs.push(id);
+	}
+	const moreCalls = calls.length - ASYNC_WAIT_LISTED_IDS;
 	const parts = [
-		describeWaitedIds(sources?.jobs ?? [], "background job"),
+		calls.length ? calls.slice(0, ASYNC_WAIT_LISTED_IDS).join(", ") + (moreCalls > 0 ? ` +${moreCalls}` : "") : undefined,
+		describeWaitedIds(jobs, "background job"),
 		describeWaitedIds(sources?.agents ?? [], "agent"),
 	].filter(part => part !== undefined);
 	if (parts.length > 0) return `Waiting for ${parts.join("; ")}`;
@@ -2644,7 +2657,9 @@ export class EventController {
 		if (this.ctx.viewSession !== session || !this.isAwaitingAsyncWork()) return;
 		this.#showingAsyncWait = true;
 		this.ctx.ensureWorkingRow();
-		this.ctx.setWorkingMessage(() => formatAsyncWaitLabel(session.wakeSources));
+		this.ctx.setWorkingMessage(() =>
+			formatAsyncWaitLabel(session.wakeSources, id => session.asyncJobManager?.getJob(id)?.process?.waitingFor?.()),
+		);
 	}
 
 	/**

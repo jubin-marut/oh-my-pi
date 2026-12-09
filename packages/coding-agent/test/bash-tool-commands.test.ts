@@ -4,7 +4,8 @@
  * records, images, precedence over the session's functions and aliases, and the
  * runners that never see tool commands (pty, client terminals).
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,6 +17,11 @@ import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/typ
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
+import { MCP_DURABLE_STATUS_METHOD, MCP_STATUS_METHOD, OmpMeta } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
+import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -25,16 +31,69 @@ import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-m
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
+import { FakeHost, REMOTE_SPEC } from "./mcp-host/link-fake-host";
+import { stdioSpec } from "./mcp-host/scripted";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
 const flagSchema = type({ flag: "string" });
 
 let cwd: string;
+let snapshotDir: string;
+
+beforeAll(async () => {
+	// The publisher uses one path for the lifetime of the process.
+	snapshotDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-wait-snapshots-"));
+});
+
+afterAll(async () => {
+	await fs.rm(snapshotDir, { recursive: true, force: true });
+});
 
 beforeEach(async () => {
 	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-tool-commands-"));
 });
+
+interface WaitSnapshot {
+	active: {
+		mcp_request_id: number | null;
+		tool_call_id: string;
+		transport_state: string | null;
+		wait_kind: "mcp" | "background_job";
+		parent_job_id: string | null;
+	}[];
+	recent: WaitSnapshot["active"];
+}
+
+/** Subscribe before reading, so a rename between reads cannot lose the notification. */
+async function nextSnapshot(
+	file: string,
+	matches: (snapshot: WaitSnapshot) => boolean,
+): Promise<{ raw: string; snapshot: WaitSnapshot }> {
+	const dir = path.dirname(file);
+	const basename = path.basename(file);
+	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+	let changed = Promise.withResolvers<void>();
+	const watcher = watch(dir, { persistent: false }, (_event, name) => {
+		if (name === null || name === basename) changed.resolve();
+	});
+	try {
+		for (;;) {
+			const raw = await fs.readFile(file, "utf8").catch(error => {
+				if (error.code === "ENOENT") return undefined;
+				throw error;
+			});
+			if (raw !== undefined) {
+				const snapshot: WaitSnapshot = JSON.parse(raw);
+				if (matches(snapshot)) return { raw, snapshot };
+			}
+			await changed.promise;
+			changed = Promise.withResolvers<void>();
+		}
+	} finally {
+		watcher.close();
+	}
+}
 
 afterEach(async () => {
 	releaseShellSessions(cwd);
@@ -107,7 +166,353 @@ async function run(tool: BashTool, command: string, context?: AgentToolContext) 
 	return { result, text };
 }
 
+/** Capture only the MCP cap during synchronous tool entry; leave startup and I/O on real timers. */
+function holdToolDeadline(tool: MCPTool, timeout: number): () => void {
+	let expire: (() => void) | undefined;
+	const execute = tool.execute.bind(tool);
+	const entry = spyOn(tool, "execute").mockImplementation((...args) => {
+		entry.mockRestore();
+		const schedule = globalThis.setTimeout;
+		const timer = spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, delay?: number, ...rest: unknown[]) => {
+			if (delay !== timeout || expire !== undefined) return schedule(fn, delay, ...rest);
+			expire = fn;
+			// No real alarm remains armed; MCPTool can still clear this handle.
+			const handle = schedule(() => {}, 0);
+			clearTimeout(handle);
+			return handle;
+		}) as typeof setTimeout);
+		try {
+			return execute(...args);
+		} finally {
+			timer.mockRestore();
+		}
+	});
+	return () => {
+		if (!expire) throw new Error("MCP tool did not install its deadline");
+		expire();
+	};
+}
+
 describe.skipIf(process.platform === "win32")("tool commands in the bash tool", () => {
+	it.each([
+		{ source: "MCP", timeout: 250, bashTimeout: 0, seconds: "0.25" },
+		{ source: "Bash", timeout: 5_000, bashTimeout: 1, seconds: undefined },
+	])("names a silent MCP command in the background and reports the $source timeout without replay", async ({
+		timeout,
+		bashTimeout,
+		seconds,
+	}) => {
+		const host = new FakeHost();
+		const link = new HostLink({
+			name: "fixture",
+			spec: REMOTE_SPEC,
+			instance: "shell-test",
+			roots: () => [],
+			idleMs: 1_000,
+			access: host,
+		});
+		const jobs = new AsyncJobManager({});
+		const settled = Promise.withResolvers<void>();
+		const unsubscribe = jobs.onJobSettled(settled.resolve);
+		const previousLogPath = process.env.OMP_APPROVAL_LOG_PATH;
+		if (seconds) process.env.OMP_APPROVAL_LOG_PATH = path.join(snapshotDir, "approval-prompts.jsonl");
+		try {
+			await link.connect();
+			const connection: MCPServerConnection = {
+				name: "fixture",
+				config: { type: "http", url: REMOTE_SPEC.url, timeout },
+				transport: link,
+				serverInfo: { name: "fixture", version: "1" },
+				capabilities: { tools: {} },
+			};
+			const reconnect = spyOn(link, "connect");
+			const mcp = new MCPTool(connection, {
+				name: "checkpoint",
+				inputSchema: { type: "object", properties: { note: { type: "string" } } },
+			}, async () => {
+				await link.connect();
+				return connection;
+			});
+			const expire = seconds ? holdToolDeadline(mcp, timeout) : undefined;
+			const mounted = CustomToolAdapter.wrap(mcp, agentContext);
+			const bash = new BashTool(bashSession([mounted], { asyncJobManager: jobs }));
+			const started = await bash.execute(
+				"mcp-bash",
+				{ command: `${mounted.name} --note private-payload`, async: true, timeout: bashTimeout },
+				undefined,
+				undefined,
+				agentContext(),
+			);
+			const jobId = started.details?.async?.jobId;
+			if (!jobId) throw new Error("expected a background job");
+			const request = await host.tunnel.next("tools/call");
+			expect(jobs.getJob(jobId)?.process?.waitingFor?.()).toEqual(["MCP fixture/checkpoint"]);
+			const snapshot = path.join(snapshotDir, "runtime-waits", `${process.pid}.json`);
+			if (expire) {
+				const live = await nextSnapshot(snapshot, data =>
+					data.active.some(row => row.parent_job_id === jobId && row.mcp_request_id === request.id) &&
+					data.active.some(row => row.parent_job_id === jobId && row.wait_kind === "background_job"),
+				);
+				expect(live.raw).not.toContain("private-payload");
+				expect(live.snapshot.active).toEqual(expect.arrayContaining([
+					expect.objectContaining({ wait_kind: "background_job", parent_job_id: jobId, outcome: "pending" }),
+					expect.objectContaining({
+						wait_kind: "mcp",
+						parent_job_id: jobId,
+						mcp_server: "fixture",
+						mcp_method: "checkpoint",
+						mcp_request_id: request.id,
+						deadline_at: expect.any(Number),
+						transport_state: "attached",
+						outcome: "pending",
+					}),
+				]));
+				expire();
+			}
+			await settled.promise;
+			expect(jobs.getJob(jobId)?.status).toBe("failed");
+			const error = jobs.getJob(jobId)?.errorText;
+			expect(error).toMatch(/result unknown: MCP fixture\/checkpoint did not answer within (?:0\.\d+|1) s \(connection: attached\)/);
+			if (seconds) expect(error).toContain(`within ${seconds} s`);
+			if (seconds) {
+				const { snapshot: finished } = await nextSnapshot(snapshot, data =>
+					data.active.length === 0 && data.recent.some(row => row.parent_job_id === jobId && row.mcp_request_id === request.id),
+				);
+				expect(finished.active).toEqual([]);
+				expect(finished.recent).toContainEqual(expect.objectContaining({
+					wait_kind: "mcp",
+					parent_job_id: jobId,
+					mcp_request_id: request.id,
+					outcome: "timed_out",
+					execution_outcome: "unknown",
+				}));
+			}
+			expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
+			expect(reconnect).not.toHaveBeenCalled();
+		} finally {
+			unsubscribe();
+			if (previousLogPath === undefined) delete process.env.OMP_APPROVAL_LOG_PATH;
+			else process.env.OMP_APPROVAL_LOG_PATH = previousLogPath;
+			await link.close();
+			await jobs.dispose();
+		}
+	});
+
+	it("persists the completed MCP reply even when the adapter's terminal status arrives later", async () => {
+		const host = new FakeHost();
+		const spec = { ...stdioSpec("fixture"), stateful: true };
+		const link = new HostLink({ name: "durable", spec, instance: "snapshot", roots: () => [], idleMs: 1_000, access: host });
+		const savedLogPath = process.env.OMP_APPROVAL_LOG_PATH;
+		process.env.OMP_APPROVAL_LOG_PATH = path.join(snapshotDir, "approval-prompts.jsonl");
+		try {
+			await link.connect();
+			const pid = 51;
+			host.tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "running", pid, links: 1 } });
+			const status = (running: boolean) => host.tunnel.push({
+				method: MCP_DURABLE_STATUS_METHOD,
+				params: {
+					[OmpMeta.childPid]: pid,
+					link_generation: 1,
+					observed_at: "2026-12-08T23:00:00Z",
+					adapter_state: running ? "rpc_inflight" : "held",
+					connection_state: running ? "rpc_inflight" : "connected",
+					role_hold: "held",
+					listener_state: "active",
+					rpc_inflight: running ? {} : null,
+				},
+			});
+			const connection: MCPServerConnection = {
+				name: "durable",
+				config: { type: "stdio", command: spec.command },
+				transport: link,
+				serverInfo: { name: "fixture", version: "1" },
+				capabilities: { tools: {} },
+			};
+			const tool = new MCPTool(connection, { name: "checkpoint", inputSchema: { type: "object" } });
+			const call = tool.execute("checkpoint-before-status", {}, undefined, agentContext());
+			const request = await host.tunnel.next("tools/call");
+			status(true);
+			expect(link.connectionState).toBe("RPC in flight");
+			const snapshot = path.join(snapshotDir, "runtime-waits", `${process.pid}.json`);
+			const matches = (entry: WaitSnapshot["recent"][number]) => entry.tool_call_id === "checkpoint-before-status";
+			await nextSnapshot(snapshot, data =>
+				data.active.some(row => matches(row) && row.transport_state === "RPC in flight"),
+			);
+
+			host.tunnel.push({ id: request.id, result: { content: [{ type: "text", text: "checkpoint applied" }] } });
+			expect((await call).content).toEqual([{ type: "text", text: "checkpoint applied" }]);
+			const { snapshot: terminal } = await nextSnapshot(snapshot, data => data.recent.some(matches));
+			expect(link.connectionState).toBe("RPC in flight");
+			const record = terminal.recent.find(matches);
+			expect(record).toMatchObject({
+				outcome: "completed",
+				execution_outcome: null,
+				transport_state: "attached",
+				mcp_request_id: request.id,
+			});
+			status(false);
+			expect(link.connectionState).toBe("running");
+			const afterNotice: WaitSnapshot = await Bun.file(snapshot).json();
+			expect(afterNotice.active.some(matches)).toBe(false);
+			expect(afterNotice.recent.find(matches)).toEqual(record);
+		} finally {
+			if (savedLogPath === undefined) delete process.env.OMP_APPROVAL_LOG_PATH;
+			else process.env.OMP_APPROVAL_LOG_PATH = savedLogPath;
+			await link.close();
+		}
+	});
+
+	it.each([
+		{
+			label: "structured",
+			message: 'error: no reply (Bearer example-value) | {"outcome":"unknown","idempotency_key":"private-value"}',
+			outcome: '"outcome":"unknown"',
+		},
+		{
+			label: "unframed with a space",
+			message: "error: result unknown | idempotency_key: private-value example-value",
+			outcome: "result unknown",
+		},
+		{
+			label: "unframed with a semicolon",
+			message: "error: result unknown | idempotency_key: private-value;example-value",
+			outcome: "result unknown",
+		},
+		{
+			label: "multiline Bearer",
+			message: "error: result unknown (Bearer\n  example-value)",
+			outcome: "result unknown",
+		},
+		{
+			label: "multiline Basic",
+			message: "error: result unknown (Basic\r\n\texample-value==)",
+			outcome: "result unknown",
+		},
+		...["n", "r", "t", "u000a"].flatMap((escape, index) => [
+			{
+				label: `escaped ${escape} after an auth scheme`,
+				message: `error: result unknown (${index % 2 === 0 ? "Bearer" : "Basic"}\\${escape}example-value)`,
+				outcome: "result unknown",
+			},
+			{
+				label: `escaped ${escape} after a replay-key name`,
+				message: String.raw`error: result unknown | \"idempotency_key\"${`\\${escape}`}: \"example-value\\\"private-value\"`,
+				outcome: "result unknown",
+			},
+		]),
+		{
+			label: "JSON diagnostic with a quoted credential",
+			message: JSON.stringify({ message: 'error: result unknown (Bearer\n"example-value \\"private-value\\"")' }),
+			outcome: "result unknown",
+		},
+		{
+			label: "padded Basic followed by a diagnostic line",
+			message: "error: result unknown\nBasic example-value= \nDiagnostic line should remain",
+			outcome: "Diagnostic line should remain",
+		},
+		{
+			label: "padded Bearer followed by an escaped diagnostic line",
+			message: String.raw`error: result unknown\nBearer example-value=\t\nDiagnostic line should remain`,
+			outcome: "Diagnostic line should remain",
+		},
+		{
+			label: "JSON diagnostic with a credential as a field name",
+			message: JSON.stringify({ message: "result unknown", nested: { "Bearer\nexample-value": "private-value" } }),
+			outcome: "result unknown",
+		},
+		{
+			label: "JSON diagnostic with an escaped scheme in a member name",
+			message: String.raw`{"message":"result unknown","\u0042earer example-value":"private-value"}`,
+			outcome: "result unknown",
+		},
+		{
+			label: "JSON diagnostic with a mixed-case escaped scheme and separator",
+			message: String.raw`{"message":"result unknown","b\u0045aReR\u0020example-value":"private-value"}`,
+			outcome: "result unknown",
+		},
+		{
+			label: "JSON diagnostic with a Unicode-escaped Basic member name",
+			message: String.raw`{"message":"result unknown","\u0042aSiC\u0020example-value==":"private-value"}`,
+			outcome: "result unknown",
+		},
+		{
+			label: "JSON diagnostic with a double-escaped member name or URL key",
+			message: String.raw`{"message":"result unknown","\\u0042earer\\u0020example-value":"private-value","https://example.test/key?token=example-value":"private-value"}`,
+			outcome: "result unknown",
+		},
+		{
+			label: "malformed JSON diagnostic",
+			message: String.raw`error: result unknown | {"api-key=example-value":"private-value`,
+			outcome: "[redacted invalid MCP error JSON]",
+		},
+	])("keeps a $label credential out of tool results and mounted-command stderr", async ({ message, outcome }) => {
+		const diagnosticData = {
+			status: 429,
+			request_id: "fixture-request",
+			raw_metadata: [{
+				"synthetic token": "private-value",
+				"Bearer\nexample-value": "private-value",
+				[String.raw`\\u0042earer\\u0020example-value`]: "private-value",
+				"https://example.test/key?token=example-value": "private-value",
+			}],
+		};
+		const host = new FakeHost();
+		const link = new HostLink({
+			name: "durable",
+			spec: REMOTE_SPEC,
+			instance: "redaction-test",
+			roots: () => [],
+			idleMs: 1_000,
+			access: host,
+		});
+		try {
+			host.answer = (request, tunnel) => {
+				if (request.method !== "tools/call") return;
+				tunnel.push({
+					id: request.id,
+					result: {
+						isError: true,
+						content: [{ type: "text", text: message }],
+						structuredContent: diagnosticData,
+						_meta: { raw_metadata: diagnosticData },
+					},
+				});
+			};
+			await link.connect();
+			const connection: MCPServerConnection = {
+				name: "durable",
+				config: { type: "http", url: REMOTE_SPEC.url },
+				transport: link,
+				serverInfo: { name: "fixture", version: "1" },
+				capabilities: { tools: {} },
+			};
+			const context = agentContext();
+			const mcp = new MCPTool(connection, { name: "durable_checkpoint", inputSchema: { type: "object" } });
+			const direct = await mcp.execute("direct-checkpoint", {}, undefined, context);
+			const mounted = CustomToolAdapter.wrap(mcp, agentContext);
+			const { result } = await run(
+				new BashTool(bashSession([mounted])),
+				`${mounted.name} >stdout.txt 2>stderr.txt`,
+				context,
+			);
+			expect(result.isError).toBe(true);
+			expect(await Bun.file(path.join(cwd, "stdout.txt")).text()).toBe("");
+			const stderr = await Bun.file(path.join(cwd, "stderr.txt")).text();
+			expect(direct.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(outcome) });
+			expect(stderr).toContain(outcome);
+			const safeDiagnostic = { status: 429, request_id: "fixture-request", raw_metadata: [{}] };
+			expect(direct.details?.structuredContent).toEqual(safeDiagnostic);
+			expect(direct.details?.mcpMeta).toEqual({ raw_metadata: safeDiagnostic });
+			expect(stderr).toContain("fixture-request");
+			for (const rendered of [JSON.stringify(direct), stderr]) {
+				expect(rendered).not.toContain("private-value");
+				expect(rendered).not.toContain("example-value");
+			}
+		} finally {
+			await link.close();
+		}
+	});
+
 	it("pipes an adopted service's log tail and unregisters it without stopping the process", async () => {
 		const daemon = await IsolatedDaemon.create();
 		const output = path.join(cwd, "service.log");

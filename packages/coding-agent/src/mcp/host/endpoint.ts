@@ -37,6 +37,7 @@ import {
 	encodeJsonLine,
 	JsonLineDecoder,
 	matchesMcpLease,
+	MCP_DURABLE_STATUS_METHOD,
 	MCP_NO_STORE,
 	MCP_OWN_TOOL_LEASE_CHANGED,
 	MCP_RESTART_METHOD,
@@ -535,6 +536,24 @@ export class McpEndpoint implements ModuleUnit {
 				for (const link of this.#links) return link.roots;
 				return [];
 			},
+			durableStatus: this.#spec.transport === "stdio" && this.#spec.stateful
+				? (pid, params) => {
+						if (pid !== undefined && this.#current?.peer.pid === pid && this.#state === "running") {
+							const frame = notification(MCP_DURABLE_STATUS_METHOD, {
+								adapter_state: params.adapter_state,
+								connection_state: params.connection_state,
+								role_hold: params.role_hold,
+								listener_state: params.listener_state,
+								// Keep malformed fields distinguishable without relaying their contents.
+								rpc_inflight: params.rpc_inflight === null ? null : isRecord(params.rpc_inflight) ? {} : false,
+								observed_at: params.observed_at,
+								link_generation: params.link_generation,
+								[OmpMeta.childPid]: pid,
+							});
+							for (const link of this.#links) link.send(frame);
+						}
+					}
+				: undefined,
 		};
 		const restore = options.restore;
 		if (restore) {

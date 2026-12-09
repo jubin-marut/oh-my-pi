@@ -25,13 +25,13 @@ import type { UnitPolicy } from "../../daemon/daemon-types";
 import type { ModuleTunnel } from "../../daemon/module";
 import type { McpLeaseSnapshot } from "../../daemon/protocol";
 import { isRecord, stableStringifyJson } from "@oh-my-pi/pi-utils";
-import { MCPTransportError } from "../errors";
+import { createMCPJsonRpcError, MCPTransportError, type MCPTransportKind, parseLegacyMCPHttpAuth } from "../errors";
 import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
 /** Daemon unit kind and `call` module name. */
 export const MCP_MODULE_KIND = "mcp";
-/** `mcp` module protocol version advertised in the daemon's caps. */
-export const MCP_MODULE_VERSION = 1;
+/** V2 carries structured OAuth challenges rather than relying on display suffixes. */
+export const MCP_MODULE_VERSION = 2;
 
 /**
  * `call("mcp", MCP_RESOLVE_METHOD, McpServerSpec)`: the server's era, probing
@@ -100,7 +100,7 @@ export interface McpResolveResult {
  * session needs the structured failure (an HTTP 401 carries the OAuth
  * challenge). `error` is an {@link encodeHostError} envelope.
  */
-export type McpResolveReply = McpResolveResult | { error: JsonRpcError };
+export type McpResolveReply = McpResolveResult | { error: McpHostWireError };
 
 /**
  * Names of inherited variables that select an account or carry a credential.
@@ -237,6 +237,9 @@ export const MCP_RESTART_METHOD = "omp/restart";
  */
 export const MCP_ROOTS_METHOD = "omp/roots";
 
+/** Sanitized service-side status from a stateful durable MCP subprocess. */
+export const MCP_DURABLE_STATUS_METHOD = "notifications/durable/status";
+
 /** How an upstream went away. */
 export interface McpUpstreamExit {
 	code?: number;
@@ -287,6 +290,11 @@ export function matchesMcpLease(lease: McpLeaseSnapshot | undefined, expected: u
 	);
 }
 
+const HttpAuth = type({ "wwwAuthenticate?": "string", "mcpAuthServer?": "string", "jsonBody?": "string" });
+
+/** Extra metadata on the version 2 host tunnel; not consumed by v1 sessions. */
+type McpHostWireError = JsonRpcError & { httpAuth?: typeof HttpAuth.infer; traceId?: string };
+
 const HostErrorData = type({
 	transport: "'http' | 'stdio' | 'unknown'",
 	stage: "'connect' | 'send' | 'receive' | 'decode' | 'protocol'",
@@ -296,6 +304,8 @@ const HostErrorData = type({
 	"code?": "string | number",
 	"data?": "string",
 	"traceId?": "string",
+	"httpAuth?": HttpAuth,
+	"rpc?": { code: "number", message: "string", "data?": "unknown" },
 	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
 });
 
@@ -303,11 +313,15 @@ const HostErrorData = type({
 export type McpHostErrorData = typeof HostErrorData.infer;
 
 /**
- * The JSON-RPC error a host sends a session for `error`: the server's own
- * error when it has one, else a {@link MCP_HOST_ERROR_CODE} envelope.
+ * Forward the original JSON-RPC code, message and data. HTTP challenge
+ * headers and validated response IDs are additive host-only metadata.
  */
-export function encodeHostError(error: MCPTransportError, exit?: McpUpstreamExit): JsonRpcError {
-	if (error.rpc) return error.rpc;
+export function encodeHostError(error: MCPTransportError, exit?: McpUpstreamExit): McpHostWireError {
+	if (error.rpc) {
+		return error.httpAuth || error.traceId
+			? { ...error.rpc, httpAuth: error.httpAuth, traceId: error.traceId }
+			: error.rpc;
+	}
 	const data: McpHostErrorData = {
 		transport: error.transport,
 		stage: error.stage,
@@ -316,14 +330,25 @@ export function encodeHostError(error: MCPTransportError, exit?: McpUpstreamExit
 		code: error.code,
 		data: error.data,
 		traceId: error.traceId,
+		httpAuth: error.httpAuth,
 		exit,
 	};
 	return { code: MCP_HOST_ERROR_CODE, message: error.message, data };
 }
 
-/** Rebuild the {@link MCPTransportError} behind a {@link MCP_HOST_ERROR_CODE} error; undefined for any other error. */
-export function decodeHostError(error: JsonRpcError): MCPTransportError | undefined {
-	if (error.code !== MCP_HOST_ERROR_CODE) return undefined;
+/** Rebuild a host envelope or a server error carrying the additive HTTP challenge. */
+export function decodeHostError(
+	error: JsonRpcError & { httpAuth?: unknown; traceId?: unknown },
+	transport: MCPTransportKind = "unknown",
+): MCPTransportError | undefined {
+	if (error.code !== MCP_HOST_ERROR_CODE) {
+		const decodedAuth = error.httpAuth === undefined ? undefined : HttpAuth(error.httpAuth);
+		const httpAuth = decodedAuth instanceof type.errors ? undefined : decodedAuth;
+		const traceId = typeof error.traceId === "string" ? error.traceId : undefined;
+		if (httpAuth === undefined && traceId === undefined) return undefined;
+		const { code, message, data } = error;
+		return createMCPJsonRpcError(transport, { code, message, data }, traceId, httpAuth);
+	}
 	const data = HostErrorData(error.data);
 	if (data instanceof type.errors) return undefined;
 	return new MCPTransportError({
@@ -335,6 +360,12 @@ export function decodeHostError(error: JsonRpcError): MCPTransportError | undefi
 		code: data.code,
 		data: data.data,
 		traceId: data.traceId,
+		httpAuth:
+			data.httpAuth ??
+			(data.failure === "http_status" && (data.code === 401 || data.code === 403)
+				? parseLegacyMCPHttpAuth(error.message)
+				: undefined),
+		rpc: data.rpc,
 	});
 }
 

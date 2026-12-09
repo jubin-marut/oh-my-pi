@@ -64,15 +64,23 @@ describe("MCP per-request timeout", () => {
 		});
 	});
 
-	test("raises a tool call's deadline to the wait its arguments request", () => {
+	test("respects a configured cap even when the tool requests a longer wait", () => {
 		delete process.env.OMP_MCP_TIMEOUT_MS;
-		const call = (args: Record<string, unknown>) =>
-			resolveMCPRequestDeadline(30_000, "tools/call", { arguments: args }).timeoutMs;
-		expect(call({ timeout: 1_500_000 })).toBe(1_530_000);
-		expect(call({ timeoutInSeconds: 120 })).toBe(150_000);
-		expect(call({ wait_seconds: 45 })).toBe(75_000);
-		expect(call({ timeout_ms: 90_000 })).toBe(120_000);
-		expect(call({ timeout: 5 })).toBe(35_000);
-		expect(call({ limit: 999_999 })).toBe(30_000);
+		expect(resolveMCPRequestDeadline(30_000, "tools/call", { arguments: { timeoutInSeconds: 120 } })).toEqual({
+			timeoutMs: 30_000,
+			maxTotalMs: 30_000,
+		});
+	});
+
+	test("zero keeps tool calls bounded and a long tool-provided wait can raise the default", () => {
+		setTimeoutOverride("0");
+		expect(resolveMCPRequestDeadline(30_000, "tools/call", { arguments: { timeoutInSeconds: 120 } })).toEqual({
+			timeoutMs: 600_000,
+			maxTotalMs: 3_600_000,
+		});
+		expect(resolveMCPRequestDeadline(undefined, "tools/call", { arguments: { wait_seconds: 750 } })).toEqual({
+			timeoutMs: 780_000,
+			maxTotalMs: 3_600_000,
+		});
 	});
 });

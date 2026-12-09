@@ -444,10 +444,11 @@ export async function resolveMcpOAuthEndpointsFromServer(
 	// Tool calls can carry richer RFC 6750/RFC 9728 hints than the original
 	// connection error. Feed those hints through the same analyzer so
 	// resource_metadata and scope reach protected-resource discovery.
-	const authError = opts.authChallenge
-		? new Error(`${connectionError?.message ?? "HTTP 401"}\n${opts.authChallenge.wwwAuthenticate.join("\n")}`)
-		: connectionError!;
-	const authResult = analyzeAuthError(authError, "url" in config ? config.url : undefined);
+	const authResult = analyzeAuthError(
+		connectionError ?? new Error("HTTP 401"),
+		"url" in config ? config.url : undefined,
+		opts.authChallenge?.wwwAuthenticate,
+	);
 	let oauth = authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {

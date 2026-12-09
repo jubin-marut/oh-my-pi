@@ -20,6 +20,12 @@ export type MCPFailureClass =
 	| "closed"
 	| "unknown";
 
+interface MCPHttpAuth {
+	wwwAuthenticate?: string;
+	mcpAuthServer?: string;
+	jsonBody?: string;
+}
+
 interface MCPTransportErrorOptions {
 	transport: MCPTransportKind;
 	stage: MCPFailureStage;
@@ -29,6 +35,7 @@ interface MCPTransportErrorOptions {
 	code?: string | number;
 	data?: string;
 	traceId?: string;
+	httpAuth?: MCPHttpAuth;
 	rpc?: JsonRpcError;
 	cause?: unknown;
 }
@@ -44,8 +51,37 @@ const FETCH_VERBOSE_ADVICE =
 // Substring match, not exact: compound names (`client_secret`, `clientSecret`,
 // `private_key`, `signingSecret`, `access_token`) must classify as secrets so
 // their values never reach the exposed `data:` diagnostic.
-const SECRET_KEY =
+const SENSITIVE_KEY =
 	/(?:authorization|bearer|cookie|secret|passw(?:or)?d|pwd|token|credential|api[-_]?key|private[-_]?key|access[-_]?key|signature)/i;
+// Tool errors can contain JSON-escaped whitespace even outside a JSON envelope.
+const ESCAPED_SPACE = String.raw`\\(?:[nrt]|u000[9ad])`;
+const ERROR_SPACE = String.raw`(?:\s|${ESCAPED_SPACE})`;
+const AUTH_PARAM_SPACE = String.raw`(?:[ \t]|\\(?:t|u0009))`;
+const DOUBLE_QUOTED = String.raw`"(?:\\.|[^"\\])*"`;
+const SENSITIVE_FIELD = new RegExp(
+	String.raw`(\b[\w-]*${SENSITIVE_KEY.source}[\w-]*["']?${ERROR_SPACE}*[:=]${ERROR_SPACE}*)(?!\[redacted\])(${DOUBLE_QUOTED}|'(?:\\.|[^'\\])*'|[^\s&,;}\]]+)`,
+	"gi",
+);
+const REPLAY_KEY = /(?:idempotency|dedup(?:e|lication)?|retry|replay)[-_]?(?:key|token)/i;
+const REPLAY_FIELD = new RegExp(
+	String.raw`(?<![\w-])(?:\\?["'])?[\w-]*${REPLAY_KEY.source}[\w-]*(?:\\?["'])?${ERROR_SPACE}*[:=]`,
+	"i",
+);
+const AUTH_SCHEME = String.raw`(?:\b|(?<=${ESCAPED_SPACE}))(Bearer|Basic)${ERROR_SPACE}+`;
+const AUTH_CREDENTIAL = new RegExp(
+	// Accept token68 or a quoted value, not a WWW-Authenticate parameter.
+	// An unframed escaped quote has no reliable boundary, so withhold its tail.
+	String.raw`${AUTH_SCHEME}(?![\w-]+${AUTH_PARAM_SPACE}*=${AUTH_PARAM_SPACE}*(?:\\?["']|[^=\\\s,;)\]]))(?:${DOUBLE_QUOTED}|[\w.~+/-]+=*(?=$|[\s,;)\]"'\\])|\\"[\s\S]*)`,
+	"gi",
+);
+const ERROR_JSON = /(?:^\s*(?:(?:HTTP \d{3}|MCP error -?\d+|error):\s*)?| \|\s*)(?=[{\["])/i;
+const HTTP_STATUS_LINE = /^[ \t]*(HTTP(?:\/\d+(?:\.\d+)?)?[ \t]+(\d{3}))(?=[: \t\r\n]|$)/i;
+const HTTP_HEADER_BREAK = /\r?\n\r?\n/;
+const DISPLAY_AUTH_PARAM = /^(?:realm|scopes?|error|resource_metadata)$/;
+const LEGACY_AUTH_SUFFIX =
+	/ \[(?:WWW-Authenticate: ([^\r\n]*?)(?:; Mcp-Auth-Server: ([^;\]\s]+))?|Mcp-Auth-Server: ([^;\]\s]+))\]$/i;
+const INVALID_ERROR_JSON = "[redacted invalid MCP error JSON]";
+const KEY_ESCAPE = /\\+(?:u([0-9a-f]{4})|([nrt/]))/gi;
 const TRACE_KEYS = /^(?:trace[-_]?id|request[-_]?id|correlation[-_]?id|traceparent)$/i;
 
 export class MCPTransportError extends Error {
@@ -70,6 +106,12 @@ export class MCPTransportError extends Error {
 	 * redacted {@link data} string cannot.
 	 */
 	readonly rpc: JsonRpcError | undefined;
+	readonly #httpAuth: MCPTransportErrorOptions["httpAuth"];
+
+	/** Challenge headers for OAuth control flow, separate from sanitized display text. */
+	get httpAuth(): MCPTransportErrorOptions["httpAuth"] {
+		return this.#httpAuth;
+	}
 
 	constructor(options: MCPTransportErrorOptions) {
 		super(
@@ -83,9 +125,26 @@ export class MCPTransportError extends Error {
 		this.retryable = options.retryable;
 		this.code = options.code;
 		this.data = options.data;
-		this.traceId = options.traceId;
+		this.traceId = safeTraceId(options.traceId);
 		this.rpc = options.rpc;
+		this.#httpAuth = options.httpAuth;
 	}
+}
+
+/** Read the older daemon's auth envelope from the wire message, before display redaction. */
+export function parseLegacyMCPHttpAuth(message: string): MCPHttpAuth {
+	// Only the old daemon's exact suffix is header data; an unframed
+	// mention of WWW-Authenticate in the body is not a refusal to step up.
+	const packed = LEGACY_AUTH_SUFFIX.exec(message);
+	const wwwAuthenticate = packed?.[1];
+	const mcpAuthServer = packed?.[2] ?? packed?.[3];
+	const jsonBody = (packed ? message.slice(0, packed.index) : message).match(/\{[\s\S]*\}/)?.[0];
+	return { wwwAuthenticate, mcpAuthServer, jsonBody };
+}
+
+/** The call's local wait expired; it may still have had an effect at the server. */
+export function mcpToolTimeoutMessage(label: string, limitMs: number, connection: string): string {
+	return `result unknown: MCP ${label} did not answer within ${limitMs / 1000} s (connection: ${connection})`;
 }
 
 /** Prevent replay once a request may have reached the server. */
@@ -100,6 +159,7 @@ export function nonRetryableMCPTransportError(error: MCPTransportError): MCPTran
 		code: error.code,
 		data: error.data,
 		traceId: error.traceId,
+		httpAuth: error.httpAuth,
 		rpc: error.rpc,
 		cause: error,
 	});
@@ -111,27 +171,195 @@ function errorCode(error: unknown): string | number | undefined {
 	return error.cause === undefined ? undefined : errorCode(error.cause);
 }
 
-function sanitizeDiagnosticText(value: string, maxChars: number): string {
+/** Keep a tool error's reason and outcome without exposing credentials or replay keys. */
+export function redactMCPErrorText(value: string): string {
+	return redactDiagnosticText(value, 0);
+}
+
+function redactDiagnosticText(value: string, depth: number): string {
+	const http = redactHttpDiagnosticBlock(value, depth);
+	if (http !== undefined) return http;
+	const envelope = ERROR_JSON.exec(value);
+	if (envelope !== null) {
+		const start = envelope.index + envelope[0].length;
+		const prefix = value.slice(0, start);
+		if (!REPLAY_FIELD.test(prefix)) {
+			return redactPlainMCPErrorText(prefix) + redactDiagnosticJson(value.slice(start), depth);
+		}
+	}
+	return redactPlainMCPErrorText(value);
+}
+
+function redactDiagnosticJson(value: string, depth: number): string {
+	try {
+		// Decode before inspecting names and values, including Unicode-escaped names.
+		return JSON.stringify(sanitizeData(JSON.parse(value), depth + 1, new WeakSet()));
+	} catch {
+		return INVALID_ERROR_JSON;
+	}
+}
+
+/** A full HTTP diagnostic is a status line, a header block and a separate body. */
+function redactHttpDiagnosticBlock(value: string, depth: number): string | undefined {
+	const status = HTTP_STATUS_LINE.exec(value);
+	if (!status) return undefined;
+	const lineEnd = value.indexOf("\n", status[0].length);
+	if (lineEnd === -1) return undefined;
+	// A colon-framed JSON body on the status line is not a second header block.
+	if (ERROR_JSON.exec(value)?.index === 0) return undefined;
+	const boundary = HTTP_HEADER_BREAK.exec(value);
+	if (!boundary) return undefined;
+
+	const lines = [status[1]];
+	for (const line of value.slice(lineEnd + 1, boundary.index).split(/\r?\n/)) {
+		const field = /^([a-z][a-z\d-]*):[ \t]*(.*)$/i.exec(line);
+		if (!field) continue;
+		const [, name, input] = field;
+		const key = name.toLowerCase();
+		if (key === "www-authenticate") {
+			lines.push(`${name}: ${displayAuthChallenges(input)}`);
+		} else if (TRACE_KEYS.test(key.replace(/^x-/, ""))) {
+			const id = safeTraceId(input);
+			if (id) lines.push(`${name}: ${id}`);
+		} else if (key === "content-type") {
+			const mediaType = /^[\w.+-]+\/[\w.+-]+/.exec(input)?.[0];
+			if (mediaType) lines.push(`${name}: ${mediaType}`);
+		} else if (/^(?:authorization|proxy-authorization|set-cookie|cookie|(?:x-)?api-key)$/i.test(key)) {
+			lines.push(`${name}: [redacted]`);
+		}
+	}
+	const newline = boundary[0].startsWith("\r") ? "\r\n" : "\n";
+	return lines.join(newline) + newline + newline + redactDiagnosticJson(value.slice(boundary.index + boundary[0].length), depth);
+}
+
+function displayAuthChallenges(value: string): string {
+	// A comma outside a quoted string starts another challenge only if the
+	// next item is not an auth-param. Never scan past an unterminated quote.
+	const item = /(?:[^",]+|"(?:\\.|[^"\\])*")*/y;
+	const parameterStart = /[ \t]*[!#$%&'*+.^_`|~\w-]+[ \t]*=/y;
+	// Empty HTTP list members can occur before, between or after challenges.
+	const separators = /[ \t,]*/y;
+	const challenges: string[] = [];
+	separators.exec(value);
+	let start = separators.lastIndex;
+	let position = start;
+	while (position < value.length) {
+		item.lastIndex = position;
+		item.exec(value);
+		if (item.lastIndex === value.length) break;
+		if (value[item.lastIndex] !== ",") return "[redacted]";
+		const end = item.lastIndex;
+		separators.lastIndex = end + 1;
+		separators.exec(value);
+		position = separators.lastIndex;
+		parameterStart.lastIndex = position;
+		if (parameterStart.test(value)) continue;
+		const display = displayAuthChallenge(value.slice(start, end).trim());
+		if (display === undefined) return "[redacted]";
+		challenges.push(display);
+		start = position;
+	}
+	if (start < value.length) {
+		const display = displayAuthChallenge(value.slice(start).trim());
+		if (display === undefined) return "[redacted]";
+		challenges.push(display);
+	}
+	return challenges.length ? challenges.join(", ") : "[redacted]";
+}
+
+function displayAuthChallenge(value: string): string | undefined {
+	if (value === "[redacted]") return value;
+	const scheme = /^[!#$%&'*+.^_`|~\w-]+(?=[ \t]|$)/.exec(value)?.[0];
+	if (!scheme) return undefined;
+	const known = /^(?:Bearer|Basic|Digest|Negotiate)$/i.test(scheme);
+	const payload = value.slice(scheme.length).trim();
+	if (payload === "") return known ? scheme : "[redacted]";
+	// A standalone token68 is a credential, never an auth parameter.
+	if (payload === "[redacted]" || /^[\w.~+/-]+=*$/.test(payload)) return known ? `${scheme} [redacted]` : "[redacted]";
+	const parameter = /[ \t,]+([!#$%&'*+.^_`|~\w-]+)[ \t]*=[ \t]*("(?:\\.|[^"\\])*"|[!#$%&'*+.^_`|~\w-]+)(?=[ \t]*(?:,|$))/y;
+	let position = scheme.length;
+	let repeated = false;
+	const parameters = new Map<string, string | undefined>();
+	for (;;) {
+		parameter.lastIndex = position;
+		const match = parameter.exec(value);
+		if (!match) break;
+		position = parameter.lastIndex;
+		const name = match[1].toLowerCase();
+		// RFC 9110 allows one occurrence of each case-insensitive auth-param name.
+		if (parameters.has(name)) repeated = true;
+		else parameters.set(name, known && DISPLAY_AUTH_PARAM.test(name) ? match[2] : undefined);
+	}
+	// Validate the entire challenge before rendering any of its values.
+	if (position !== value.length) return undefined;
+	if (repeated || !known) return "[redacted]";
+	const fields: string[] = [];
+	let withheld = false;
+	for (const [name, raw] of parameters) {
+		if (raw === undefined) {
+			withheld = true;
+			continue;
+		}
+		let text = raw.startsWith('"') ? raw.slice(1, -1).replace(/\\(.)/g, "$1") : raw;
+		if (name === "resource_metadata") {
+			const url = URL.parse(text);
+			if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
+				withheld = true;
+				continue;
+			}
+			url.username = url.password = url.search = url.hash = "";
+			text = url.href;
+		}
+		fields.push(`${name}=${JSON.stringify(redactPlainMCPErrorText(text))}`);
+	}
+	if (withheld) fields.push("[redacted]");
+	return fields.length ? `${scheme} ${fields.join(", ")}` : scheme;
+}
+
+function redactPlainMCPErrorText(value: string): string {
+	const replay = REPLAY_FIELD.exec(value);
+	// Without framing, pipes, spaces and newlines can all be part of the
+	// caller's key, even if the suffix looks like an independent receipt.
+	if (replay !== null) value = `${value.slice(0, replay.index)}[replay key redacted]`;
+	return value
+		.replace(AUTH_CREDENTIAL, "$1 [redacted]")
+		.replace(/([?&](?:access[-_]?token|api[-_]?key|key|token|secret|password)=)[^&#\s"']+/gi, "$1[redacted]")
+		.replace(SENSITIVE_FIELD, (_match: string, field: string, token: string) => {
+			const quote = token[0] === '"' || token[0] === "'" ? token[0] : "";
+			return `${field}${quote}[redacted]${quote}`;
+		});
+}
+
+/** A field name can itself contain a pasted credential, not just label one. */
+function omitDiagnosticMember(key: string): boolean {
+	// A JSON wrapper can leave one further escape layer in a decoded name.
+	for (let layer = 0; layer < 2 && key.includes("\\"); layer++) {
+		const decoded = key.replace(KEY_ESCAPE, (_escape, hex: string | undefined, shorthand: string | undefined) =>
+			hex !== undefined ? String.fromCharCode(Number.parseInt(hex, 16)) : shorthand === "/" ? "/" : " ",
+		);
+		if (decoded === key) break;
+		key = decoded;
+	}
 	return (
-		value
-			.replace(FETCH_VERBOSE_ADVICE, "")
-			// A credential is token68 and never contains `"`; `Bearer name="…"` is a
-			// WWW-Authenticate challenge whose params (resource_metadata, scope, error)
-			// drive OAuth discovery, so leave it intact.
-			.replace(/\b(Bearer|Basic)\s+(?![\w.~+/-]+\s*=\s*")[^\s,;]+/gi, "$1 [redacted]")
-			.replace(/([?&](?:access[-_]?token|api[-_]?key|key|token|secret|password)=)[^&#\s]+/gi, "$1[redacted]")
-			.replace(
-				/((?:authorization|api[-_]?key|private[-_]?key|access[-_]?key|token|secret|passw(?:or)?d|pwd|credential)\s*[:=]\s*)[^\s,;}]+/gi,
-				"$1[redacted]",
-			)
-			.slice(0, maxChars)
-			.trim()
+		SENSITIVE_KEY.test(key) ||
+		REPLAY_KEY.test(key) ||
+		key.includes("=") ||
+		/^\s*(?:[a-z][a-z\d+.-]*:)?\/\//i.test(key) ||
+		redactPlainMCPErrorText(key) !== key
 	);
+}
+
+export function redactMCPErrorData(value: unknown): unknown {
+	return value === undefined ? undefined : sanitizeData(value, 0, new WeakSet());
+}
+
+function sanitizeDiagnosticText(value: string, maxChars: number, depth = 0): string {
+	return redactDiagnosticText(value.replace(FETCH_VERBOSE_ADVICE, ""), depth).slice(0, maxChars).trim();
 }
 
 function sanitizeData(value: unknown, depth: number, seen: WeakSet<object>): unknown {
 	if (depth > MAX_DATA_DEPTH) return "[truncated]";
-	if (typeof value === "string") return sanitizeDiagnosticText(value, MAX_DATA_STRING_CHARS);
+	if (typeof value === "string") return sanitizeDiagnosticText(value, MAX_DATA_STRING_CHARS, depth);
 	if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
 	if (Array.isArray(value)) {
 		if (seen.has(value)) return "[circular]";
@@ -141,12 +369,12 @@ function sanitizeData(value: unknown, depth: number, seen: WeakSet<object>): unk
 	if (!isRecord(value)) return String(value);
 	if (seen.has(value)) return "[circular]";
 	seen.add(value);
-	const result: Record<string, unknown> = {};
+	const result: Record<string, unknown> = Object.create(null);
 	let count = 0;
 	for (const key in value) {
 		if (count++ === MAX_DATA_ENTRIES) break;
-		const item = value[key];
-		result[key] = SECRET_KEY.test(key) ? "[redacted]" : sanitizeData(item, depth + 1, seen);
+		if (omitDiagnosticMember(key)) continue;
+		result[key] = sanitizeData(value[key], depth + 1, seen);
 	}
 	return result;
 }
@@ -177,6 +405,7 @@ function safeTraceId(value: unknown): string | undefined {
 function findTraceId(value: unknown, depth = 0): string | undefined {
 	if (depth > MAX_DATA_DEPTH || !isRecord(value)) return undefined;
 	for (const key in value) {
+		if (omitDiagnosticMember(key)) continue;
 		const item = value[key];
 		if (TRACE_KEYS.test(key)) {
 			const traceId = safeTraceId(item);
@@ -202,6 +431,7 @@ export function createMCPJsonRpcError(
 	transport: MCPTransportKind,
 	error: JsonRpcError,
 	traceId?: string,
+	httpAuth?: MCPHttpAuth,
 ): MCPTransportError {
 	return new MCPTransportError({
 		transport,
@@ -215,6 +445,7 @@ export function createMCPJsonRpcError(
 		code: error.code,
 		data: serializeData(error.data),
 		traceId: safeTraceId(traceId) ?? findTraceId(error.data),
+		httpAuth,
 		rpc: error,
 	});
 }
@@ -238,14 +469,19 @@ export function normalizeMCPTransportError(
 	options: { transport: MCPTransportKind; stage: MCPFailureStage; traceId?: string },
 ): MCPTransportError {
 	if (error instanceof MCPTransportError) return error;
-	const message = sanitizeDiagnosticText(error instanceof Error ? error.message : String(error), MAX_MESSAGE_CHARS);
+	const rawMessage = error instanceof Error ? error.message : String(error);
+	const httpStatusMatch = HTTP_STATUS_LINE.exec(rawMessage);
+	const message = sanitizeDiagnosticText(rawMessage, MAX_MESSAGE_CHARS);
 	let code = errorCode(error);
 	const normalizedCode = typeof code === "string" ? code.toUpperCase() : code;
-	const httpStatusMatch = /^HTTP (\d{3}):/i.exec(message);
 	let failure: MCPFailureClass = "unknown";
 	let retryable = false;
 
-	if (
+	if (httpStatusMatch) {
+		code = Number(httpStatusMatch[2]);
+		failure = "http_status";
+		retryable = code === 404 || code === 502 || code === 503;
+	} else if (
 		normalizedCode === "ECONNREFUSED" ||
 		normalizedCode === "CONNECTIONREFUSED" ||
 		normalizedCode === "ENETUNREACH" ||
@@ -273,10 +509,6 @@ export function normalizeMCPTransportError(
 		/(?:invalid|unexpected end).*(?:json|jsonl)|jsonl? (?:parse|parser) error|malformed/i.test(message)
 	) {
 		failure = "malformed_response";
-	} else if (httpStatusMatch) {
-		code = Number(httpStatusMatch[1]);
-		failure = "http_status";
-		retryable = code === 404 || code === 502 || code === 503;
 	} else if (/not connected|connection failed|fetch failed/i.test(message)) {
 		failure = "connect";
 		retryable = true;
@@ -295,8 +527,11 @@ export function normalizeMCPTransportError(
 }
 
 function nextStep(error: MCPTransportError): string {
-	// Every connection-class failure is retryable before dispatch, so a non-retryable one was lost after sending.
+	if (error.stage === "connect" && error.failure === "closed") {
+		return "The request was not sent. Reconnect the MCP server before trying again.";
+	}
 	if (
+		error.stage === "receive" &&
 		!error.retryable &&
 		(error.failure === "connect" ||
 			error.failure === "eof" ||
@@ -309,7 +544,7 @@ function nextStep(error: MCPTransportError): string {
 		case "connect":
 			return "Check that the MCP server is running and reachable, then retry.";
 		case "timeout":
-			return "Raise this server's `timeout` (ms) in its MCP config or set OMP_MCP_TIMEOUT_MS; the request outcome is unknown.";
+			return "Check whether the tool already ran before retrying. If the wait was expected, adjust the applicable timeout.";
 		case "eof":
 		case "reset":
 			return error.transport === "stdio"

@@ -3,14 +3,17 @@ import type { MCPProgress } from "@oh-my-pi/pi-coding-agent/tools/mcp-progress";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import {
 	encodeHostError,
+	MCP_DURABLE_STATUS_METHOD,
 	MCP_ROOTS_METHOD,
 	MCP_STATUS_METHOD,
 	type McpUpstreamStatus,
+	OmpMeta,
 } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink, type HostLinkOptions } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCP_CLIENT_INFO, MCP_PROTOCOL_VERSION, MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { rejectionOf } from "../helpers/rejection";
 import { FakeHost, metaOf, paramsOf, REMOTE_SPEC, settled, unauthorized } from "./link-fake-host";
+import { stdioSpec } from "./scripted";
 
 const TIMEOUT_ENV = "OMP_MCP_TIMEOUT_MS";
 const ROOTS = [{ uri: "file:///work/project", name: "project" }];
@@ -68,6 +71,55 @@ describe("HostLink", () => {
 			idleMs: 1_000,
 		});
 		expect(paramsOf(await host.tunnel.next(MCP_ROOTS_METHOD))).toEqual({ roots: ROOTS });
+	});
+
+	it("only a host-announced replacement child can clear durable-status quarantine on the same tunnel", async () => {
+		const link = await connected({ spec: { ...stdioSpec("fixture"), stateful: true } });
+		const tunnel = host.tunnel;
+		const upstream = (state: McpUpstreamStatus["state"], pid?: number) => {
+			tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state, pid, links: 1 } });
+		};
+		const observation = (pid: number, generation: number) => {
+			tunnel.push({
+				method: MCP_DURABLE_STATUS_METHOD,
+				params: {
+					[OmpMeta.childPid]: pid,
+					link_generation: generation,
+					observed_at: "2026-12-08T23:00:00Z",
+					adapter_state: "unheld",
+					connection_state: "connected",
+					role_hold: "unheld",
+					listener_state: "active",
+					rpc_inflight: null,
+				},
+			});
+		};
+
+		upstream("running", 51);
+		observation(51, 32);
+		expect(link.connectionState).toBe("role lease unheld");
+		observation(51, 31);
+		upstream("starting");
+		upstream("running", 51);
+		observation(51, 32);
+		expect(link.connectionState).toBe("durable status unverified");
+		observation(52, 33);
+		observation(51, 33);
+		expect(link.connectionState).toBe("durable status unverified");
+		const pending = link.request("tools/call", { name: "checkpoint" });
+		const sent = await tunnel.next("tools/call");
+		expect(link.connectionState).toBe("RPC in flight, durable status unverified");
+		observation(51, 34);
+		expect(link.connectionState).toBe("RPC in flight, durable status unverified");
+		tunnel.push({ id: sent.id, result: { content: [{ type: "text", text: "done" }] } });
+		await pending;
+		expect(link.connectionState).toBe("durable status unverified");
+
+		upstream("running", 52);
+		observation(51, 34);
+		expect(link.connectionState).toBe("running");
+		observation(52, 1);
+		expect(link.connectionState).toBe("role lease unheld");
 	});
 
 	it("sends the revision, capabilities and identity on every request and keeps caller metadata", async () => {

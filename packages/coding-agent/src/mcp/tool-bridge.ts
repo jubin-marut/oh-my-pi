@@ -9,7 +9,7 @@ import type { MCPProgress } from "../tools/mcp-progress";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
-import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
 import { extractUriScheme } from "../internal-urls/parse";
@@ -17,12 +17,21 @@ import { InternalUrlRouter } from "../internal-urls/router";
 import { formatApprovalArguments } from "../tools/approval";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { MCP_MEDIA_DIR } from "../session/artifacts-dir-entries";
+import { startRuntimeWait } from "../session/runtime-waits";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { callTool } from "./client";
 import { elicitHandler } from "./elicitation";
-import { formatMCPToolFailure, MCPTransportError } from "./errors";
+import {
+	formatMCPToolFailure,
+	MCPTransportError,
+	mcpToolTimeoutMessage,
+	nonRetryableMCPTransportError,
+	redactMCPErrorData,
+	redactMCPErrorText,
+} from "./errors";
 import { HostLink, type McpUpstreamIdentity, McpUpstreamChangedError } from "./link";
 import { insufficientScopeOf } from "./oauth-discovery";
+import { resolveMCPRequestDeadline } from "./timeout";
 import type {
 	MCPAuthChallenge,
 	MCPInputRequestOptions,
@@ -50,50 +59,24 @@ export interface MCPReconnectOptions {
 export type MCPReconnect = (options?: MCPReconnectOptions) => Promise<MCPServerConnection | null>;
 
 /**
- * Told about every MCP tool call when it starts, by tool-call id; returns the
- * callback the call awaits before it returns its result. Lets the owning
- * manager settle the tool-list changes the call provoked into the caller's view.
+ * Told about every MCP tool call when it starts, by tool-call id; returns a
+ * callback whose catalog wait is independent of the tool's own deadline.
  */
 export type MCPToolCallObserver = (toolCallId: string) => () => Promise<void>;
 
-/**
- * Network-level and stale-session errors that warrant a reconnect + single retry.
- * Conservative: only catches errors where the server is likely alive but the
- * connection object is stale (dead SSE, expired session, refused after restart).
- */
-const RETRIABLE_PATTERNS = [
-	"econnrefused",
-	"econnreset",
-	"epipe",
-	"enetunreach",
-	"ehostunreach",
-	"fetch failed",
-	"transport not connected",
-	"transport closed",
-	"network error",
-];
+/** Let a quick catalog refresh land before the next call, but never hide a known result behind it. */
+const CATALOG_SETTLE_TIMEOUT_MS = 1_000;
+
+/** Only errors that establish that the call was not delivered qualify for reconnect and replay. */
+const PRE_DISPATCH = /\b(?:ECONNREFUSED|ENETUNREACH|EHOSTUNREACH)\b/i;
 const EXPIRED_SESSION = /(?:unknown|expired|invalid) session|session (?:not found|expired|is invalid)/i;
 
 export function isRetriableConnectionError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
 	if (error instanceof MCPTransportError) {
-		if (
-			error.failure === "connect" ||
-			error.failure === "reset" ||
-			error.failure === "eof" ||
-			error.failure === "closed"
-		) {
-			return error.retryable;
-		}
-		if (error.failure === "http_status" && (error.code === 404 || error.code === 502 || error.code === 503))
-			return true;
-		// An expired HTTP session (`-32001 Unknown or expired session`) never ran the call: re-initialize and retry.
-		return isStaleSessionError(error);
+		return (error.stage === "connect" && error.retryable) || isStaleSessionError(error);
 	}
-	const msg = error.message.toLowerCase();
-	// Stale session (server restarted, old session ID is gone)
-	if (/^http (404|502|503):/.test(msg)) return true;
-	return RETRIABLE_PATTERNS.some(p => msg.includes(p));
+	return PRE_DISPATCH.test(error.message);
 }
 
 /**
@@ -104,7 +87,7 @@ export function isRetriableConnectionError(error: unknown): boolean {
 function isStaleSessionError(error: unknown): error is MCPTransportError {
 	return (
 		error instanceof MCPTransportError &&
-		(error.failure === "http_status" || error.failure === "json_rpc") &&
+		((error.failure === "http_status" && error.code === 404) || (error.failure === "json_rpc" && error.code === -32001)) &&
 		EXPIRED_SESSION.test(error.message)
 	);
 }
@@ -413,13 +396,19 @@ async function buildResult(
 	provider?: string,
 	providerName?: string,
 ): Promise<CustomToolResult<MCPToolDetails>> {
-	const content = await formatMCPContent(result.content, sessionManager);
+	const rawContent = result.isError
+		? result.content.map(block =>
+				block.type === "text" ? { ...block, text: redactMCPErrorText(block.text) } : block,
+			)
+		: result.content;
+	const content = await formatMCPContent(rawContent, sessionManager);
+	const metadata = result.isError ? redactMCPErrorData(result._meta) : result._meta;
 	const details: MCPToolDetails = {
 		serverName,
 		mcpToolName,
 		isError: result.isError,
-		rawContent: result.content,
-		mcpMeta: result._meta,
+		rawContent,
+		mcpMeta: isRecord(metadata) ? metadata : undefined,
 		provider,
 		providerName,
 	};
@@ -433,9 +422,9 @@ async function buildResult(
 	// Any JSON value is allowed. Details carry the object form their consumers
 	// expect; other values reach them through the rendered text, and `null`
 	// says nothing worth rendering.
-	const structured = result.structuredContent;
+	const structured = result.isError ? redactMCPErrorData(result.structuredContent) : result.structuredContent;
 	if (isRecord(structured)) details.structuredContent = structured;
-	if (structured !== undefined && structured !== null && !structuredContentAlreadyInText(structured, result.content)) {
+	if (structured !== undefined && structured !== null && !structuredContentAlreadyInText(structured, rawContent)) {
 		const rendered = formatStructuredContent(structured);
 		if (rendered.length > 0) {
 			content.push({ type: "text", text: rendered });
@@ -536,16 +525,16 @@ function getMcpAuthChallenge(result: MCPToolCallResult): MCPAuthChallenge | unde
 }
 
 /**
- * The challenge of an HTTP refusal for want of scope (RFC 6750 §3.1), read
- * from the `[WWW-Authenticate: …]` suffix the HTTP upstream appends to its
- * status error. Any other refusal (an expired or revoked token) is the link's
- * to refresh, not a reason to ask the user for more consent.
+ * An HTTP auth refusal can precede execution. Other statuses can carry the
+ * same challenge as metadata without establishing that replay is safe.
  */
 function getStepUpChallenge(error: unknown): MCPAuthChallenge | undefined {
 	if (!(error instanceof MCPTransportError) || error.failure !== "http_status") return undefined;
-	const challenge = error.message.match(/\[WWW-Authenticate: (.*?)(?:; Mcp-Auth-Server: [^\]]*)?\]$/)?.[1];
-	if (challenge === undefined || insufficientScopeOf([challenge]) === undefined) return undefined;
-	return { wwwAuthenticate: [challenge] };
+	const challenge = error.httpAuth?.wwwAuthenticate;
+	if (challenge === undefined || (error.code !== 401 && error.code !== 403)) return undefined;
+	const wwwAuthenticate = [challenge];
+	if (error.code === 403 && insufficientScopeOf(wwwAuthenticate) === undefined) return undefined;
+	return { wwwAuthenticate };
 }
 
 async function callToolWithAuthRetry(
@@ -563,8 +552,7 @@ async function callToolWithAuthRetry(
 		refused = { connection, result };
 		authChallenge = getMcpAuthChallenge(result);
 	} catch (error) {
-		// The server refused the call before running it for want of scope:
-		// step up exactly like a tool-result challenge, and retry once.
+		// Step up only after an HTTP auth refusal, and retry once after consent.
 		authChallenge = getStepUpChallenge(error);
 		if (!authChallenge || !reconnect) throw error;
 		refused = { connection, error };
@@ -938,23 +926,113 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		ctx: CustomToolContext,
 		signal?: AbortSignal,
 	): Promise<CustomToolResult<MCPToolDetails>> {
-		const settle = this.observeCall?.(toolCallId);
-		let result: CustomToolResult<MCPToolDetails>;
+		throwIfAborted(signal);
+		const timeoutMs = resolveMCPRequestDeadline(this.connection.config.timeout, "tools/call", {
+			arguments: params,
+		}).maxTotalMs;
+		const shellRemaining = ctx.shellMcpWait?.remainingMs?.();
+		const limitMs = shellRemaining == null ? timeoutMs : Math.min(timeoutMs, Math.floor(shellRemaining));
+		const deadline = new AbortController();
+		const callSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+		const transportState = () => this.connection.transport.connected ? "attached" : "detached";
+		const state = () => {
+			const transport = this.connection.transport;
+			return transport instanceof HostLink ? transport.connectionState : transportState();
+		};
+		const transportKind =
+			this.connection.config.type === "http" || this.connection.config.type === "sse" ? "http" : "stdio";
+		const startedAt = Date.now();
+		const hardDeadline = startedAt + limitMs;
+		const wait = startRuntimeWait({
+			wait_kind: "mcp",
+			session_id: ctx.sessionManager?.getSessionId() ?? null,
+			tool_call_id: toolCallId,
+			parent_job_id: ctx.shellMcpWait?.jobId ?? null,
+			mcp_server: this.connection.name,
+			mcp_method: this.tool.name,
+		}, startedAt, hardDeadline, state());
+		const timeout = () =>
+			new MCPTransportError({
+				transport: transportKind,
+				stage: "receive",
+				failure: "timeout",
+				message: mcpToolTimeoutMessage(this.label, limitMs, state()),
+				retryable: false,
+			});
+		let dispatched = false;
+		let shellTimeout: string | undefined;
+		const finishWait = ctx.shellMcpWait?.begin?.(this.label, state);
+		const timer = setTimeout(() => deadline.abort(timeout()), Math.max(0, limitMs));
+		let settle: (() => Promise<void>) | undefined;
+		let result: CustomToolResult<MCPToolDetails> | undefined;
 		try {
-			result = await this.#call(params, onUpdate, ctx, signal);
-		} finally {
-			await settle?.();
-		}
-		if (this.#catalogExpired()) {
+			if (!this.connection.transport.connected) {
+				throw new MCPTransportError({
+					transport: transportKind,
+					stage: "connect",
+					failure: "closed",
+					message: `MCP ${this.label} was not sent (connection: ${state()})`,
+					retryable: false,
+				});
+			}
+			if (limitMs <= 0) throw timeout();
+			settle = this.observeCall?.(toolCallId);
+			result = await untilAborted(callSignal, async () => {
+				const result = await this.#call(params, onUpdate, ctx, {
+					signal: callSignal,
+					elicit: elicitHandler(ctx),
+					onRequestTiming: (id, deadlineAt) => {
+						dispatched = true;
+						wait?.request(id, Math.min(hardDeadline, deadlineAt), state());
+					},
+					onProgress: wait ? () => wait.progress() : undefined,
+				});
+				if (!result.isError && this.#catalogExpired()) throw new McpUpstreamChangedError();
+				return result;
+			});
+			// Adapter notifications can lag the tool reply. Only live waits use
+			// adapter status; record the actual tool outcome and transport state.
+			wait?.finish(result.isError ? "failed" : "completed", null, transportState());
+			return result;
+		} catch (caught) {
+			if (signal?.aborted) {
+				wait?.finish("cancelled", dispatched ? "unknown" : "not_sent", transportState());
+				throw new ToolAbortError();
+			}
+			const error = deadline.signal.aborted ? deadline.signal.reason : caught;
+			const transportError = error instanceof MCPTransportError ? error : undefined;
+			const disconnected =
+				!this.connection.transport.connected ||
+				(transportError?.stage === "receive" &&
+					(transportError.failure === "closed" || transportError.failure === "eof" || transportError.failure === "reset"));
+			const timedOut = transportError?.failure === "timeout";
+			if (timedOut && shellRemaining != null && limitMs < timeoutMs) shellTimeout = transportError.message;
+			const uncertain = timedOut || disconnected || (transportError?.failure === "http_status" && Number(transportError.code) >= 500);
+			wait?.finish(
+				timedOut ? "timed_out" : disconnected ? (dispatched ? "disconnected" : "not_sent") : "failed",
+				uncertain ? (dispatched ? "unknown" : "not_sent") : null,
+				transportState(),
+			);
+			rethrowIfAborted(error, signal);
 			return buildErrorResult(
-				new McpUpstreamChangedError(),
+				error instanceof MCPTransportError && !isRetriableConnectionError(error) ? nonRetryableMCPTransportError(error) : error,
 				this.connection.name,
 				this.tool.name,
 				this.connection._source?.provider,
 				this.connection._source?.providerName,
 			);
+		} finally {
+			clearTimeout(timer);
+			finishWait?.(shellTimeout);
+			const refreshed = settle?.().catch(error => logger.debug("MCP tool observer failed", { error }));
+			// A native shell deadline can discard a callback still awaiting the
+			// catalog; return the observed outcome without holding that callback.
+			if (refreshed && result && !result.isError && !ctx.shellMcpWait?.remainingMs) {
+				await withTimeout(refreshed, CATALOG_SETTLE_TIMEOUT_MS, "MCP catalog is still refreshing", signal).catch(
+					error => logger.debug("Stopped waiting for MCP catalog refresh", { error }),
+				);
+			}
 		}
-		return result;
 	}
 
 	#catalogExpired(): boolean {
@@ -969,45 +1047,26 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		params: unknown,
 		onUpdate: AgentToolUpdateCallback<MCPToolDetails> | undefined,
 		ctx: CustomToolContext,
-		signal?: AbortSignal,
+		options: MCPInputRequestOptions,
 	): Promise<CustomToolResult<MCPToolDetails>> {
+		const { signal } = options;
 		throwIfAborted(signal);
-		if (this.#catalogExpired()) {
-			return buildErrorResult(
-				new McpUpstreamChangedError(),
-				this.connection.name,
-				this.tool.name,
-				this.connection._source?.provider,
-				this.connection._source?.providerName,
-			);
-		}
+		if (this.#catalogExpired()) throw new McpUpstreamChangedError();
 		const args = await prepareOutboundArgs(params, this.tool.inputSchema, ctx);
 		const provider = this.connection._source?.provider;
 		const providerName = this.connection._source?.providerName;
 		const progress = progressUpdater(onUpdate, this.connection.name, this.tool.name, provider, providerName);
-		// The server may ask the user mid-call only when this call's context can reach one.
-		const options: MCPInputRequestOptions = {
-			signal,
-			onProgress: progress?.onProgress,
-			elicit: elicitHandler(ctx),
-		};
+		const recordProgress = options.onProgress;
+		options.onProgress = recordProgress || progress
+			? update => { recordProgress?.(update); progress?.onProgress(update); }
+			: undefined;
 
 		try {
 			if (this.#catalogExpired()) throw new McpUpstreamChangedError();
 			const attempt = await callToolWithAuthRetry(this.connection, this.tool.name, args, this.reconnect, options);
-			if (attempt.error !== undefined) {
-				return buildErrorResult(attempt.error, this.connection.name, this.tool.name, provider, providerName);
-			}
-			if (!attempt.result) {
-				return buildErrorResult(
-					new Error("MCP tool call returned no result"),
-					this.connection.name,
-					this.tool.name,
-					provider,
-					providerName,
-				);
-			}
 			this.connection = attempt.connection;
+			if (attempt.error !== undefined) throw attempt.error;
+			if (!attempt.result) throw new Error("MCP tool call returned no result");
 			return await buildResult(
 				attempt.result,
 				ctx.sessionManager,
@@ -1026,30 +1085,12 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 					this.connection = newConn;
 					const retryProvider = newConn._source?.provider ?? provider;
 					const retryProviderName = newConn._source?.providerName ?? providerName;
-					try {
-						if (this.#catalogExpired()) throw new McpUpstreamChangedError();
-						const result = await callTool(newConn, this.tool.name, args, options);
-						return await buildResult(
-							result,
-							ctx.sessionManager,
-							newConn.name,
-							this.tool.name,
-							retryProvider,
-							retryProviderName,
-						);
-					} catch (retryError) {
-						rethrowIfAborted(retryError, signal);
-						return buildErrorResult(
-							retryError,
-							this.connection.name,
-							this.tool.name,
-							retryProvider,
-							retryProviderName,
-						);
-					}
+					if (this.#catalogExpired()) throw new McpUpstreamChangedError();
+					const result = await callTool(newConn, this.tool.name, args, options);
+					return await buildResult(result, ctx.sessionManager, newConn.name, this.tool.name, retryProvider, retryProviderName);
 				}
 			}
-			return buildErrorResult(error, this.connection.name, this.tool.name, provider, providerName);
+			throw error;
 		} finally {
 			progress?.close();
 		}

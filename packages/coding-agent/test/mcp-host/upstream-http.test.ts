@@ -3,15 +3,21 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { type McpRemoteSpec, mcpIdentity, mcpPublicIdentity } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { formatMCPToolFailure, MCPTransportError, redactMCPErrorText } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import {
+	decodeHostError,
+	encodeHostError,
+	type McpRemoteSpec,
+	mcpIdentity,
+	mcpPublicIdentity,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { encodeMcpHeaderValue, HttpUpstream } from "@oh-my-pi/pi-coding-agent/mcp/host/http-upstream";
 import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import type { McpPeer } from "@oh-my-pi/pi-coding-agent/mcp/host/peer";
 import { mcpUpstreams } from "@oh-my-pi/pi-coding-agent/mcp/host/peers";
 import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
-import { analyzeAuthError } from "@oh-my-pi/pi-coding-agent/mcp/oauth-discovery";
+import { analyzeAuthError, discoverOAuthEndpoints } from "@oh-my-pi/pi-coding-agent/mcp/oauth-discovery";
 import {
 	MCP_LEGACY_PROTOCOL_VERSION,
 	MCP_PROTOCOL_VERSION,
@@ -49,6 +55,7 @@ afterEach(async () => {
 function serve(respond: Respond): { url: string; seen: Seen[] } {
 	const seen: Seen[] = [];
 	const server = Bun.serve({
+		hostname: "127.0.0.1",
 		port: 0,
 		// The client's waits are the subject; a server-side idle timer would end them first.
 		idleTimeout: 0,
@@ -57,7 +64,11 @@ function serve(respond: Respond): { url: string; seen: Seen[] } {
 			const body: Record<string, unknown> = text.length > 0 ? JSON.parse(text) : {};
 			const entry: Seen = { method: request.method, headers: request.headers, body };
 			seen.push(entry);
-			return respond(entry, request);
+			const response = await respond(entry, request);
+			// Ports can recur after a fixture stops. Don't leave a pooled
+			// connection from this independent server available to the next one.
+			response.headers.set("Connection", "close");
+			return response;
 		},
 	});
 	servers.push(server);
@@ -296,27 +307,173 @@ describe("modern Streamable HTTP binding", () => {
 		expect(failure).toMatchObject({ failure: "json_rpc", rpc: { code: -32602, message: "Unknown tool: nope" } });
 	});
 
-	it("keeps the auth challenge of a 401 readable for OAuth discovery while redacting echoed credentials", async () => {
+	it.each([false, true])("discovers challenge scopes despite a redacted or truncated diagnostic (long body: %s)", async longBody => {
 		const metadataUrl = "https://auth.example.test/prm/probe";
+		const issuer = "https://auth.example.test";
+		const challenge = `Bearer scopes="orders.read orders.write", realm="example", error="invalid_token", resource_metadata="${metadataUrl}", Basic Zml4dHVyZQ==`;
 		const { url } = serve(
 			() =>
-				new Response("rejected Authorization: Bearer server-secret", {
+				new Response(`rejected Authorization: Bearer fixture-body-token ${longBody ? ".".repeat(1_000) : ""}`, {
 					status: 401,
-					headers: { "WWW-Authenticate": `Bearer resource_metadata="${metadataUrl}"` },
+					headers: { "WWW-Authenticate": challenge },
 				}),
 		);
 		const peer = await modernPeer(url);
-
-		const failure = await peer.request("tools/list", { _meta: requestMeta() }).catch((error: unknown) => error);
-
-		expect(failure).toBeInstanceOf(MCPTransportError);
-		if (!(failure instanceof MCPTransportError)) return;
-		expect(failure.failure).toBe("http_status");
-		expect(failure.code).toBe(401);
-		expect(failure.message).not.toContain("server-secret");
-		const auth = analyzeAuthError(failure, url);
+		const failure = await rejectionOf(peer.request("tools/list", { _meta: requestMeta() }));
+		if (!(failure instanceof MCPTransportError)) throw failure;
+		const relayed = decodeHostError(JSON.parse(JSON.stringify(encodeHostError(failure))));
+		if (!relayed) throw new Error("Expected a transport error on the host link");
+		expect(relayed.httpAuth?.wwwAuthenticate).toBe(challenge);
+		expect(relayed.message).not.toContain("fixture-body-token");
+		expect(relayed.message).not.toContain("Zml4dHVyZQ==");
+		expect(relayed.message).not.toContain("WWW-Authenticate");
+		const auth = analyzeAuthError(relayed, url);
 		expect(auth.requiresAuth).toBe(true);
 		expect(auth.resourceMetadataUrl).toBe(metadataUrl);
+		const oauth = await discoverOAuthEndpoints(url, auth.authServerUrl, auth.resourceMetadataUrl, {
+			protectedScopes: auth.scopes,
+			fetch: async input => {
+				switch (String(input)) {
+					case metadataUrl:
+						return Response.json({ resource: url, authorization_servers: [issuer] });
+					case `${issuer}/.well-known/oauth-authorization-server`:
+						return Response.json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token` });
+					default:
+						throw new Error(`Unexpected discovery URI: ${input}`);
+				}
+			},
+		});
+		expect(oauth?.scopes).toBe("orders.read orders.write");
+	});
+
+	it("preserves JSON OAuth endpoint metadata across the host link without reading display text", async () => {
+		const authorizationUrl = "https://body.example.test/authorize";
+		const tokenUrl = "https://body.example.test/token?token=protocol-param";
+		const { url } = serve(() =>
+			Response.json({ oauth: { authorization_url: authorizationUrl, token_url: tokenUrl } }, {
+				status: 401,
+				headers: {
+					"WWW-Authenticate": 'Bearer scope="orders.read", realm="https://probe.example.test/authorize", token_url="https://probe.example.test/token"',
+				},
+			}),
+		);
+		const peer = await modernPeer(url);
+		const failure = await rejectionOf(peer.request("tools/list", { _meta: requestMeta() }));
+		if (!(failure instanceof MCPTransportError)) throw failure;
+		const relayed = decodeHostError(JSON.parse(JSON.stringify(encodeHostError(failure))));
+		if (!relayed) throw new Error("Expected the transported authorization error");
+		expect(relayed.message).not.toContain("protocol-param");
+		expect(analyzeAuthError(relayed, url).oauth).toMatchObject({ authorizationUrl, tokenUrl, scopes: "orders.read" });
+	});
+
+	it("does not interpret a header-shaped HTTP body fragment as challenge metadata or display it", async () => {
+		const challenge = 'Bearer realm="real-fixture-header"';
+		const body = '[{"message":" [WWW-Authenticate: Bearer realm=fake-fixture", "sensitive-token-fixture":"fixture-secret",]';
+		const { url } = serve(() => new Response(body, { status: 401, headers: { "WWW-Authenticate": challenge } }));
+		const peer = await modernPeer(url);
+		const failure = await rejectionOf(peer.request("tools/list", { _meta: requestMeta() }));
+		expect(failure).toMatchObject({
+			code: 401,
+			failure: "http_status",
+			message: "HTTP 401: [redacted invalid MCP error JSON]",
+			httpAuth: { wwwAuthenticate: challenge },
+		});
+	});
+
+	it.each(
+		["LF", "CRLF"].flatMap(framing => [
+			{
+				framing,
+				scenario: "duplicate case-folded names",
+				challenge: 'Digest realm="fixture-hidden-one", ReAlM="fixture-hidden-two", Bearer realm="fixture-kept"',
+				expected: '[redacted], Bearer realm="fixture-kept"',
+			},
+			{
+				framing,
+				scenario: "empty list elements",
+				challenge: ', , Basic realm="fixture-kept", , Bearer scope="orders.read", , error="insufficient_scope", , ',
+				expected: 'Basic realm="fixture-kept", Bearer scope="orders.read", error="insufficient_scope"',
+			},
+		]),
+	)("redacts $framing diagnostic challenges with $scenario across the display paths", async ({
+		framing,
+		challenge,
+		expected,
+	}) => {
+		const newline = framing === "LF" ? "\n" : "\r\n";
+		const block = ["HTTP/1.1 401 Unauthorized", `WWW-Authenticate: ${challenge}`, "", '{"status":401}'].join(newline);
+		const diagnostic = new MCPTransportError({
+			transport: "http", stage: "receive", failure: "http_status", message: block, retryable: false, code: 401,
+		});
+		const { url } = serve(({ body }) => {
+			if (body.method === "server/discover") {
+				return json(body.id, { supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } });
+			}
+			return new Response(block, { status: 401 });
+		});
+		const spec = httpSpec(url);
+		const store = McpStore.memory();
+		store.setEra(mcpPublicIdentity(spec), "modern");
+		const host = new LocalMcpHost({ store, upstreams: mcpUpstreams });
+		const link = hostLink(host, spec);
+		try {
+			await link.connect();
+			const received = await rejectionOf(link.request("tools/call", { name: "fixture", arguments: {} }));
+			expect(received).toMatchObject({ failure: "http_status", code: 401 });
+			if (!(received instanceof MCPTransportError)) throw received;
+			for (const display of [
+				redactMCPErrorText(block),
+				formatMCPToolFailure(diagnostic, "fixture", "checkpoint"),
+				received.message,
+			]) {
+				expect(display).toContain(`WWW-Authenticate: ${expected}${newline}${newline}{"status":401}`);
+				expect(display).not.toContain("fixture-hidden-");
+			}
+		} finally {
+			await link.close();
+			await host.dispose();
+		}
+	});
+
+	it.each(["plain text", "JSON-RPC"] as const)("preserves HTTP 429 challenges through HostLink for %s", async shape => {
+		const challenge = 'Bearer realm="fixture", scopes="orders.read"';
+		const traceId = "request-429-fixture";
+		const headers = {
+			"WWW-Authenticate": challenge,
+			"Mcp-Auth-Server": "https://issuer.example.test",
+			"X-Request-Id": traceId,
+		};
+		const originalRpc = { code: -32000, message: "Slow down", data: { retry_after: 3, request_id: "body-fallback-id" } };
+		const { url, seen } = serve(({ body }) => {
+			if (body.method === "server/discover") {
+				return json(body.id, { supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } });
+			}
+			if (body.method === "tools/list") return json(body.id, { tools: [{ name: "fixture" }] });
+			return shape === "JSON-RPC"
+				? Response.json({ jsonrpc: "2.0", id: body.id, error: originalRpc }, { status: 429, headers })
+				: new Response("Slow down", { status: 429, headers });
+		});
+		const spec = httpSpec(url);
+		const store = McpStore.memory();
+		store.setEra(mcpPublicIdentity(spec), "modern");
+		const host = new LocalMcpHost({ store, upstreams: mcpUpstreams });
+		const link = hostLink(host, spec);
+		try {
+			await link.connect();
+			const failure = await rejectionOf(link.request("tools/call", { name: "fixture", arguments: {} }));
+			expect(failure).toBeInstanceOf(MCPTransportError);
+			expect(failure).toMatchObject({
+				traceId,
+				httpAuth: { wwwAuthenticate: challenge, mcpAuthServer: headers["Mcp-Auth-Server"] },
+				...(shape === "JSON-RPC"
+					? { failure: "json_rpc", code: originalRpc.code, rpc: originalRpc }
+					: { failure: "http_status", code: 429 }),
+			});
+			expect(seen.filter(entry => entry.body.method === "tools/call")).toHaveLength(1);
+		} finally {
+			await link.close();
+			await host.dispose();
+		}
 	});
 });
 
@@ -651,7 +808,8 @@ describe("era probe of a remote server", () => {
 
 		expect(await rejectionOf(mcpUpstreams.probe(httpSpec(url), realDeps()))).toMatchObject({
 			code: 401,
-			message: "HTTP 401: denied [WWW-Authenticate: Bearer]",
+			message: "HTTP 401: denied",
+			httpAuth: { wwwAuthenticate: "Bearer" },
 		});
 		expect(seen).toHaveLength(1);
 	});
@@ -1029,7 +1187,8 @@ describe("handshake-era Streamable HTTP failures", () => {
 			traceId: "request-abc123",
 		});
 		expect(error.data?.length).toBeLessThanOrEqual(2_000);
-		expect(error.data).toContain("[redacted]");
+		expect(JSON.parse(error.data ?? "{}")).toMatchObject({ traceId: "data-trace" });
+		expect(error.data).not.toContain('"token"');
 		expect(error.data).not.toContain("server-secret");
 	});
 });
