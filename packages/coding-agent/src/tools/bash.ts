@@ -50,7 +50,7 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { toolApprovalScope } from "./approval-scope";
 import { BashRunAccess } from "./bash-access";
-import { isBroadRmForcePrompt, stripLiteralRmForce } from "./bash-approval-guards";
+import { isBroadGitPushPrompt, isBroadRmForcePrompt, stripLiteralRmForce } from "./bash-approval-guards";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import {
@@ -936,6 +936,47 @@ function resolveBashPatternDecision(
 	return patternRule?.approval === "bound-fallback" ? { kind: "unmatched", bindExecution: true } : { kind: "unmatched" };
 }
 
+/** Match proven pushes against native invocation occurrences, not the lossy shell-list view. */
+function featurePushPatternScope(
+	analysis: BashApprovalAnalysis | null,
+	provenPushes: readonly string[],
+	dialect: "bash" | "zsh" | null,
+) {
+	if (!analysis?.valid || analysis.restrictionIncomplete) return undefined;
+	const counts = new Map<string, number>();
+	for (const text of provenPushes) counts.set(text, (counts.get(text) ?? 0) + 1);
+	const takeOccurrence = (text: string) => {
+		const count = counts.get(text);
+		if (!count) return false;
+		if (count === 1) counts.delete(text);
+		else counts.set(text, count - 1);
+		return true;
+	};
+	const remainingInvocations = analysis.invocations.filter(({ text }) => !takeOccurrence(text));
+	if (counts.size) return undefined;
+	// The collector emits several spellings per invocation. Remove only the exact occurrences
+	// contributed by the proven pushes; an identical spelling elsewhere still counts.
+	for (const text of provenPushes) {
+		const parsed = analyzeBashApproval(text, dialect ?? undefined);
+		if (!parsed.valid || parsed.restrictionIncomplete) return undefined;
+		for (const segment of parsed.restrictionSegments) counts.set(segment, (counts.get(segment) ?? 0) + 1);
+	}
+	const exemptSegments = [...counts.keys()];
+	const remainingSegments = analysis.restrictionSegments.filter(segment => !takeOccurrence(segment));
+	if (counts.size) return undefined;
+	return {
+		remainingInvocations,
+		filterRules(rules: readonly BashApprovalPatternRule[]) {
+			return rules.filter(({ approval, match }) =>
+				approval !== "prompt" ||
+				!isBroadGitPushPrompt(match) ||
+				!exemptSegments.some(segment => commandMatchesBashApprovalPattern(segment, match)) ||
+				remainingSegments.some(segment => commandMatchesBashApprovalPattern(segment, match)),
+			);
+		},
+	};
+}
+
 const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
 
 // Blank stays valid: some tool-call layers spell an unset field as "".
@@ -1626,6 +1667,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let guardedProgram = false;
 		let standardPath = false;
 		let conflictingResolution = false;
+		let featurePushModeFallback = false;
+		let remainingFeaturePushPrompt: string | undefined;
 		const extensionRoot = path.join(this.session.settings.getAgentDir(), "extensions");
 		const effectiveEnvVars = authority === policy ? policy.allowedEnvVars : authority.allowedEnvVars;
 		const semantic = await evaluateBashApprovalViaPdp({
@@ -1640,6 +1683,32 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,
 			baseAllowMatch: decision.kind === "allow" ? decision.rule?.match : undefined,
+			reviewFeaturePushPrompts: provenPushes => {
+				if (extraRestrictionSegments.length > 0) return { kind: "none" };
+				const scope = featurePushPatternScope(analysis, provenPushes, dialect);
+				if (!scope) return { kind: "none" };
+				for (const { rules, allowedEnvVars } of authority === policy ? [policy] : [authority, policy]) {
+					const remainder = resolveBashPatternDecision(
+						command,
+						analysis,
+						extraRestrictionSegments,
+						compoundClauses,
+						scope.filterRules(rules),
+						allowedEnvVars,
+					);
+					if (remainder.kind === "deny") return { kind: "deny", reason: `Blocked by bash pattern: ${remainder.rule.match}` };
+					if (remainder.kind === "prompt") {
+						remainingFeaturePushPrompt = remainder.rule.match;
+						return { kind: "prompt", reason: remainder.rule.match };
+					}
+				}
+				featurePushModeFallback = scope.remainingInvocations.some(({ text, argv }) => {
+					if (argv[0] === "cd") return false;
+					const parsed = analyzeBashApproval(text, dialect ?? undefined);
+					return findBashApprovalPatternRule(text, parsed, [], policy.rules, policy.allowedEnvVars)?.approval !== "allow";
+				});
+				return { kind: "allow" };
+			},
 			cliPolicies: cfgBashCliPolicies.get(this.session.settings),
 			matchesPattern: commandMatchesBashApprovalPattern,
 			resolution: {
@@ -1696,7 +1765,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					reason: `Blocked by bash pattern: ${matchedDeny.match}`,
 				};
 			}
-			const reasonMatch = prompted?.rule.match ?? semantic.reason;
+			const reasonMatch = remainingFeaturePushPrompt ?? prompted?.rule.match ?? semantic.reason;
 			return {
 				tier: "exec",
 				override: true,
@@ -1752,7 +1821,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}),
 			});
 		}
-		return hasPolicyPermit ? { tier: "write", policy: "allow" } : "exec";
+		return hasPolicyPermit && !featurePushModeFallback ? { tier: "write", policy: "allow" } : "exec";
 	}
 	/**
 	 * `bash.patterns` rules and env allowlist for the session (`session`) and for the operator layers

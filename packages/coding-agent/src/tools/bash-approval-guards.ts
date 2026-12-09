@@ -42,6 +42,8 @@ export interface SemanticBashGuardInput {
 	basePromptMatch?: string;
 	baseAllowMatch?: string;
 	matchesPattern: (text: string, pattern: string) => boolean;
+	/** Remove only broad push prompts accounted for by these proven shell units. */
+	reviewFeaturePushPrompts?: (provenPushes: readonly string[]) => SemanticBashGuardResult;
 	cliPolicies?: BashCliPolicies;
 	/** Reports the resolution assumptions an automatically allowed call must use. */
 	resolution?: {
@@ -691,6 +693,8 @@ interface CommandUnit {
 	strictlyLiteral: boolean;
 	/** Native argv is literal and its redirects only route stdout/stderr. */
 	literalOutputRedirects?: boolean;
+	/** Original first pipeline stage, before removing its output routing. */
+	pushPolicyText?: string;
 	directory: ApprovalDirectory;
 	gitExecutionUncertain?: boolean;
 	unprovenPipelineInput?: boolean;
@@ -863,10 +867,11 @@ function parseOutputFilterPipeline(
 	text: string,
 	directory: string | undefined,
 	{ dialect, searchPath }: Pick<SemanticBashGuardInput, "dialect" | "searchPath">,
-): ApprovalSimpleCommand[] | undefined {
+): { stages: ApprovalSimpleCommand[]; firstSource: string } | undefined {
 	if (!text.includes("|")) return undefined;
 	const tokens = lexShellCommand(text);
 	const stages: ApprovalSimpleCommand[] = [];
+	let firstSource = "";
 	let stageText = "";
 	const finishStage = () => {
 		const parsed = analyzeBashApproval(stageText, dialect);
@@ -895,6 +900,7 @@ function parseOutputFilterPipeline(
 		const token = tokens[i]!;
 		if (token.kind === "separator") {
 			if (token.raw.trim() === "|") {
+				if (stages.length === 0) firstSource = text.slice(0, token.start).trim();
 				if (!finishStage()) return undefined;
 				continue;
 			}
@@ -906,7 +912,7 @@ function parseOutputFilterPipeline(
 		}
 		stageText += token.raw;
 	}
-	return stages.length > 0 && finishStage() ? stages : undefined;
+	return stages.length > 0 && finishStage() ? { stages, firstSource } : undefined;
 }
 
 function simpleCommandUnit(
@@ -1293,7 +1299,7 @@ export function extractCommandUnits(
 			const pipeline = clause.simple
 				? undefined
 				: (standalone ?? parseOutputFilterPipeline(clause.text, dir.directory, options));
-			const simple = clause.simple ?? pipeline?.[0];
+			const simple = clause.simple ?? pipeline?.stages[0];
 			if (simple) {
 				if (simple.argv.length === 0) {
 					const bindings = leadingLiteralAssignments(lexShellCommand(clause.text));
@@ -1309,12 +1315,13 @@ export function extractCommandUnits(
 					sourceStart >= 0 && offset >= 0 ? sourceStart + offset : -1,
 				);
 				unit.gitExecutionUncertain = gitExecutionUncertain;
+				if (pipeline) unit.pushPolicyText = pipeline.firstSource;
 				const effect = commandShellEffect(unit);
 				gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
 				units.push(unit);
 				if (unit.argv[0] === "cd" && !unit.strictlyLiteral) sawNonLiteralChain = true;
 				if (pipeline) {
-					appendOutputFilterUnits(units, pipeline, dir);
+					appendOutputFilterUnits(units, pipeline.stages, dir);
 				} else if (effect === "directory") {
 					dir = directoryAfterCd(unit, dir);
 					leadingLiteralCd = i === 0 && simple.strictlyLiteral && !dir.uncertain;
@@ -1521,15 +1528,16 @@ export function extractCommandUnits(
 			if (pipeline) {
 				const prefix = tokens.slice(0, start).map(t => t.raw).join("");
 				if (start === 0 || analyzeBashApproval(`${prefix}:`, options.dialect).valid) {
-					const stage = pipeline[0]!;
+					const stage = pipeline.stages[0]!;
 					const offset = text.indexOf(stage.text);
 					const unit = simpleCommandUnit(
 						stage, stage.text, dir, literalVars, recordSite,
 						offset < 0 ? -1 : tokens[start]!.start + offset,
 					);
 					unit.gitExecutionUncertain = gitExecutionUncertain;
+					unit.pushPolicyText = pipeline.firstSource;
 					units.push(unit);
-					appendOutputFilterUnits(units, pipeline, dir);
+					appendOutputFilterUnits(units, pipeline.stages, dir);
 					const effect = commandShellEffect(unit);
 					gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
 					nextSegment = rawSegments[after - 1]!.index + 1;
@@ -1671,14 +1679,15 @@ export function isBroadRmForcePrompt(match: string): boolean {
 	return match === RM_HOME_FORCE_PROMPT || /^rm -\*f\* (?:\*~(?:\/\*)?|\*\$(?:HOME|\{HOME\})\*)$/u.test(match);
 }
 
+export function isBroadGitPushPrompt(match: string): boolean {
+	return /^(?:git (?:-\* )?push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
+}
+
 function isBroadGitPromptRule(
 	match: string,
-	safeKind: "config" | "push" | "worktree" | "worktree-discard" | "worktree-force-remove",
+	safeKind: "config" | "worktree" | "worktree-discard" | "worktree-force-remove",
 ): boolean {
 	if (safeKind === "config") return /^git config(?: \*)?$/u.test(match);
-	if (safeKind === "push") {
-		return /^(?:git (?:-\* )?push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
-	}
 	if (safeKind === "worktree-discard") {
 		return /^git (?:-C \* )?(?:reset\*?--hard\*?|restore(?: \*)?|checkout --(?: \*)?)$/u.test(match);
 	}
@@ -1731,7 +1740,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	const readOnlyGitSpellings: string[] = [];
 	let nonCdUnits = 0;
 	let allUnitsSafe = true;
-	let gitPushCount = 0;
+	const provenPushes: string[] = [];
 	let allGitPushesSafe = true;
 	let gitDiscardCount = 0;
 	let allGitDiscardsInWorktree = true;
@@ -1837,7 +1846,6 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		}
 
 		if (sub === "push") {
-			gitPushCount++;
 			if (unit.gitExecutionUncertain || hasProtectedEnv) {
 				return { kind: "prompt", reason: "git push (uncertain shell executable or environment)" };
 			}
@@ -1855,6 +1863,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			}
 			if ((strictlyLiteral || unit.literalOutputRedirects) && cleanEnv && pushAssessment === "safe") {
 				safeKinds.add("push");
+				provenPushes.push(unit.pushPolicyText ?? unit.text);
 				continue;
 			}
 			allGitPushesSafe = false;
@@ -1924,8 +1933,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	}
 	if (input.baseKind === "prompt" && input.basePromptMatch && nonCdUnits > 0) {
 		const promptMatch = input.basePromptMatch;
-		if (gitPushCount > 0 && allGitPushesSafe && isBroadGitPromptRule(promptMatch, "push")) {
-			return { kind: "allow" };
+		if (provenPushes.length > 0 && allGitPushesSafe && isBroadGitPushPrompt(promptMatch)) {
+			return input.reviewFeaturePushPrompts?.(provenPushes) ?? { kind: "none" };
 		}
 		if (gitDiscardCount > 0 && allGitDiscardsInWorktree && isBroadGitPromptRule(promptMatch, "worktree-discard")) {
 			return { kind: "allow" };
@@ -1942,7 +1951,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		}
 		if (allUnitsSafe && safeKinds.size === 1) {
 			const [only] = safeKinds;
-			if (only === "config" || only === "push" || only === "worktree") {
+			if (only === "config" || only === "worktree") {
 				if (isBroadGitPromptRule(promptMatch, only)) return { kind: "allow" };
 			}
 			if (only === "readonly" && readOnlyGitSpellings.every(s => !input.matchesPattern(s, promptMatch))) {

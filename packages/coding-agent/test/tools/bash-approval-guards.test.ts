@@ -637,9 +637,41 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				const command = `${push} ${args} 2>&1`;
 				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("prompt");
 			}
-			for (const redirect of ["2>push.log", ">&push.log", "2>&1 >push.log"]) {
+			for (const redirect of ["2>push.log", ">&push.log", "2>&1 >push.log", "&>push.log"]) {
 				const command = `${push} ${feature} ${redirect}`;
 				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("prompt");
+			}
+		});
+	});
+	it("preserves an independent prompt in a chain with a proven feature push", async () => {
+		await withGitRepo(async repo => {
+			for (const allowCompound of [false, true]) {
+				const bash = createBashTool(
+					{
+						"bash.allowCompoundCommands": allowCompound,
+						"bash.patterns": [
+							{ match: "git push *", approval: "prompt" },
+							{ match: "git -* push *", approval: "prompt" },
+							{ match: "echo review", approval: "prompt" },
+							{ match: "git push * --quiet", approval: "prompt" },
+						],
+					},
+					{ cwd: path.dirname(repo) },
+				);
+				for (const [command, policy] of [
+					[`git -C ${repo} push origin feature/topic 2>&1 && echo review`, "prompt"],
+					[`cd ${repo} && git push origin feature/topic && echo review`, "prompt"],
+					[`cd ${repo} && git push origin feature/topic 2>&1 && echo review`, "prompt"],
+					[`echo review && git -C ${repo} push origin feature/topic 2>&1`, "prompt"],
+					[`git -C ${repo} push origin feature/topic 2>&1 && git -C ${repo} log --grep push HEAD`, "prompt"],
+					[`cd ${repo} && git push origin feature/topic --quiet 2>&1`, "prompt"],
+					[`git -C ${repo} push origin feature/topic 2>&1 && echo "$(echo review)"`, "prompt"],
+					[`git -C ${repo} push origin feature/topic 2>&1 && echo done`, "allow"],
+				] as const) {
+					expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe(policy);
+				}
+				const command = `git -C ${repo} push origin feature/topic 2>&1 && echo done`;
+				expect((await resolveApproval(bash, { command }, "always-ask")).policy).toBe("prompt");
 			}
 		});
 	});
