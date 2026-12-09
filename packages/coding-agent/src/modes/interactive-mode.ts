@@ -288,6 +288,7 @@ import type {
 	CompactionQueuedMessage,
 	ComposerOwner,
 	CwdChangeOptions,
+	EditorAreaDialogOptions,
 	InteractiveModeContext,
 	InteractiveModeInitOptions,
 	InteractiveSelectorDialogOptions,
@@ -438,6 +439,7 @@ import {
 	type PresentedFrame,
 	type Signal,
 	signal,
+	type UiNode,
 	untrack,
 } from "@oh-my-pi/pi-tui";
 
@@ -473,7 +475,6 @@ import {
 	type InputInterceptor,
 	mountNode,
 	type OverlayHandle,
-	type OverlayOptions,
 	type Shell,
 	type TranscriptBlock,
 	within,
@@ -1388,7 +1389,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	#jobsSheetTimer: NodeJS.Timeout | undefined;
 	/** The last frame presented (seeds a new recorder or stream viewer). */
 	#lastFrame: PresentedFrame | undefined;
-	#editorAreaDialog: OverlayHandle | undefined;
+	readonly #editorAreaDialogs: (OverlayHandle & {
+		readonly focusTarget: () => UiNode;
+		previousFocus: UiNode | null;
+	})[] = [];
+	#editorAreaFallback: OverlayHandle | undefined;
 	/** Until when a theme change replays history again (Ctrl+L's appearance query); 0 when none waits. */
 	#appearanceRefreshDeadline = 0;
 	#planReviewOwner: object | undefined;
@@ -6257,7 +6262,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#recorder = undefined;
 		this.#working.clear();
 		this.setTerminalProgress(false);
-		this.#editorAreaDialog?.close();
+		this.#editorAreaFallback?.close();
+		while (this.#editorAreaDialogs.length > 0) this.#editorAreaDialogs.at(-1)!.close();
 		this.#micCursor?.dispose();
 		this.#micCursor = undefined;
 		this.#liveCommandController.dispose();
@@ -6694,16 +6700,23 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Whether a dialog holds the composer's place ({@link showEditorAreaDialog}). */
 	editorAreaDialogOpen(): boolean {
-		return this.#editorAreaDialog !== undefined;
+		return this.#editorAreaDialogs.length > 0 || this.#editorAreaFallback !== undefined;
 	}
 
-	/** Show `factory` in the composer's place, as the shell's home focus while open (#3349). */
-	showEditorAreaDialog(factory: () => JSXNode, options?: OverlayOptions): OverlayHandle {
-		this.#editorAreaDialog?.close();
+	/** Mount a dialog in the editor area and remember the focus it displaces. */
+	showEditorAreaDialog(factory: () => JSXNode, options?: EditorAreaDialogOptions): OverlayHandle {
+		const placement = options?.placement ?? "replace";
+		const fallback = placement === "fallback";
+		const dialogs = this.#editorAreaDialogs;
+		if (fallback) this.#editorAreaFallback?.close();
+		else if (placement === "replace") dialogs.at(-1)?.close();
 		const view = mountNode(factory, "An editor-area dialog");
-		const frame = this.#frame;
+		const shell = this.shell;
+		const focus = options?.focus ?? true;
 		let closed = false;
-		const handle: OverlayHandle = {
+		const handle: (typeof dialogs)[number] = {
+			focusTarget: () => (typeof focus === "function" ? focus(view.node) : view.node),
+			previousFocus: shell.focused(),
 			node: view.node,
 			get closed() {
 				return closed;
@@ -6711,24 +6724,55 @@ export class InteractiveMode implements InteractiveModeContext {
 			close: () => {
 				if (closed) return;
 				closed = true;
-				if (this.#editorAreaDialog === handle) this.#editorAreaDialog = undefined;
-				const focused = this.shell.focused();
+				const focused = shell.focused();
 				const held = focused !== null && (focused === view.node || within(focused, view.node));
-				if (frame.editorArea.peek() === view.node) {
-					frame.editorArea.set(undefined);
-					this.shell.setHome(this.composer.field);
+				if (fallback) {
+					this.#editorAreaFallback = undefined;
+				} else {
+					const index = dialogs.indexOf(handle);
+					dialogs.splice(index, 1);
+					// A cover inherits the return target when the dialog beneath it closes first.
+					for (let i = index; i < dialogs.length; i++) {
+						const dialog = dialogs[i]!;
+						const target = dialog.previousFocus;
+						if (target && (target === view.node || within(target, view.node))) {
+							dialog.previousFocus = handle.previousFocus;
+						}
+					}
 				}
+				if (this.#frame.editorArea.peek() === view.node) this.#syncEditorArea();
 				view.dispose();
-				if (held) this.shell.focus(null);
+				if (held) {
+					const previous = handle.previousFocus;
+					// Restore docked approvals too, but not a closed or still-covered view.
+					const visible =
+						previous &&
+						!previous.disposed &&
+						shell.surface.dock().some(root => root === previous || within(previous, root));
+					shell.focus(visible ? previous : null);
+				}
 				options?.onClose?.();
 			},
 		};
-		this.#editorAreaDialog = handle;
-		frame.editorArea.set(view.node);
-		this.shell.setHome(view.node);
-		const focus = options?.focus ?? true;
-		if (focus) this.shell.focus(focus === true ? view.node : focus(view.node));
+		if (fallback) {
+			this.#editorAreaFallback = handle;
+			if (dialogs.length > 0) return handle;
+		} else {
+			dialogs.push(handle);
+		}
+		const home = this.#syncEditorArea();
+		// A fallback takes over from the composer, not from another view already holding the keys.
+		if (!fallback && focus) shell.focus(home);
 		return handle;
+	}
+
+	#syncEditorArea(): UiNode {
+		const top = this.#editorAreaDialogs.at(-1);
+		const node = top?.node ?? this.#editorAreaFallback?.node;
+		this.#frame.editorArea.set(node);
+		const home = top?.focusTarget() ?? node ?? this.composer.field;
+		this.shell.setHome(home);
+		return home;
 	}
 
 	/**

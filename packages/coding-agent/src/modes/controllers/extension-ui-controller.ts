@@ -48,7 +48,12 @@ import type { ExtensionHostUIContext } from "../../extensibility/extensions/runn
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
 import { cfgToolsApprovalKeys } from "../../tools/settings";
-import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
+import type {
+	ComposerOwner,
+	EditorAreaDialogOptions,
+	InteractiveModeContext,
+	InteractiveSelectorDialogOptions,
+} from "../../modes/types";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
@@ -695,10 +700,12 @@ export class ExtensionUiController {
 					this.ctx.approvalOwnsComposer = true;
 					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
+						const focused = this.ctx.shell.focused();
+						const held = node && focused && (focused === node || within(focused, node));
 						this.ctx.approvalOwnsComposer = false;
 						releaseComposerOwner();
 						slot.clear();
-						this.#focusComposer();
+						if (held) this.#focusComposer();
 					};
 				}),
 			);
@@ -841,10 +848,10 @@ export class ExtensionUiController {
 		return true;
 	}
 
-	/** Gives the keys to the composer (Tab past an ask's last stop, the ask closing). */
+	/** Gives the keys back to the composer or the view standing in for it. */
 	#focusComposer(): void {
 		this.#ask.peek()?.setFocused?.(false);
-		this.ctx.shell.focus(this.ctx.composer.field);
+		this.ctx.shell.focus(null);
 	}
 
 	/** The composer's Vim state (reactive: reads its signals). */
@@ -1485,7 +1492,7 @@ export class ExtensionUiController {
 	}
 
 	/** A dialog in the composer's place, the link browser closed first. */
-	#showEditorAreaDialog(view: () => JSXNode, options?: OverlayOptions): OverlayHandle {
+	#showEditorAreaDialog(view: () => JSXNode, options?: EditorAreaDialogOptions): OverlayHandle {
 		this.ctx.closeLinkBrowser();
 		return this.ctx.showEditorAreaDialog(view, options);
 	}
@@ -1520,7 +1527,7 @@ export class ExtensionUiController {
 						maxVisible,
 						slider: extra?.slider,
 					}),
-				focusKind("picker", "list"),
+				{ ...focusKind("picker", "list"), placement: extra?.kind === "permission" ? "cover" : undefined },
 			);
 			return () => this.hideHookSelector();
 		});

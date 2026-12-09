@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- Space toggles mute in `/live` again after you close an approval prompt or picker.
 - Fixed `omp spot` staying alive for about 20 seconds after printing when a long input took more than one Spotlight request
 - Fixed `omp spot` and Spotlight shaping errors printing raw HTML when Cloudflare or a proxy refuses a request: they now name the page or challenge in one line with its `cf-ray`
 - Fixed `commit.draft()` and `take()` failing with "Maximum call stack size exceeded" when a changed text file adds hundreds of thousands of lines
