@@ -830,6 +830,51 @@ describe("a remote tool call that fails before it is sent", () => {
 		},
 	);
 
+	it("does not start catalog validation or emit an unhandled rejection after a late HTTP 401 refresh", async () => {
+		const server = startRemoteServer("http", true, true);
+		const connection = await connectToServer("remote", {
+			type: "http",
+			url: server.url,
+			headers: { Authorization: "Bearer old" },
+			timeout: 1_000,
+		});
+		cleanup = async () => {
+			await connection.transport.close();
+			await server.stop();
+		};
+		const link = connection.transport;
+		const originalUpstream = link.upstreamIdentity;
+		const refresh = vi.fn(async () => ({ Authorization: "Bearer refreshed" }));
+		link.onAuthError = refresh;
+		const unhandled: unknown[] = [];
+		const onUnhandled = (error: unknown) => unhandled.push(error);
+		const now = Date.now;
+		// The new attachment wins the refresh promise race, but the original
+		// wall-clock cutoff has already passed before the timer gets to fire.
+		const clock = vi.spyOn(Date, "now").mockImplementation(
+			() => now() + (link.upstreamIdentity && link.upstreamIdentity !== originalUpstream ? 2_000 : 0),
+		);
+		process.on("unhandledRejection", onUnhandled);
+		const requests = vi.spyOn(link, "request");
+		try {
+			const result = await new MCPTool(connection, TOOL_DEF).execute("late-refresh", {}, noop, noCtx);
+			expect(refresh).toHaveBeenCalledTimes(1);
+			expect(link.upstreamIdentity).not.toBe(originalUpstream);
+			expect(result.isError).toBe(true);
+			expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringMatching(/not sent|result unknown/i) });
+			expect(server.seen).toMatchObject({ toolCalls: 0, answers: 0 });
+			expect(requests.mock.calls.some(([method]) => method === "tools/list")).toBe(false);
+			const { promise: nextTurn, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await nextTurn;
+			expect(unhandled).toEqual([]);
+		} finally {
+			clock.mockRestore();
+			requests.mockRestore();
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+
 	it.each(["ready", "never resolves"] as const)("does not restart a partially delivered HTTP invocation when reconnect is %s", async availability => {
 		const remote = startRemoteServer("http", true);
 		let connection: MCPServerConnection | undefined;

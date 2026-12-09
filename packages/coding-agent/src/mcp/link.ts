@@ -309,7 +309,7 @@ export class HostLink implements MCPTransport {
 		const params = { name: toolName, arguments: args };
 		const deadline = resolveMCPRequestDeadline(this.#timeout, method, params);
 		const timeoutError = (limitMs: number) => this.#timeoutError(limitMs, toolName);
-		const lease = await this.#awaitShared(attached.host.ownLease?.(true), signal, deadline.timeoutMs, startedAt, timeoutError);
+		const lease = await this.#awaitShared(() => attached.host.ownLease?.(true), signal, deadline.timeoutMs, startedAt, timeoutError);
 		const preflight = check();
 		if (preflight) return { ok: false, refused: preflight };
 		if (this.#attached !== attached) return { ok: false, refused: "lease-changed" };
@@ -340,7 +340,7 @@ export class HostLink implements MCPTransport {
 
 		if (signal?.aborted) return { ok: false, refused: "cancelled" };
 		const leaseAfter = this.#attached === attached
-			? await this.#awaitShared(attached.host.ownLease?.(true), signal, deadline.maxTotalMs, startedAt, timeoutError)
+			? await this.#awaitShared(() => attached.host.ownLease?.(true), signal, deadline.maxTotalMs, startedAt, timeoutError)
 			: undefined;
 		if (signal?.aborted) return { ok: false, refused: "cancelled" };
 		if (this.#attached !== attached || !leaseAfter || !matchesMcpLease(leaseAfter, expect)) {
@@ -383,7 +383,7 @@ export class HostLink implements MCPTransport {
 		} catch (error) {
 			if (!isUnauthorized(error)) throw error;
 			const refreshed = await this.#awaitShared(
-				this.#refreshAuth(ran.generation),
+				() => this.#refreshAuth(ran.generation),
 				options?.signal,
 				deadline.timeoutMs,
 				startedAt,
@@ -391,12 +391,13 @@ export class HostLink implements MCPTransport {
 			);
 			if (refreshed === undefined) throw error;
 			if (this.#generation !== refreshed) throw new McpUpstreamChangedError();
-			if (options?.beforeAuthRetry) {
+			const beforeAuthRetry = options?.beforeAuthRetry;
+			if (beforeAuthRetry) {
 				const validation = new AbortController();
 				try {
 					await this.#awaitShared(
-						options.beforeAuthRetry(validation.signal),
-						options.signal,
+						() => beforeAuthRetry(validation.signal),
+						options?.signal,
 						deadline.maxTotalMs,
 						startedAt,
 						timeoutError,
@@ -933,11 +934,11 @@ export class HostLink implements MCPTransport {
 	}
 
 	/**
-	 * Wait for work other callers share for as long as this caller's own signal
-	 * and deadline allow. Giving up leaves the work running for the others.
+	 * Start or join work only while this caller has time left. Giving up after
+	 * it starts leaves the work running for any other callers.
 	 */
 	async #awaitShared<T>(
-		shared: Promise<T> | T,
+		startOrJoin: () => Promise<T> | T,
 		signal: AbortSignal | undefined,
 		timeoutMs: number,
 		startedAt: number,
@@ -956,7 +957,7 @@ export class HostLink implements MCPTransport {
 		}
 		signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			return await Promise.race([shared, gaveUp]);
+			return await Promise.race([startOrJoin(), gaveUp]);
 		} finally {
 			clearTimeout(timer);
 			signal?.removeEventListener("abort", onAbort);
@@ -977,7 +978,7 @@ export class HostLink implements MCPTransport {
 		const toolName = method === "tools/call" && typeof params?.name === "string" ? params.name : undefined;
 		// A tool call on a detached link fails now, even if the link is recovering for later calls.
 		if (toolName === undefined) {
-			while (!owned && this.#retaking) await this.#awaitShared(this.#retaking, signal, deadline.timeoutMs, startedAt);
+			while (!owned && this.#retaking) await this.#awaitShared(() => this.#retaking, signal, deadline.timeoutMs, startedAt);
 		}
 		const attached = owned?.attached ?? this.#attached;
 		if (!attached) {
@@ -1196,7 +1197,7 @@ export class HostLink implements MCPTransport {
 			const remaining = expiresAt - Date.now();
 			if (remaining > 0) {
 				try {
-					await this.#awaitShared(recovery, signal, Number.isFinite(remaining) ? remaining : 0, Date.now());
+					await this.#awaitShared(() => recovery, signal, Number.isFinite(remaining) ? remaining : 0, Date.now());
 				} catch {
 					// Out of time: the server's own answer below is still what this request came to.
 				}
