@@ -8,7 +8,7 @@ import { bridgeValueFromToolResult } from "../../src/eval/js/tool-bridge";
 import type { CustomToolContext, CustomToolResult } from "../../src/extensibility/custom-tools/types";
 import { CustomToolAdapter } from "../../src/extensibility/custom-tools/wrapper";
 import { MCPTool } from "../../src/mcp/tool-bridge";
-import type { MCPServerConnection, MCPToolCallParams, MCPToolCallResult } from "../../src/mcp/types";
+import type { MCPServerConnection, MCPToolCallParams, MCPToolCallResult, MCPTransport } from "../../src/mcp/types";
 import { SessionManager } from "../../src/session/session-manager";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 import { toolText } from "../helpers/tool-text";
@@ -17,16 +17,21 @@ const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
 function toolFor(result: MCPToolCallResult | ((params: MCPToolCallParams) => MCPToolCallResult)): MCPTool {
-	const connection = {
+	const connection: MCPServerConnection = {
 		name: "rhizome-mcp",
+		config: { type: "stdio", command: "fixture" },
+		capabilities: { tools: {} },
+		serverInfo: { name: "rhizome-mcp", version: "1" },
 		transport: {
-			request: async (method: string, params: MCPToolCallParams) => {
+			connected: true,
+			request: (async (method: string, params: MCPToolCallParams) => {
 				if (method === "tools/call") return typeof result === "function" ? result(params) : result;
 				throw new Error(`unexpected method ${method}`);
-			},
-			close: async () => {},
+			}) as MCPTransport["request"],
+			async notify() {},
+			async close() {},
 		},
-	} as unknown as MCPServerConnection;
+	};
 	return new MCPTool(connection, { name: "list_issues", inputSchema: { type: "object" } });
 }
 
@@ -170,7 +175,8 @@ describe("MCP bridge structuredContent", () => {
 		const structuredContent = { pages: [{ rows: [{ label: "東京", body: bigBody }] }], next_cursor: "next:λ" };
 		const renderedPayload = JSON.stringify(structuredContent, null, 2);
 		expect(Buffer.byteLength(renderedPayload, "utf8")).toBeGreaterThan(524 * 1024);
-		const tool = wrapMcp({ content: [text("page returned")], structuredContent, isError: true });
+		// Large data belongs to a successful result; error diagnostics are bounded before spilling.
+		const tool = wrapMcp({ content: [text("page returned")], structuredContent, isError: false });
 
 		const result = await tool.execute("large-page", {}, undefined, undefined, session.context);
 		const details = result.details as MCPToolDetails;
@@ -180,11 +186,11 @@ describe("MCP bridge structuredContent", () => {
 			structuredContent,
 			serverName: "rhizome-mcp",
 			mcpToolName: "list_issues",
-			isError: true,
+			isError: false,
 		});
 		const { value, details: bridged } = evalDetails(tool.name, {}, result);
 		expect(bridged.structuredContent).toEqual(structuredContent);
-		expect(value.hasError).toBe(true);
+		expect(value.hasError).toBeUndefined();
 		expect(value.text).not.toContain(bigBody);
 		expect(value.text).toContain(`local://${artifactId}.log`);
 
@@ -194,20 +200,20 @@ describe("MCP bridge structuredContent", () => {
 			toolName: tool.name,
 			content: result.content,
 			details: result.details,
-			isError: true,
+			isError: false,
 			timestamp: Date.now(),
 		};
 		session.manager.appendMessage(message);
 		const persisted = await session.persisted("large-page");
 		expect(persisted.details).not.toHaveProperty("structuredContent");
 		expect(persisted).toMatchObject({
-			isError: true,
+			isError: false,
 			toolName: tool.name,
 			content: result.content,
 			details: {
 				serverName: "rhizome-mcp",
 				mcpToolName: "list_issues",
-				isError: true,
+				isError: false,
 				meta: { truncation: { artifactId } },
 			},
 		});
@@ -317,8 +323,8 @@ describe("MCP bridge binary media", () => {
 	const png = Buffer.from("fake png").toString("base64");
 
 	it("keeps an embedded image inline and saves other blobs and audio as files the agent can open", async () => {
-		using dir = TempDir.createSync("@mcp-media-");
-		const ctx = { sessionManager: { getArtifactsDir: () => dir.path() } } as unknown as CustomToolContext;
+		await using session = await spillSession("@mcp-media-", {});
+		const ctx = { sessionManager: session.manager } as CustomToolContext;
 		const result = await toolFor({
 			content: [
 				{ type: "resource", resource: { uri: "waplugin://media/42.ogg", mimeType: "audio/ogg", blob: ogg } },

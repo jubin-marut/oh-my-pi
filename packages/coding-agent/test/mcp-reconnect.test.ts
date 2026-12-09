@@ -24,7 +24,7 @@ import type { MCPServerConnection, MCPToolCallResult, MCPTransport } from "@oh-m
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { asGlobalFetch } from "./helpers/fetch-mock";
-import { FakeHost, REMOTE_SPEC } from "./mcp-host/link-fake-host";
+import { FakeHost, REMOTE_SPEC, settled } from "./mcp-host/link-fake-host";
 
 /** Create a minimal mock transport where `request` is controlled by the caller. */
 function mockTransport(requestFn: (...args: Parameters<MCPTransport["request"]>) => Promise<unknown>): MCPTransport {
@@ -289,6 +289,31 @@ describe("MCPTool.execute retry on connection error", () => {
 		expect(content.text).toContain("MCP test-server/do_stuff was not sent (connection: detached)");
 		expect(content.text).not.toContain("may already have run");
 		expect(request).not.toHaveBeenCalled();
+	});
+
+	it("does not send a detached call if reconnect finishes after the call deadline", async () => {
+		vi.useFakeTimers();
+		try {
+			const request = vi.fn(async () => toolCallResult("unexpected dispatch"));
+			const connection = makeConnection({ ...mockTransport(request), connected: false });
+			connection.config.timeout = 25;
+			const reconnectStarted = Promise.withResolvers<void>();
+			const replacement = Promise.withResolvers<MCPServerConnection>();
+			const tool = new MCPTool(connection, TOOL_DEF, () => {
+				reconnectStarted.resolve();
+				return replacement.promise;
+			});
+			const result = tool.execute("detached", {}, noop, noCtx);
+			await reconnectStarted.promise;
+			vi.advanceTimersByTime(25);
+
+			expect((await result).isError).toBe(true);
+			replacement.resolve(makeConnection(mockTransport(request)));
+			await settled();
+			expect(request).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it.each([

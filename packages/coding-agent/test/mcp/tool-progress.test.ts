@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:t
 import * as os from "node:os";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { MCPTool, PROGRESS_UPDATE_INTERVAL_MS } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type {
@@ -145,10 +146,9 @@ describe("MCP tools/call progress updates", () => {
 		expect(updates[0]?.details?.progress).toEqual({ progress: 1, total: 2, message });
 	});
 
-	it.each(["auth", "connection"] as const)("retains progress on a %s retry", async failure => {
+	it("retains progress on an auth retry", async () => {
 		const first = connectionFor(options => {
 			report(options, { progress: 1, message: "initial" });
-			if (failure === "connection") throw new Error("Transport closed");
 			return {
 				content: [{ type: "text", text: "authorize" }],
 				isError: true,
@@ -158,6 +158,37 @@ describe("MCP tools/call progress updates", () => {
 		const next = withSteps([{ progress: 2, message: "retry" }]);
 		const { texts } = await collect(new MCPTool(first, definition, async () => next));
 		expect(texts).toEqual(["initial", "retry"]);
+	});
+
+	it("shows progress after reconnecting a tool whose first attempt was not sent", async () => {
+		const first = connectionFor(() => {
+			throw new Error("ECONNREFUSED");
+		});
+		const next = withSteps([{ progress: 1, message: "retry" }]);
+		const { texts } = await collect(new MCPTool(first, definition, async () => next));
+		expect(texts).toEqual(["retry"]);
+	});
+
+	it("does not replay a call when the transport closes after reporting progress", async () => {
+		const first = connectionFor(options => {
+			report(options, { progress: 1, message: "initial" });
+			throw new MCPTransportError({
+				transport: "stdio",
+				stage: "receive",
+				failure: "closed",
+				message: "Transport closed",
+				retryable: false,
+			});
+		});
+		const reconnect = vi.fn(async () => withSteps([{ progress: 2, message: "replayed" }]));
+		const { final, texts } = await collect(new MCPTool(first, definition, reconnect));
+		expect(texts).toEqual(["initial"]);
+		expect(final.isError).toBe(true);
+		expect(final.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("may already have run; check its effect before retrying"),
+		});
+		expect(reconnect).not.toHaveBeenCalled();
 	});
 
 	it("coalesces a progress burst to its newest step and drops one still waiting when the call ends", async () => {

@@ -935,12 +935,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		const deadline = new AbortController();
 		const callSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
 		const transportState = () => this.connection.transport.connected ? "attached" : "detached";
-		const state = () => {
-			const transport = this.connection.transport;
-			return transport instanceof HostLink ? transport.connectionState : transportState();
-		};
-		const transportKind =
-			this.connection.config.type === "http" || this.connection.config.type === "sse" ? "http" : "stdio";
+		const state = () => this.#connectionState;
 		const startedAt = Date.now();
 		const hardDeadline = startedAt + limitMs;
 		const wait = startRuntimeWait({
@@ -953,7 +948,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		}, startedAt, hardDeadline, state());
 		const timeout = () =>
 			new MCPTransportError({
-				transport: transportKind,
+				transport: this.#transportKind,
 				stage: "receive",
 				failure: "timeout",
 				message: mcpToolTimeoutMessage(this.label, limitMs, state()),
@@ -966,15 +961,6 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		let settle: (() => Promise<void>) | undefined;
 		let result: CustomToolResult<MCPToolDetails> | undefined;
 		try {
-			if (!this.connection.transport.connected) {
-				throw new MCPTransportError({
-					transport: transportKind,
-					stage: "connect",
-					failure: "closed",
-					message: `MCP ${this.label} was not sent (connection: ${state()})`,
-					retryable: false,
-				});
-			}
 			if (limitMs <= 0) throw timeout();
 			settle = this.observeCall?.(toolCallId);
 			result = await untilAborted(callSignal, async () => {
@@ -1035,6 +1021,17 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		}
 	}
 
+	get #transportKind(): "http" | "stdio" {
+		const { type } = this.connection.config;
+		return type === "http" || type === "sse" ? "http" : "stdio";
+	}
+
+	get #connectionState(): string {
+		const { transport } = this.connection;
+		if (transport instanceof HostLink) return transport.connectionState;
+		return transport.connected ? "attached" : "detached";
+	}
+
 	#catalogExpired(): boolean {
 		const link = this.connection.transport;
 		return (
@@ -1062,6 +1059,17 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 			: undefined;
 
 		try {
+			// This invocation has not reached the transport. Let the bounded
+			// reconnect path try it once, unlike a closure while awaiting a reply.
+			if (!this.connection.transport.connected) {
+				throw new MCPTransportError({
+					transport: this.#transportKind,
+					stage: "connect",
+					failure: "closed",
+					message: `MCP ${this.label} was not sent (connection: ${this.#connectionState})`,
+					retryable: this.reconnect !== undefined,
+				});
+			}
 			if (this.#catalogExpired()) throw new McpUpstreamChangedError();
 			const attempt = await callToolWithAuthRetry(this.connection, this.tool.name, args, this.reconnect, options);
 			this.connection = attempt.connection;
