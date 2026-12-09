@@ -30,8 +30,8 @@ import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
 /** Daemon unit kind and `call` module name. */
 export const MCP_MODULE_KIND = "mcp";
-/** `mcp` module protocol version advertised in the daemon's caps. */
-export const MCP_MODULE_VERSION = 1;
+/** V2 carries structured OAuth challenges rather than relying on display suffixes. */
+export const MCP_MODULE_VERSION = 2;
 
 /**
  * `call("mcp", MCP_RESOLVE_METHOD, McpServerSpec)`: the server's era, probing
@@ -292,7 +292,7 @@ export function matchesMcpLease(lease: McpLeaseSnapshot | undefined, expected: u
 
 const HttpAuth = type({ "wwwAuthenticate?": "string", "mcpAuthServer?": "string", "jsonBody?": "string" });
 
-/** Extra metadata on the host tunnel; v1 clients still see the original JSON-RPC error. */
+/** Extra metadata on the version 2 host tunnel; not consumed by v1 sessions. */
 type McpHostWireError = JsonRpcError & { httpAuth?: typeof HttpAuth.infer; traceId?: string };
 
 const HostErrorData = type({

@@ -119,8 +119,12 @@ export async function mcpHostAccess(): Promise<McpHostAccess> {
 	if (sharedMcpHolds.at(-1)?.enabled) {
 		try {
 			const daemon = await daemonClient();
-			if (daemon.welcome.caps[MCP_MODULE_KIND] === MCP_MODULE_VERSION) return new DaemonMcpAccess(daemon);
-			logger.debug("Daemon lacks the mcp module; hosting MCP servers in-process");
+			const advertised = daemon.welcome.caps[MCP_MODULE_KIND];
+			if (advertised === MCP_MODULE_VERSION) return new DaemonMcpAccess(daemon);
+			logger.debug("Daemon MCP protocol does not match; hosting MCP servers in-process", {
+				advertised,
+				expected: MCP_MODULE_VERSION,
+			});
 		} catch (error) {
 			logger.debug("Daemon unavailable; hosting MCP servers in-process", { error: String(error) });
 		}

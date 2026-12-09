@@ -46,6 +46,8 @@ export type UnitRef = string | { kind: string; scope: UnitScope; key: string };
 export interface DaemonHello {
 	v: number;
 	token: string;
+	/** Module protocols this client can consume, when the module requires negotiation. */
+	caps?: Record<string, number>;
 	client: {
 		pid: number;
 		/** omp `VERSION` of the client. */

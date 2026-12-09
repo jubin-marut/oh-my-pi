@@ -7,6 +7,7 @@
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
+import { MCP_MODULE_KIND, MCP_MODULE_VERSION } from "../mcp/host/contract";
 import { daemonBuildId } from "./build";
 import { isSameProcess, processStartTime } from "./children";
 import type { ModuleClient, ModuleTunnel } from "./module";
@@ -127,6 +128,7 @@ function parseHello(line: string): DaemonHello {
 	if (!isRecord(value) || typeof value.v !== "number" || typeof value.token !== "string" || !isRecord(value.client)) {
 		throw new Error("Malformed daemon hello");
 	}
+	if (value.caps !== undefined && !isRecord(value.caps)) throw new Error("Malformed daemon hello capabilities");
 	const client = value.client;
 	if (
 		typeof client.pid !== "number" ||
@@ -137,6 +139,14 @@ function parseHello(line: string): DaemonHello {
 		throw new Error("Malformed daemon hello client");
 	}
 	return value as unknown as DaemonHello;
+}
+
+// A client can reconnect between checking the welcome and making a request.
+// Do not send v2 MCP wire data to a v1 client on such a connection.
+function requireModuleProtocol(hello: DaemonHello | undefined, kind: string): void {
+	if (kind === MCP_MODULE_KIND && hello?.caps?.[kind] !== MCP_MODULE_VERSION) {
+		throw new Error(`MCP module protocol ${MCP_MODULE_VERSION} required`);
+	}
 }
 
 function parseRequest(value: unknown): DaemonRequest {
@@ -336,6 +346,7 @@ class Daemon {
 
 	async #attach(state: DaemonConnection, request: Extract<DaemonRequest, { op: "attach" }>): Promise<void> {
 		const unit = await this.#units.attachable(request.unit);
+		requireModuleProtocol(state.hello, unit.kind);
 		const tunnel = new ConnectionTunnel(state.client, state.connection);
 		const result: DaemonResults["attach"] = { unit };
 		state.connection.send(JSON.stringify({ id: request.id, ok: true, result }));
@@ -363,6 +374,7 @@ class Daemon {
 				return units.watch(state);
 			case "open": {
 				const { op: _op, ...open } = request;
+				requireModuleProtocol(state.hello, open.kind);
 				return units.open(state, open);
 			}
 			case "release":
@@ -391,6 +403,7 @@ class Daemon {
 				return { cancelled: true } satisfies DaemonResults["cancel"];
 			}
 			case "call":
+				requireModuleProtocol(state.hello, request.module);
 				return units.call(state, request);
 			case "attach":
 				throw new Error("attach is handled before dispatch");

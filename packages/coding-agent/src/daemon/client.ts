@@ -12,6 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
 import { isEexist, isEnoent, isPidAlive, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import { MCP_MODULE_KIND, MCP_MODULE_VERSION } from "../mcp/host/contract";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd, workerEnvFromParent } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
@@ -231,6 +232,7 @@ function helloFrame(token: string): string {
 	const hello: DaemonHello = {
 		v: DAEMON_PROTOCOL_VERSION,
 		token,
+		caps: { [MCP_MODULE_KIND]: MCP_MODULE_VERSION },
 		client: { pid: process.pid, build: daemonBuildId(), exe: resolveCliEntryCmd() },
 	};
 	return JSON.stringify(hello);

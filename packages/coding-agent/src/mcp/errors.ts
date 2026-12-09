@@ -75,6 +75,9 @@ const AUTH_CREDENTIAL = new RegExp(
 	"gi",
 );
 const ERROR_JSON = /(?:^\s*(?:(?:HTTP \d{3}|MCP error -?\d+|error):\s*)?| \|\s*)(?=[{\["])/i;
+const HTTP_STATUS_LINE = /^[ \t]*(HTTP(?:\/\d+(?:\.\d+)?)?[ \t]+(\d{3}))(?=[: \t\r\n]|$)/i;
+const HTTP_HEADER_BREAK = /\r?\n\r?\n/;
+const DISPLAY_AUTH_PARAM = /^(?:realm|scopes?|error|resource_metadata)$/;
 const LEGACY_AUTH_SUFFIX =
 	/ \[(?:WWW-Authenticate: ([^\r\n]*?)(?:; Mcp-Auth-Server: ([^;\]\s]+))?|Mcp-Auth-Server: ([^;\]\s]+))\]$/i;
 const INVALID_ERROR_JSON = "[redacted invalid MCP error JSON]";
@@ -174,25 +177,93 @@ export function redactMCPErrorText(value: string): string {
 }
 
 function redactDiagnosticText(value: string, depth: number): string {
+	const http = redactHttpDiagnosticBlock(value, depth);
+	if (http !== undefined) return http;
 	const envelope = ERROR_JSON.exec(value);
 	if (envelope !== null) {
 		const start = envelope.index + envelope[0].length;
 		const prefix = value.slice(0, start);
 		if (!REPLAY_FIELD.test(prefix)) {
-			const safePrefix = redactPlainMCPErrorText(prefix);
-			try {
-				// Decode the JSON boundary before inspecting member names or
-				// values, including names with Unicode-escaped credentials.
-				const decoded = JSON.parse(value.slice(start));
-				const clean = sanitizeData(decoded, depth + 1, new WeakSet());
-				return safePrefix + JSON.stringify(clean);
-			} catch {
-				// An apparent header within malformed body text is still body data.
-				return safePrefix + INVALID_ERROR_JSON;
-			}
+			return redactPlainMCPErrorText(prefix) + redactDiagnosticJson(value.slice(start), depth);
 		}
 	}
 	return redactPlainMCPErrorText(value);
+}
+
+function redactDiagnosticJson(value: string, depth: number): string {
+	try {
+		// Decode before inspecting names and values, including Unicode-escaped names.
+		return JSON.stringify(sanitizeData(JSON.parse(value), depth + 1, new WeakSet()));
+	} catch {
+		return INVALID_ERROR_JSON;
+	}
+}
+
+/** A full HTTP diagnostic is a status line, a header block and a separate body. */
+function redactHttpDiagnosticBlock(value: string, depth: number): string | undefined {
+	const status = HTTP_STATUS_LINE.exec(value);
+	if (!status) return undefined;
+	const lineEnd = value.indexOf("\n", status[0].length);
+	if (lineEnd === -1) return undefined;
+	// A colon-framed JSON body on the status line is not a second header block.
+	if (ERROR_JSON.exec(value)?.index === 0) return undefined;
+	const boundary = HTTP_HEADER_BREAK.exec(value);
+	if (!boundary) return undefined;
+
+	const lines = [status[1]];
+	for (const line of value.slice(lineEnd + 1, boundary.index).split(/\r?\n/)) {
+		const field = /^([a-z][a-z\d-]*):[ \t]*(.*)$/i.exec(line);
+		if (!field) continue;
+		const [, name, input] = field;
+		const key = name.toLowerCase();
+		if (key === "www-authenticate") {
+			lines.push(`${name}: ${displayAuthChallenge(input)}`);
+		} else if (TRACE_KEYS.test(key.replace(/^x-/, ""))) {
+			const id = safeTraceId(input);
+			if (id) lines.push(`${name}: ${id}`);
+		} else if (key === "content-type") {
+			const mediaType = /^[\w.+-]+\/[\w.+-]+/.exec(input)?.[0];
+			if (mediaType) lines.push(`${name}: ${mediaType}`);
+		} else if (/^(?:authorization|proxy-authorization|set-cookie|cookie|(?:x-)?api-key)$/i.test(key)) {
+			lines.push(`${name}: [redacted]`);
+		}
+	}
+	const newline = boundary[0].startsWith("\r") ? "\r\n" : "\n";
+	return lines.join(newline) + newline + newline + redactDiagnosticJson(value.slice(boundary.index + boundary[0].length), depth);
+}
+
+function displayAuthChallenge(value: string): string {
+	const scheme = /^(Bearer|Basic)\b/i.exec(value)?.[0];
+	if (!scheme) return "[redacted]";
+	const parameter = /[ \t,]+([a-z][\w-]*)[ \t]*=[ \t]*("(?:\\.|[^"\\])*"|[\w.~+:/-]+)/iy;
+	let position = scheme.length;
+	let withheld = false;
+	const fields: string[] = [];
+	for (;;) {
+		parameter.lastIndex = position;
+		const match = parameter.exec(value);
+		if (!match) break;
+		position = parameter.lastIndex;
+		const name = match[1].toLowerCase();
+		if (!DISPLAY_AUTH_PARAM.test(name)) {
+			withheld = true;
+			continue;
+		}
+		const raw = match[2];
+		let text = raw.startsWith('"') ? raw.slice(1, -1).replace(/\\(.)/g, "$1") : raw;
+		if (name === "resource_metadata") {
+			const url = URL.parse(text);
+			if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
+				withheld = true;
+				continue;
+			}
+			url.username = url.password = url.search = url.hash = "";
+			text = url.href;
+		}
+		fields.push(`${name}=${JSON.stringify(redactPlainMCPErrorText(text))}`);
+	}
+	if (withheld || value.slice(position).trim() !== "") fields.push("[redacted]");
+	return fields.length ? `${scheme} ${fields.join(", ")}` : scheme;
 }
 
 function redactPlainMCPErrorText(value: string): string {
@@ -349,7 +420,7 @@ export function normalizeMCPTransportError(
 ): MCPTransportError {
 	if (error instanceof MCPTransportError) return error;
 	const rawMessage = error instanceof Error ? error.message : String(error);
-	const httpStatusMatch = /^\s*HTTP (\d{3}):/i.exec(rawMessage);
+	const httpStatusMatch = HTTP_STATUS_LINE.exec(rawMessage);
 	const message = sanitizeDiagnosticText(rawMessage, MAX_MESSAGE_CHARS);
 	let code = errorCode(error);
 	const normalizedCode = typeof code === "string" ? code.toUpperCase() : code;
@@ -357,7 +428,7 @@ export function normalizeMCPTransportError(
 	let retryable = false;
 
 	if (httpStatusMatch) {
-		code = Number(httpStatusMatch[1]);
+		code = Number(httpStatusMatch[2]);
 		failure = "http_status";
 		retryable = code === 404 || code === 502 || code === 503;
 	} else if (

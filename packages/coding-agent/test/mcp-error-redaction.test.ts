@@ -1,5 +1,10 @@
 import { expect, it } from "bun:test";
-import { redactMCPErrorData, redactMCPErrorText } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import {
+	formatMCPToolFailure,
+	normalizeMCPTransportError,
+	redactMCPErrorData,
+	redactMCPErrorText,
+} from "@oh-my-pi/pi-coding-agent/mcp/errors";
 
 it.each([
 	["pipe", "example|outcome"],
@@ -45,6 +50,38 @@ it("fails closed on a truncated structured value rather than resuming at an embe
 it("never copies header-shaped body bytes out of malformed HTTP JSON", () => {
 	const body = '[{"message":" [WWW-Authenticate: Bearer realm=fixture", "token fixture":"fixture-value",]';
 	expect(redactMCPErrorText(`HTTP 429: ${body}`)).toBe("HTTP 429: [redacted invalid MCP error JSON]");
+});
+
+it.each([
+	{ framing: "LF", newline: "\n", statusLine: "HTTP 401:" },
+	{ framing: "CRLF", newline: "\r\n", statusLine: "HTTP/1.1 401 Unauthorized" },
+])("scrubs a whole $framing HTTP diagnostic before displaying it", ({ newline, statusLine }) => {
+	const block = [
+		statusLine,
+		'WWW-Authenticate: Bearer realm="fixture", scope="tools.read", error="invalid_token", resource_metadata="https://issuer.example.test/custom", token="fixture-header-value"',
+		"Authorization: Bearer fixture-header-value",
+		"X-Api-Key: fixture-header-value",
+		"X-Request-Id: fixture-request",
+		"Content-Type: application/json",
+		"",
+	].join(newline) + newline;
+	const body = '{"status":401,"fixture-secret-member==":{"value":"fixture-body-value"},"request_id":"fixture-request"}';
+	const display = redactMCPErrorText(block + body);
+	const normalized = normalizeMCPTransportError(new Error(block + body), { transport: "http", stage: "receive" });
+	const formatted = formatMCPToolFailure(normalized, "wire-fixture", "checkpoint");
+	expect(normalized).toMatchObject({ failure: "http_status", code: 401 });
+	expect(JSON.parse(display.split(newline + newline)[1])).toEqual({ status: 401, request_id: "fixture-request" });
+	for (const text of [display, formatted]) {
+		expect(text).toContain('realm="fixture"');
+		expect(text).toContain('scope="tools.read"');
+		expect(text).toContain('error="invalid_token"');
+		expect(text).toContain('resource_metadata="https://issuer.example.test/custom"');
+		expect(text).toContain("X-Request-Id: fixture-request");
+		expect(text).toContain("Authorization: [redacted]");
+		expect(text).not.toMatch(/fixture-header-value|fixture-secret-member|fixture-body-value/);
+	}
+	const malformed = redactMCPErrorText(block + body.slice(0, -1));
+	expect(malformed.split(newline + newline)[1]).toBe("[redacted invalid MCP error JSON]");
 });
 
 it("retains a JSON diagnostic and its outcome when a quoted value contains escaped quotes", () => {
