@@ -57,7 +57,8 @@ export function isGitPushBranchConfigSafe(config: ReadonlyMap<string, string>, b
 		pushDefault !== undefined &&
 		pushDefault !== "simple" &&
 		pushDefault !== "current" &&
-		pushDefault !== "upstream"
+		pushDefault !== "upstream" &&
+		pushDefault !== "tracking"
 	) {
 		return false;
 	}

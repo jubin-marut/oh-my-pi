@@ -16,7 +16,7 @@
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.
 - Proven-safe Git feature pushes no longer prompt just because tests or repository scripts run first in the same worktree.
 - Proven-safe Git feature pushes no longer prompt just for combining stdout and stderr or discarding stderr, including after a leading `cd <worktree> &&`.
-- Bash can approve a single feature-branch push to `origin` with `--force-with-lease=<branch>:<full-commit-sha>` when the push names that same branch directly. Explicit destination refspecs are not treated as equivalent.
+- Bash can approve a single feature-branch push to `origin` with an exact branch lease when its commit matches the local remote-tracking tip. Unqualified explicit destinations still require approval.
 - Bash prompt rules no longer mistake `HEAD` in a later read-only command for the destination of a feature push.
 - Bash allow rules for `rm`, `rmdir`, and `unlink` now require approval for any path that is not individually allowed or cannot be determined before execution.
 - Bash checks each literal path in `rm -f` as if it were passed to plain `rm` when `-f` is the sole flag. Existing denies and prompts for protected paths still apply.

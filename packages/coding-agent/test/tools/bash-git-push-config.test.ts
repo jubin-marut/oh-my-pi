@@ -163,15 +163,15 @@ describe("parseGitPushConfig", () => {
 });
 
 describe("isGitPushBranchConfigSafe", () => {
-	it("allows Git's builtin simple default and configured simple/current/upstream modes", () => {
+	it("allows Git's builtin simple default and configured simple/current/upstream/tracking modes", () => {
 		expect(isGitPushBranchConfigSafe(parseWithOrigin())).toBe(true);
-		for (const mode of ["simple", "current", "upstream"]) {
+		for (const mode of ["simple", "current", "upstream", "tracking"]) {
 			expect(isGitPushBranchConfigSafe(parseWithOrigin(`push.default\n${mode}`))).toBe(true);
 		}
 	});
 
-	it("rejects matching, legacy tracking, and all unproven push.default values", () => {
-		for (const mode of ["matching", "tracking", "nothing", "", "SIMPLE", " simple", "simple ", "simple\ncurrent"]) {
+	it("rejects matching and unproven push.default values", () => {
+		for (const mode of ["matching", "nothing", "", "SIMPLE", " simple", "simple ", "simple\ncurrent"]) {
 			expect(isGitPushBranchConfigSafe(parseWithOrigin(`push.default\n${mode}`))).toBe(false);
 		}
 	});
