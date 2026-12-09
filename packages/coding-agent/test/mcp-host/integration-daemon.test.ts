@@ -6,15 +6,25 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
-import { holdSharedMcp } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
-import { MCP_MODULE_KIND } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import { holdSharedMcp, mcpHostAccess } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
+import {
+	encodeJsonLine,
+	JsonLineDecoder,
+	MCP_HOST_ERROR_CODE,
+	MCP_MODULE_KIND,
+	type McpHostAccess,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { MCPErrorCode, MCP_LEGACY_PROTOCOL_VERSION, MCP_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { rejectionOf } from "../helpers/rejection";
 import { TOOL_NAME as LEGACY_TOOL, TOOL_RESULT as LEGACY_RESULT } from "../fixtures/instructions-mcp";
 
 const MODERN_FIXTURE = path.join(import.meta.dir, "..", "fixtures", "modern-mcp.ts");
@@ -64,6 +74,53 @@ await manager.disconnectAll();
 shared.release();
 process.exit(0);
 `;
+
+/** V1 clients read only code/message/data on a response error and ignore wire additions. */
+function observeWireErrors(
+	host: McpHostAccess,
+	oldFormat: boolean,
+	observed: Record<string, unknown>[],
+): McpHostAccess {
+	return {
+		shared: host.shared,
+		resolve: (spec, signal) => host.resolve(spec, signal),
+		onReconnect: sink => host.onReconnect(sink),
+		async attach(request, signal) {
+			const attachment = await host.attach(request, signal);
+			const tunnel = attachment.tunnel;
+			const decoder = new JsonLineDecoder();
+			const encoder = new TextEncoder();
+			return {
+				...attachment,
+				tunnel: {
+					send: data => tunnel.send(data),
+					drained: () => tunnel.drained(),
+					close: () => tunnel.close(),
+					start(onData, onClose) {
+						tunnel.start(chunk => {
+							for (const line of decoder.push(chunk)) {
+								const message = JSON.parse(line);
+								if (isRecord(message.error)) {
+									observed.push(message.error);
+									if (oldFormat) {
+										const { code, message: text, data } = message.error;
+										if (code === MCP_HOST_ERROR_CODE && isRecord(data)) {
+											const { httpAuth: _ignored, ...v1Data } = data;
+											message.error = { code, message: text, data: v1Data };
+										} else {
+											message.error = { code, message: text, data };
+										}
+									}
+								}
+								onData(encoder.encode(encodeJsonLine(message)));
+							}
+						}, onClose);
+					},
+				},
+			};
+		},
+	};
+}
 
 describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 	let harness: IsolatedDaemon;
@@ -129,6 +186,113 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		for (const unit of units) harness.track(...unit.pids);
 		return units;
 	}
+
+	it("keeps v1 JSON-RPC roots and recovery while current clients receive HTTP challenge metadata", async () => {
+		const authServer = "https://issuer.example.test";
+		const scoped = 'Bearer error="insufficient_scope", scope="fixture.write"';
+		const unscoped = 'Bearer error="invalid_token"';
+		const statuses = [
+			{ id: "unauthorized", status: 401, challenge: unscoped },
+			{ id: "scoped", status: 403, challenge: scoped },
+			{ id: "unscoped", status: 403, challenge: unscoped },
+			{ id: "limited", status: 429, challenge: scoped },
+			{ id: "failed", status: 500, challenge: scoped },
+		];
+		const versionError = {
+			code: MCPErrorCode.UnsupportedProtocolVersion,
+			message: "Use the legacy protocol",
+			data: { supported: [MCP_LEGACY_PROTOCOL_VERSION] },
+		};
+		const rpcError = { code: -32042, message: "Upstream error", data: { request_id: "fixture-request" } };
+		const calls: string[] = [];
+		let legacyOnly = false;
+		const remote = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (request.method === "DELETE") return new Response(null, { status: 204 });
+				if (request.method !== "POST") return new Response(null, { status: 405 });
+				const body = await request.json() as { id?: number; method: string; params?: { arguments?: { scenario?: string } } };
+				const respond = (payload: object, init?: ResponseInit) =>
+					Response.json({ jsonrpc: "2.0", id: body.id, ...payload }, init);
+				switch (body.method) {
+					case "server/discover":
+						return legacyOnly
+							? respond({ error: versionError }, { status: 400 })
+							: respond({ result: { resultType: "complete", supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } } });
+					case "tools/list":
+						return respond({ result: { tools: [{ name: "fixture" }] } });
+					case "initialize":
+						return respond({ result: { protocolVersion: MCP_LEGACY_PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } } });
+					case "notifications/initialized":
+						return new Response(null, { status: 202 });
+					case "tools/call": {
+						const scenario = body.params?.arguments?.scenario;
+						calls.push(scenario ?? "missing");
+						if (scenario === "legacy" && request.headers.get("Mcp-Protocol-Version") === MCP_LEGACY_PROTOCOL_VERSION) {
+							return respond({ result: { content: [{ type: "text", text: "recovered" }] } });
+						}
+						if (scenario === "recover") {
+							legacyOnly = true;
+							return respond({ error: versionError }, { status: 400, headers: { "WWW-Authenticate": unscoped } });
+						}
+						const entry = statuses.find(status => status.id === scenario);
+						if (!entry) throw new Error("Unknown fixture scenario");
+						return respond({ error: rpcError }, {
+							status: entry.status,
+							headers: { "WWW-Authenticate": entry.challenge, "Mcp-Auth-Server": authServer },
+						});
+					}
+					default:
+						throw new Error(`Unexpected fixture method ${body.method}`);
+				}
+			},
+		});
+		const links: HostLink[] = [];
+		try {
+			harness.track((await daemonClient()).welcome.daemon.pid);
+			const host = await mcpHostAccess();
+			expect(host.shared).toBe(true);
+			const toolCall = (link: HostLink, scenario: string) =>
+				link.request("tools/call", { name: "fixture", arguments: { scenario } });
+			for (const oldFormat of [false, true]) {
+				const observed: Record<string, unknown>[] = [];
+				const link = new HostLink({
+					name: "wire-compatibility",
+					instance: oldFormat ? "v1" : "current",
+					spec: { transport: "http", url: `http://127.0.0.1:${remote.port}/mcp`, headers: {}, timeoutMs: 5_000 },
+					roots: () => [],
+					idleMs: 0,
+					access: observeWireErrors(host, oldFormat, observed),
+				});
+				links.push(link);
+				await link.connect();
+				for (const { id, status, challenge } of statuses) {
+					const failure = await rejectionOf(toolCall(link, id));
+					const refused = status === 401 || status === 403;
+					// V1 has always reserved the envelope for explicit HTTP auth
+					// refusals, even when their body happens to be JSON-RPC.
+					expect(observed.at(-1)?.code).toBe(refused ? MCP_HOST_ERROR_CODE : rpcError.code);
+					expect(failure).toMatchObject(refused
+						? { failure: "http_status", code: status }
+						: { failure: "json_rpc", rpc: rpcError });
+					if (!oldFormat) {
+						expect(failure).toMatchObject({ httpAuth: { wwwAuthenticate: challenge, mcpAuthServer: authServer } });
+					}
+				}
+				if (oldFormat) {
+					await expect(toolCall(link, "recover")).rejects.toMatchObject({ rpc: versionError });
+					expect(observed.at(-1)?.code).toBe(versionError.code);
+					expect(await toolCall(link, "legacy")).toMatchObject({ content: [{ text: "recovered" }] });
+				}
+				await link.close();
+			}
+			expect(calls).toEqual([...statuses, ...statuses].map(status => status.id).concat("recover", "legacy"));
+		} finally {
+			for (const link of links) await link.close();
+			await remote.stop(true);
+		}
+	}, DAEMON_TEST_TIMEOUT_MS);
 
 	it(
 		"lists a manager's servers as leased mcp units carrying the server pids",

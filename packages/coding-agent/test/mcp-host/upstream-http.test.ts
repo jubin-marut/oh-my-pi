@@ -55,6 +55,7 @@ afterEach(async () => {
 function serve(respond: Respond): { url: string; seen: Seen[] } {
 	const seen: Seen[] = [];
 	const server = Bun.serve({
+		hostname: "127.0.0.1",
 		port: 0,
 		// The client's waits are the subject; a server-side idle timer would end them first.
 		idleTimeout: 0,
@@ -63,7 +64,11 @@ function serve(respond: Respond): { url: string; seen: Seen[] } {
 			const body: Record<string, unknown> = text.length > 0 ? JSON.parse(text) : {};
 			const entry: Seen = { method: request.method, headers: request.headers, body };
 			seen.push(entry);
-			return respond(entry, request);
+			const response = await respond(entry, request);
+			// Ports can recur after a fixture stops. Don't leave a pooled
+			// connection from this independent server available to the next one.
+			response.headers.set("Connection", "close");
+			return response;
 		},
 	});
 	servers.push(server);
@@ -719,9 +724,7 @@ describe("era probe of a remote server", () => {
 			rpcError(422, body.id, -32022, "Unsupported protocol version", { supported: [MCP_PROTOCOL_VERSION] }),
 		);
 
-		// This fixture tests protocol recognition, not reuse of pooled sockets
-		// across short-lived loopback servers whose ephemeral ports can recur.
-		expect(await mcpUpstreams.probe(httpSpec(url, { Connection: "close" }), realDeps())).toEqual({ era: "modern" });
+		expect(await mcpUpstreams.probe(httpSpec(url), realDeps())).toEqual({ era: "modern" });
 		expect(seen.map(entry => entry.body.method)).toEqual(["server/discover"]);
 	});
 
@@ -1110,7 +1113,8 @@ describe("handshake-era Streamable HTTP failures", () => {
 			traceId: "request-abc123",
 		});
 		expect(error.data?.length).toBeLessThanOrEqual(2_000);
-		expect(error.data).toContain("[redacted]");
+		expect(JSON.parse(error.data ?? "{}")).toMatchObject({ traceId: "data-trace" });
+		expect(error.data).not.toContain('"token"');
 		expect(error.data).not.toContain("server-secret");
 	});
 });

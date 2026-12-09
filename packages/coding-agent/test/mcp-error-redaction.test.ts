@@ -33,9 +33,13 @@ it.each([
 });
 
 it("fails closed on a truncated structured value rather than resuming at an embedded delimiter", () => {
-	const prefix = 'error: result unknown | {"request_id":"fixture-request", ';
-	const result = redactMCPErrorText(`${prefix}"idempotency_key":"first|rest \\"escaped\"\n continuation`);
-	expect(result).toBe(`${prefix}[replay key redacted]`);
+	const prefix = "HTTP 429: ";
+	const broken = String.raw`{"request_id":"untrusted", "synthetic-secret=placeholder":"discard-this`;
+	expect(redactMCPErrorText(prefix + broken)).toBe(`${prefix}[redacted invalid MCP error JSON]`);
+	expect(redactMCPErrorData({ status: 429, raw_metadata: broken })).toEqual({
+		status: 429,
+		raw_metadata: "[redacted invalid MCP error JSON]",
+	});
 });
 
 it("retains a JSON diagnostic and its outcome when a quoted value contains escaped quotes", () => {
@@ -73,4 +77,31 @@ it("omits credential-shaped member names from text and structured diagnostics", 
 	const expected = { outcome: "unknown", request_id: "fixture-request", nested: { status: "pending" } };
 	expect(JSON.parse(redactMCPErrorText(JSON.stringify(fields)))).toEqual(expected);
 	expect(redactMCPErrorData(fields)).toEqual(expected);
+});
+
+it("omits sensitive, URL and assignment-shaped keys inside nested diagnostics", () => {
+	const wrapped = JSON.parse(String.raw`{
+		"status":429,
+		"request_id":"fixture-request",
+		"raw_metadata":[
+			{
+				"synthetic Token":"discard-this",
+				"synthetic api-key-member":"discard-this",
+				"x-apikey":"discard-this",
+				"synthetic password":"discard-this",
+				"synthetic COOKIE":"discard-this",
+				"credential-like":"discard-this",
+				"k=fixture-key":"discard-this",
+				"https:\/\/fixture.test\/receipt?access_token=fixture-key":"discard-this",
+				"\u0042eArEr\u0020fixture-key":"discard-this",
+				"\\u0061uthorization":"discard-this",
+				"\\u0062asic\\u0020fixture-key":"discard-this",
+				"status":"pending"
+			}
+		]
+	}`);
+	const expected = { status: 429, request_id: "fixture-request", raw_metadata: [{ status: "pending" }] };
+	expect(redactMCPErrorData(wrapped)).toEqual(expected);
+	expect(JSON.parse(redactMCPErrorText(JSON.stringify(wrapped)))).toEqual(expected);
+	expect(JSON.parse(redactMCPErrorText(String.raw`{"status":429,"\u0042earer\u0020fixture-key":"discard-this"}`))).toEqual({ status: 429 });
 });

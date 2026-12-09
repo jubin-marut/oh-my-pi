@@ -68,14 +68,17 @@ const REPLAY_FIELD = new RegExp(
 	"i",
 );
 const AUTH_SCHEME = String.raw`(?:\b|(?<=${ESCAPED_SPACE}))(Bearer|Basic)${ERROR_SPACE}+`;
-const AUTH_SCHEME_PRESENT = new RegExp(AUTH_SCHEME, "i");
 const AUTH_CREDENTIAL = new RegExp(
 	// Accept token68 or a quoted value, not a WWW-Authenticate parameter.
 	// An unframed escaped quote has no reliable boundary, so withhold its tail.
 	String.raw`${AUTH_SCHEME}(?![\w-]+${AUTH_PARAM_SPACE}*=${AUTH_PARAM_SPACE}*(?:\\?["']|[^=\\\s,;)\]]))(?:${DOUBLE_QUOTED}|[\w.~+/-]+=*(?=$|[\s,;)\]"'\\])|\\"[\s\S]*)`,
 	"gi",
 );
-const ERROR_JSON = /(?:^\s*| \|\s*)(?=[{\["])/;
+const ERROR_JSON = /(?:^\s*(?:(?:HTTP \d{3}|MCP error -?\d+|error):\s*)?| \|\s*)(?=[{\["])/i;
+const LEGACY_AUTH_SUFFIX =
+	/ \[(?:WWW-Authenticate: ([^\r\n]*?)(?:; Mcp-Auth-Server: ([^;\]\s]+))?|Mcp-Auth-Server: ([^;\]\s]+))\]$/i;
+const INVALID_ERROR_JSON = "[redacted invalid MCP error JSON]";
+const KEY_ESCAPE = /\\+(?:u([0-9a-f]{4})|([nrt/]))/gi;
 const TRACE_KEYS = /^(?:trace[-_]?id|request[-_]?id|correlation[-_]?id|traceparent)$/i;
 
 export class MCPTransportError extends Error {
@@ -129,9 +132,7 @@ export class MCPTransportError extends Error {
 export function parseLegacyMCPHttpAuth(message: string): MCPHttpAuth {
 	// Only the old daemon's exact suffix is header data; an unframed
 	// mention of WWW-Authenticate in the body is not a refusal to step up.
-	const packed = message.match(
-		/ \[(?:WWW-Authenticate: ([^\r\n]*?)(?:; Mcp-Auth-Server: ([^;\]\s]+))?|Mcp-Auth-Server: ([^;\]\s]+))\]$/i,
-	);
+	const packed = LEGACY_AUTH_SUFFIX.exec(message);
 	const wwwAuthenticate = packed?.[1];
 	const mcpAuthServer = packed?.[2] ?? packed?.[3];
 	const jsonBody = (packed ? message.slice(0, packed.index) : message).match(/\{[\s\S]*\}/)?.[0];
@@ -169,24 +170,26 @@ function errorCode(error: unknown): string | number | undefined {
 
 /** Keep a tool error's reason and outcome without exposing credentials or replay keys. */
 export function redactMCPErrorText(value: string): string {
-	if (REPLAY_FIELD.test(value) || AUTH_SCHEME_PRESENT.test(value)) {
-		const envelope = ERROR_JSON.exec(value);
-		if (envelope !== null) {
-			const start = envelope.index + envelope[0].length;
-			const prefix = value.slice(0, start);
-			if (!REPLAY_FIELD.test(prefix)) {
-				try {
-					// JSON gives replay keys a real boundary and decodes escaped
-					// whitespace and quotes inside diagnostic string values.
-					const clean = JSON.parse(value.slice(start), (key, item: unknown) => {
-						if (omitDiagnosticMember(key)) return undefined;
-						if (SENSITIVE_KEY.test(key)) return "[redacted]";
-						return typeof item === "string" ? redactPlainMCPErrorText(item) : item;
-					});
-					return redactPlainMCPErrorText(prefix) + JSON.stringify(clean);
-				} catch {
-					// Fall back to withholding the entire unframed value.
-				}
+	return redactDiagnosticText(value, 0);
+}
+
+function redactDiagnosticText(value: string, depth: number): string {
+	const envelope = ERROR_JSON.exec(value);
+	if (envelope !== null) {
+		const start = envelope.index + envelope[0].length;
+		const prefix = value.slice(0, start);
+		if (!REPLAY_FIELD.test(prefix)) {
+			const authSuffix = /^\s*HTTP \d{3}:/i.test(prefix) ? LEGACY_AUTH_SUFFIX.exec(value) : null;
+			const safePrefix = redactPlainMCPErrorText(prefix);
+			const safeSuffix = authSuffix ? redactPlainMCPErrorText(authSuffix[0]) : "";
+			try {
+				// Decode the JSON boundary before inspecting member names or
+				// values, including names with Unicode-escaped credentials.
+				const decoded = JSON.parse(value.slice(start, authSuffix?.index));
+				const clean = sanitizeData(decoded, depth + 1, new WeakSet());
+				return safePrefix + JSON.stringify(clean) + safeSuffix;
+			} catch {
+				return safePrefix + INVALID_ERROR_JSON + safeSuffix;
 			}
 		}
 	}
@@ -209,20 +212,34 @@ function redactPlainMCPErrorText(value: string): string {
 
 /** A field name can itself contain a pasted credential, not just label one. */
 function omitDiagnosticMember(key: string): boolean {
-	return REPLAY_KEY.test(key) || redactPlainMCPErrorText(key) !== key;
+	// A JSON wrapper can leave one further escape layer in a decoded name.
+	for (let layer = 0; layer < 2 && key.includes("\\"); layer++) {
+		const decoded = key.replace(KEY_ESCAPE, (_escape, hex: string | undefined, shorthand: string | undefined) =>
+			hex !== undefined ? String.fromCharCode(Number.parseInt(hex, 16)) : shorthand === "/" ? "/" : " ",
+		);
+		if (decoded === key) break;
+		key = decoded;
+	}
+	return (
+		SENSITIVE_KEY.test(key) ||
+		REPLAY_KEY.test(key) ||
+		key.includes("=") ||
+		/^\s*(?:[a-z][a-z\d+.-]*:)?\/\//i.test(key) ||
+		redactPlainMCPErrorText(key) !== key
+	);
 }
 
 export function redactMCPErrorData(value: unknown): unknown {
 	return value === undefined ? undefined : sanitizeData(value, 0, new WeakSet());
 }
 
-function sanitizeDiagnosticText(value: string, maxChars: number): string {
-	return redactMCPErrorText(value.replace(FETCH_VERBOSE_ADVICE, "")).slice(0, maxChars).trim();
+function sanitizeDiagnosticText(value: string, maxChars: number, depth = 0): string {
+	return redactDiagnosticText(value.replace(FETCH_VERBOSE_ADVICE, ""), depth).slice(0, maxChars).trim();
 }
 
 function sanitizeData(value: unknown, depth: number, seen: WeakSet<object>): unknown {
 	if (depth > MAX_DATA_DEPTH) return "[truncated]";
-	if (typeof value === "string") return sanitizeDiagnosticText(value, MAX_DATA_STRING_CHARS);
+	if (typeof value === "string") return sanitizeDiagnosticText(value, MAX_DATA_STRING_CHARS, depth);
 	if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
 	if (Array.isArray(value)) {
 		if (seen.has(value)) return "[circular]";
@@ -232,13 +249,12 @@ function sanitizeData(value: unknown, depth: number, seen: WeakSet<object>): unk
 	if (!isRecord(value)) return String(value);
 	if (seen.has(value)) return "[circular]";
 	seen.add(value);
-	const result: Record<string, unknown> = {};
+	const result: Record<string, unknown> = Object.create(null);
 	let count = 0;
 	for (const key in value) {
 		if (count++ === MAX_DATA_ENTRIES) break;
 		if (omitDiagnosticMember(key)) continue;
-		const item = value[key];
-		result[key] = SENSITIVE_KEY.test(key) ? "[redacted]" : sanitizeData(item, depth + 1, seen);
+		result[key] = sanitizeData(value[key], depth + 1, seen);
 	}
 	return result;
 }
@@ -269,6 +285,7 @@ function safeTraceId(value: unknown): string | undefined {
 function findTraceId(value: unknown, depth = 0): string | undefined {
 	if (depth > MAX_DATA_DEPTH || !isRecord(value)) return undefined;
 	for (const key in value) {
+		if (omitDiagnosticMember(key)) continue;
 		const item = value[key];
 		if (TRACE_KEYS.test(key)) {
 			const traceId = safeTraceId(item);
@@ -294,6 +311,7 @@ export function createMCPJsonRpcError(
 	transport: MCPTransportKind,
 	error: JsonRpcError,
 	traceId?: string,
+	httpAuth?: MCPHttpAuth,
 ): MCPTransportError {
 	return new MCPTransportError({
 		transport,
@@ -307,6 +325,7 @@ export function createMCPJsonRpcError(
 		code: error.code,
 		data: serializeData(error.data),
 		traceId: safeTraceId(traceId) ?? findTraceId(error.data),
+		httpAuth,
 		rpc: error,
 	});
 }

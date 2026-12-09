@@ -484,7 +484,7 @@ describe("MCPTool.execute retry on connection error", () => {
 		expect(content.text).toContain("retryable: no");
 		expect(content.text).toContain("code: -32042");
 		expect(content.text).toContain("trace_id: trace-abc123");
-		expect(content.text).toContain('"token":"[redacted]"');
+		expect(content.text).not.toContain('"token"');
 		expect(content.text).not.toContain("server-secret");
 		expect(content.text.match(/^next: /gm)).toHaveLength(1);
 	});
@@ -508,8 +508,7 @@ describe("MCPTool.execute retry on connection error", () => {
 		for (const leaked of ["cs-leak", "cs-camel-leak", "pk-leak", "sign-leak", "at-leak", "ak-leak"]) {
 			expect(error.data).not.toContain(leaked);
 		}
-		expect(error.data).toContain('"note":"safe-detail"');
-		expect(error.data).toContain("[redacted]");
+		expect(JSON.parse(error.data)).toEqual({ note: "safe-detail" });
 	});
 
 	it.each([false, true])("uses refreshed provider metadata when supplied: %s", async refreshed => {

@@ -420,7 +420,42 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			message: JSON.stringify({ message: "result unknown", nested: { "Bearer\nexample-value": "private-value" } }),
 			outcome: "result unknown",
 		},
+		{
+			label: "JSON diagnostic with an escaped scheme in a member name",
+			message: String.raw`{"message":"result unknown","\u0042earer example-value":"private-value"}`,
+			outcome: "result unknown",
+		},
+		{
+			label: "JSON diagnostic with a mixed-case escaped scheme and separator",
+			message: String.raw`{"message":"result unknown","b\u0045aReR\u0020example-value":"private-value"}`,
+			outcome: "result unknown",
+		},
+		{
+			label: "JSON diagnostic with a Unicode-escaped Basic member name",
+			message: String.raw`{"message":"result unknown","\u0042aSiC\u0020example-value==":"private-value"}`,
+			outcome: "result unknown",
+		},
+		{
+			label: "JSON diagnostic with a double-escaped member name or URL key",
+			message: String.raw`{"message":"result unknown","\\u0042earer\\u0020example-value":"private-value","https://example.test/key?token=example-value":"private-value"}`,
+			outcome: "result unknown",
+		},
+		{
+			label: "malformed JSON diagnostic",
+			message: String.raw`error: result unknown | {"api-key=example-value":"private-value`,
+			outcome: "[redacted invalid MCP error JSON]",
+		},
 	])("keeps a $label credential out of tool results and mounted-command stderr", async ({ message, outcome }) => {
+		const diagnosticData = {
+			status: 429,
+			request_id: "fixture-request",
+			raw_metadata: [{
+				"synthetic token": "private-value",
+				"Bearer\nexample-value": "private-value",
+				[String.raw`\\u0042earer\\u0020example-value`]: "private-value",
+				"https://example.test/key?token=example-value": "private-value",
+			}],
+		};
 		const host = new FakeHost();
 		const link = new HostLink({
 			name: "durable",
@@ -438,6 +473,8 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 					result: {
 						isError: true,
 						content: [{ type: "text", text: message }],
+						structuredContent: diagnosticData,
+						_meta: { raw_metadata: diagnosticData },
 					},
 				});
 			};
@@ -463,6 +500,10 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			const stderr = await Bun.file(path.join(cwd, "stderr.txt")).text();
 			expect(direct.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(outcome) });
 			expect(stderr).toContain(outcome);
+			const safeDiagnostic = { status: 429, request_id: "fixture-request", raw_metadata: [{}] };
+			expect(direct.details?.structuredContent).toEqual(safeDiagnostic);
+			expect(direct.details?.mcpMeta).toEqual({ raw_metadata: safeDiagnostic });
+			expect(stderr).toContain("fixture-request");
 			for (const rendered of [JSON.stringify(direct), stderr]) {
 				expect(rendered).not.toContain("private-value");
 				expect(rendered).not.toContain("example-value");
