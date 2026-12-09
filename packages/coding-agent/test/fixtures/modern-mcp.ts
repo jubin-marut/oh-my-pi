@@ -106,20 +106,19 @@ function startServer(): void {
 					write({ jsonrpc: "2.0", method: "notifications/fixture/private", params: { value: "unrelated" } });
 					const generation = Number(args.generation ?? 2);
 					const rpc = args.rpc === true;
-					write({
-						jsonrpc: "2.0",
-						method: "notifications/durable/status",
-						params: {
-							adapter_state: rpc ? "rpc_inflight" : "unheld",
-							connection_state: rpc ? "rpc_inflight" : "connected",
-							role_hold: rpc ? "unknown" : "unheld",
-							listener_state: rpc ? "active" : "dropped",
-							rpc_inflight: rpc ? { method: "role.checkpoint" } : null,
-							background_job: null,
-							link_generation: generation,
-							observed_at: new Date().toISOString(),
-						},
-					});
+					const status: Record<string, unknown> = {
+						adapter_state: rpc ? "rpc_inflight" : "unheld",
+						connection_state: rpc ? "rpc_inflight" : "connected",
+						role_hold: rpc ? "unknown" : "unheld",
+						listener_state: rpc ? "active" : "dropped",
+						rpc_inflight: rpc ? { method: "role.checkpoint" } : null,
+						background_job: null,
+						link_generation: generation,
+						observed_at: new Date().toISOString(),
+						...record(args.fields),
+					};
+					if (typeof args.omit === "string") delete status[args.omit];
+					write({ jsonrpc: "2.0", method: "notifications/durable/status", params: status });
 				}
 				reply(id, text({ sentStatus: experimental?.durableStatus === true }));
 				return;

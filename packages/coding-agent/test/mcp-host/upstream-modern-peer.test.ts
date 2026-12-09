@@ -16,13 +16,11 @@ function call(name: string, args: Record<string, unknown> = {}): Record<string, 
 	return { name, arguments: args, _meta: requestMeta() };
 }
 
-it.each([
-	{ version: 1, stateful: true, sentStatus: true, status: "role lease unheld, listener dropped" },
-	{ version: 2, stateful: true, sentStatus: true, status: "running" },
-	{ version: 1, stateful: false, sentStatus: false, status: "running" },
-])("routes durable status only from an isolated child with the supported version ($version/$stateful)", async ({
-	version, stateful, sentStatus, status,
-}) => {
+async function withDurableLink(
+	version: number,
+	stateful: boolean,
+	use: (link: HostLink) => Promise<void>,
+): Promise<void> {
 	const host = new LocalMcpHost({ store: McpStore.memory(), upstreams: mcpUpstreams });
 	const link = new HostLink({
 		name: "fixture",
@@ -32,36 +30,105 @@ it.each([
 		idleMs: 5_000,
 		access: host,
 	});
-	const forwarded: string[] = [];
-	link.onNotification = method => forwarded.push(method);
 	try {
 		await link.connect();
 		await link.request("server/discover");
-		const result = await link.request<Record<string, unknown>>("tools/call", { name: "durable_status_fixture" });
-		expect(toolJson(result)).toEqual({ sentStatus });
-		expect(link.connectionState).toBe(status);
-		expect(forwarded).not.toContain("notifications/fixture/private");
-		if (version === 1 && stateful) {
-			const originalPid = link.status?.pid;
-			for (const generation of [1, 1]) {
-				await link.request("tools/call", { name: "durable_status_fixture", arguments: { generation, rpc: true } });
-				expect(link.connectionState).toBe("durable status unverified");
-			}
-			await link.request("tools/call", { name: "durable_status_fixture", arguments: { generation: 2, rpc: true } });
-			expect(link.connectionState).toBe("RPC in flight");
-			expect(link.status?.pid).toBe(originalPid);
-
-			await link.request("tools/call", { name: "durable_status_fixture", arguments: { generation: 1 } });
-			expect(link.connectionState).toBe("durable status unverified");
-			await link.retarget(link.spec);
-			await link.request("server/discover");
-			await link.request("tools/call", { name: "durable_status_fixture", arguments: { generation: 1, rpc: true } });
-			expect(link.connectionState).toBe("RPC in flight");
-		}
+		await use(link);
 	} finally {
 		await link.close();
 		await host.dispose();
 	}
+}
+
+function emitDurableStatus(link: HostLink, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+	return link.request("tools/call", { name: "durable_status_fixture", arguments: args });
+}
+
+it.each([
+	{ version: 1, stateful: true, sentStatus: true, status: "role lease unheld, listener dropped" },
+	{ version: 2, stateful: true, sentStatus: true, status: "running" },
+	{ version: 1, stateful: false, sentStatus: false, status: "running" },
+])("routes durable status only from an isolated child with the supported version ($version/$stateful)", async ({
+	version, stateful, sentStatus, status,
+}) => {
+	await withDurableLink(version, stateful, async link => {
+		const forwarded: string[] = [];
+		link.onNotification = method => forwarded.push(method);
+		expect(toolJson(await emitDurableStatus(link))).toEqual({ sentStatus });
+		expect(link.connectionState).toBe(status);
+		expect(forwarded).not.toContain("notifications/fixture/private");
+	});
+});
+
+it("quarantines a regressed generation until the host attaches a fresh link", async () => {
+	await withDurableLink(1, true, async link => {
+		await emitDurableStatus(link, { generation: 2, rpc: true });
+		expect(link.connectionState).toBe("RPC in flight, lease unverified");
+		const pid = link.status?.pid;
+		for (const generation of [1, 2, 3]) {
+			await emitDurableStatus(link, { generation, rpc: true });
+			expect(link.connectionState).toBe("durable status unverified");
+		}
+		expect(link.status?.pid).toBe(pid);
+
+		await link.retarget(link.spec);
+		await link.request("server/discover");
+		await emitDurableStatus(link, { generation: 1, rpc: true });
+		expect(link.connectionState).toBe("RPC in flight, lease unverified");
+	});
+});
+
+it.each([
+	{ malformed: "unrecognized adapter state", args: { fields: { adapter_state: "unknown" } } },
+	{ malformed: "invalid RPC field type", args: { fields: { rpc_inflight: "not an object" } } },
+	{ malformed: "missing listener state", args: { omit: "listener_state", generation: 3 } },
+	{ malformed: "missing generation", args: { omit: "link_generation" } },
+])("clears the last RPC state after $malformed", async ({ args }) => {
+	await withDurableLink(1, true, async link => {
+		await emitDurableStatus(link, { generation: 2, rpc: true });
+		expect(link.connectionState).toBe("RPC in flight, lease unverified");
+
+		await emitDurableStatus(link, args);
+		expect(link.connectionState).toBe("durable status unverified");
+		await emitDurableStatus(link, { generation: 4, rpc: true });
+		expect(link.connectionState).toBe("RPC in flight, lease unverified");
+	});
+});
+
+it.each([
+	{ adapter: "disconnected", connection: "disconnected", rpc: false, warning: "adapter disconnected, lease unverified" },
+	{ adapter: "rpc_inflight", connection: "rpc_inflight", rpc: true, warning: "RPC in flight, lease unverified" },
+])("rejects a same-generation held report after $adapter with unknown authority", async ({
+	adapter, connection, rpc, warning,
+}) => {
+	await withDurableLink(1, true, async link => {
+		await emitDurableStatus(link, {
+			rpc,
+			fields: { adapter_state: adapter, connection_state: connection, role_hold: "unknown", listener_state: "active" },
+		});
+		expect(link.connectionState).toBe(warning);
+
+		await emitDurableStatus(link, { fields: { listener_state: "active" } });
+		expect(link.connectionState).toBe("role lease unheld");
+		const held = { adapter_state: "held", role_hold: "held", listener_state: "active" };
+		await emitDurableStatus(link, { fields: held });
+		expect(link.connectionState).toBe("durable status unverified");
+		await emitDurableStatus(link, { generation: 3, fields: held });
+		expect(link.connectionState).toBe("running");
+	});
+});
+
+it("clears a disconnected observation on an unrecognized state without quarantining the attachment", async () => {
+	await withDurableLink(1, true, async link => {
+		await emitDurableStatus(link, {
+			fields: { adapter_state: "disconnected", connection_state: "disconnected", role_hold: "unknown", listener_state: "active" },
+		});
+		expect(link.connectionState).toBe("adapter disconnected, lease unverified");
+		await emitDurableStatus(link, { fields: { adapter_state: "unknown", role_hold: "unknown" } });
+		expect(link.connectionState).toBe("durable status unverified");
+		await emitDurableStatus(link, { fields: { listener_state: "active" } });
+		expect(link.connectionState).toBe("role lease unheld");
+	});
 });
 
 describe("modern peer over a subprocess", () => {

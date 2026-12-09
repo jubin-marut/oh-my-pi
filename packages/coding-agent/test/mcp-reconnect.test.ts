@@ -227,6 +227,67 @@ describe("MCPTool.execute retry on connection error", () => {
 		expect(reconnect).not.toHaveBeenCalled();
 	});
 
+	it("returns a known success when its catalog observer outlives the tool deadline", async () => {
+		vi.useFakeTimers();
+		try {
+			const connection = makeConnection(mockTransport(async () => toolCallResult("checkpoint applied")));
+			connection.config.timeout = 25;
+			const refreshStarted = Promise.withResolvers<void>();
+			const refreshPending = Promise.withResolvers<void>();
+			const tool = new MCPTool(connection, TOOL_DEF, undefined, () => () => {
+				refreshStarted.resolve();
+				return refreshPending.promise;
+			});
+			const result = tool.execute("applied", {}, noop, noCtx);
+			await refreshStarted.promise;
+			vi.advanceTimersByTime(2_000);
+
+			expect(await result).toMatchObject({ content: [{ type: "text", text: "checkpoint applied" }] });
+			expect((await result).isError).not.toBe(true);
+			refreshPending.resolve();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps the unknown outcome but redacts credentials and replay keys from MCP errors", async () => {
+		const transport = mockTransport(async () => ({
+			...toolCallResult(
+				`error: checkpoint did not answer (Bearer example-standalone-bearer) | ${JSON.stringify({
+					outcome: "unknown",
+					idempotency_key: 'text key with "quotes"',
+					nested: { retry_token: "nested-value", authorization: "Bearer example-authorization" },
+				})}`,
+				true,
+			),
+			structuredContent: { outcome: "unknown", idempotencyKey: "structured-value" },
+			_meta: { retryKey: "metadata-value", credentials: { accessToken: "example-access-token" } },
+		}));
+		const result = await new MCPTool(makeConnection(transport, "durable"), TOOL_DEF).execute("timed-out", {}, noop, noCtx);
+		expect(result.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining('"outcome":"unknown"'),
+		});
+		const transcript = JSON.stringify(result);
+		for (const privateValue of [
+			"text key with", "nested-value", "structured-value", "metadata-value",
+			"example-standalone-bearer", "example-authorization", "example-access-token",
+		]) {
+			expect(transcript).not.toContain(privateValue);
+		}
+	});
+
+	it("describes a detached call as not sent without suggesting it already ran", async () => {
+		const request = vi.fn(async () => toolCallResult("unexpected dispatch"));
+		const connection = makeConnection({ ...mockTransport(request), connected: false });
+		const result = await new MCPTool(connection, TOOL_DEF).execute("detached", {}, noop, noCtx);
+		const content = result.content[0];
+		if (content?.type !== "text") throw new Error("Expected a detached-call diagnostic");
+		expect(content.text).toContain("MCP test-server/do_stuff was not sent (connection: detached)");
+		expect(content.text).not.toContain("may already have run");
+		expect(request).not.toHaveBeenCalled();
+	});
+
 	it("reuses refreshed connection on later call", async () => {
 		let oldCalls = 0;
 		let newCalls = 0;

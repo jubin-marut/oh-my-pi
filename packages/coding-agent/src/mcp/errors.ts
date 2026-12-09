@@ -44,8 +44,12 @@ const FETCH_VERBOSE_ADVICE =
 // Substring match, not exact: compound names (`client_secret`, `clientSecret`,
 // `private_key`, `signingSecret`, `access_token`) must classify as secrets so
 // their values never reach the exposed `data:` diagnostic.
-const SECRET_KEY =
-	/(?:authorization|bearer|cookie|secret|passw(?:or)?d|pwd|token|credential|api[-_]?key|private[-_]?key|access[-_]?key|signature)/i;
+const SENSITIVE_KEY =
+	/(?:authorization|bearer|cookie|secret|passw(?:or)?d|pwd|token|credential|api[-_]?key|private[-_]?key|access[-_]?key|signature|(?:idempotency|dedup(?:e|lication)?|retry|replay)[-_]?key)/i;
+const SENSITIVE_FIELD = new RegExp(
+	String.raw`(\b[\w-]*${SENSITIVE_KEY.source}[\w-]*["']?\s*[:=]\s*)(?!\[redacted\])("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}\]]+)`,
+	"gi",
+);
 const TRACE_KEYS = /^(?:trace[-_]?id|request[-_]?id|correlation[-_]?id|traceparent)$/i;
 
 export class MCPTransportError extends Error {
@@ -116,22 +120,24 @@ function errorCode(error: unknown): string | number | undefined {
 	return error.cause === undefined ? undefined : errorCode(error.cause);
 }
 
+/** Keep a tool error's reason and outcome without exposing credentials or replay keys. */
+export function redactMCPErrorText(value: string): string {
+	return value
+		// A WWW-Authenticate challenge (`Bearer name="…"`) is not a token.
+		.replace(/\b(Bearer|Basic)\s+(?!(?:realm|resource_metadata|scope|error(?:_description|_uri)?)\s*=\s*")[^\s,;)"'\\]+/gi, "$1 [redacted]")
+		.replace(/([?&](?:access[-_]?token|api[-_]?key|key|token|secret|password)=)[^&#\s"']+/gi, "$1[redacted]")
+		.replace(SENSITIVE_FIELD, (_match: string, field: string, token: string) => {
+			const quote = token[0] === '"' || token[0] === "'" ? token[0] : "";
+			return `${field}${quote}[redacted]${quote}`;
+		});
+}
+
+export function redactMCPErrorData(value: unknown): unknown {
+	return value === undefined ? undefined : sanitizeData(value, 0, new WeakSet());
+}
+
 function sanitizeDiagnosticText(value: string, maxChars: number): string {
-	return (
-		value
-			.replace(FETCH_VERBOSE_ADVICE, "")
-			// A credential is token68 and never contains `"`; `Bearer name="…"` is a
-			// WWW-Authenticate challenge whose params (resource_metadata, scope, error)
-			// drive OAuth discovery, so leave it intact.
-			.replace(/\b(Bearer|Basic)\s+(?![\w.~+/-]+\s*=\s*")[^\s,;]+/gi, "$1 [redacted]")
-			.replace(/([?&](?:access[-_]?token|api[-_]?key|key|token|secret|password)=)[^&#\s]+/gi, "$1[redacted]")
-			.replace(
-				/((?:authorization|api[-_]?key|private[-_]?key|access[-_]?key|token|secret|passw(?:or)?d|pwd|credential)\s*[:=]\s*)[^\s,;}]+/gi,
-				"$1[redacted]",
-			)
-			.slice(0, maxChars)
-			.trim()
-	);
+	return redactMCPErrorText(value.replace(FETCH_VERBOSE_ADVICE, "")).slice(0, maxChars).trim();
 }
 
 function sanitizeData(value: unknown, depth: number, seen: WeakSet<object>): unknown {
@@ -151,7 +157,7 @@ function sanitizeData(value: unknown, depth: number, seen: WeakSet<object>): unk
 	for (const key in value) {
 		if (count++ === MAX_DATA_ENTRIES) break;
 		const item = value[key];
-		result[key] = SECRET_KEY.test(key) ? "[redacted]" : sanitizeData(item, depth + 1, seen);
+		result[key] = SENSITIVE_KEY.test(key) ? "[redacted]" : sanitizeData(item, depth + 1, seen);
 	}
 	return result;
 }
@@ -300,8 +306,11 @@ export function normalizeMCPTransportError(
 }
 
 function nextStep(error: MCPTransportError): string {
-	// Every connection-class failure is retryable before dispatch, so a non-retryable one was lost after sending.
+	if (error.stage === "connect" && error.failure === "closed") {
+		return "The request was not sent. Reconnect the MCP server before trying again.";
+	}
 	if (
+		error.stage === "receive" &&
 		!error.retryable &&
 		(error.failure === "connect" ||
 			error.failure === "eof" ||

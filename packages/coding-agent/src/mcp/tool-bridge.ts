@@ -9,7 +9,7 @@ import type { MCPProgress } from "../tools/mcp-progress";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
 import { normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
-import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
 import { extractUriScheme } from "../internal-urls/parse";
@@ -21,7 +21,14 @@ import { startRuntimeWait } from "../session/runtime-waits";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { callTool } from "./client";
 import { elicitHandler } from "./elicitation";
-import { formatMCPToolFailure, MCPTransportError, mcpToolTimeoutMessage, nonRetryableMCPTransportError } from "./errors";
+import {
+	formatMCPToolFailure,
+	MCPTransportError,
+	mcpToolTimeoutMessage,
+	nonRetryableMCPTransportError,
+	redactMCPErrorData,
+	redactMCPErrorText,
+} from "./errors";
 import { HostLink, type McpUpstreamIdentity, McpUpstreamChangedError } from "./link";
 import { insufficientScopeOf } from "./oauth-discovery";
 import { resolveMCPRequestDeadline } from "./timeout";
@@ -52,11 +59,13 @@ export interface MCPReconnectOptions {
 export type MCPReconnect = (options?: MCPReconnectOptions) => Promise<MCPServerConnection | null>;
 
 /**
- * Told about every MCP tool call when it starts, by tool-call id; returns the
- * callback the call awaits before it returns its result. Lets the owning
- * manager settle the tool-list changes the call provoked into the caller's view.
+ * Told about every MCP tool call when it starts, by tool-call id; returns a
+ * callback whose catalog wait is independent of the tool's own deadline.
  */
 export type MCPToolCallObserver = (toolCallId: string) => () => Promise<void>;
+
+/** Let a quick catalog refresh land before the next call, but never hide a known result behind it. */
+const CATALOG_SETTLE_TIMEOUT_MS = 1_000;
 
 /** Only errors that establish that the call was not delivered qualify for reconnect and replay. */
 const PRE_DISPATCH = /\b(?:ECONNREFUSED|ENETUNREACH|EHOSTUNREACH)\b/i;
@@ -387,13 +396,19 @@ async function buildResult(
 	provider?: string,
 	providerName?: string,
 ): Promise<CustomToolResult<MCPToolDetails>> {
-	const content = await formatMCPContent(result.content, sessionManager);
+	const rawContent = result.isError
+		? result.content.map(block =>
+				block.type === "text" ? { ...block, text: redactMCPErrorText(block.text) } : block,
+			)
+		: result.content;
+	const content = await formatMCPContent(rawContent, sessionManager);
+	const metadata = result.isError ? redactMCPErrorData(result._meta) : result._meta;
 	const details: MCPToolDetails = {
 		serverName,
 		mcpToolName,
 		isError: result.isError,
-		rawContent: result.content,
-		mcpMeta: result._meta,
+		rawContent,
+		mcpMeta: isRecord(metadata) ? metadata : undefined,
 		provider,
 		providerName,
 	};
@@ -407,9 +422,9 @@ async function buildResult(
 	// Any JSON value is allowed. Details carry the object form their consumers
 	// expect; other values reach them through the rendered text, and `null`
 	// says nothing worth rendering.
-	const structured = result.structuredContent;
+	const structured = result.isError ? redactMCPErrorData(result.structuredContent) : result.structuredContent;
 	if (isRecord(structured)) details.structuredContent = structured;
-	if (structured !== undefined && structured !== null && !structuredContentAlreadyInText(structured, result.content)) {
+	if (structured !== undefined && structured !== null && !structuredContentAlreadyInText(structured, rawContent)) {
 		const rendered = formatStructuredContent(structured);
 		if (rendered.length > 0) {
 			content.push({ type: "text", text: rendered });
@@ -948,6 +963,8 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		let shellTimeout: string | undefined;
 		const finishWait = ctx.shellMcpWait?.begin?.(this.label, state);
 		const timer = setTimeout(() => deadline.abort(timeout()), Math.max(0, limitMs));
+		let settle: (() => Promise<void>) | undefined;
+		let result: CustomToolResult<MCPToolDetails> | undefined;
 		try {
 			if (!this.connection.transport.connected) {
 				throw new MCPTransportError({
@@ -959,24 +976,17 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 				});
 			}
 			if (limitMs <= 0) throw timeout();
-			const result = await untilAborted(callSignal, async () => {
-				const settle = this.observeCall?.(toolCallId);
-				let result: CustomToolResult<MCPToolDetails> | undefined;
-				try {
-					result = await this.#call(params, onUpdate, ctx, {
-						signal: callSignal,
-						elicit: elicitHandler(ctx),
-						onRequestTiming: (id, deadlineAt) => {
-							dispatched = true;
-							wait?.request(id, Math.min(hardDeadline, deadlineAt), state());
-						},
-						onProgress: wait ? () => wait.progress() : undefined,
-					});
-				} finally {
-					const settled = settle?.();
-					if (result && !result.isError) await settled;
-					else void settled?.catch(error => logger.debug("MCP tool observer failed", { error }));
-				}
+			settle = this.observeCall?.(toolCallId);
+			result = await untilAborted(callSignal, async () => {
+				const result = await this.#call(params, onUpdate, ctx, {
+					signal: callSignal,
+					elicit: elicitHandler(ctx),
+					onRequestTiming: (id, deadlineAt) => {
+						dispatched = true;
+						wait?.request(id, Math.min(hardDeadline, deadlineAt), state());
+					},
+					onProgress: wait ? () => wait.progress() : undefined,
+				});
 				if (!result.isError && this.#catalogExpired()) throw new McpUpstreamChangedError();
 				return result;
 			});
@@ -1012,6 +1022,14 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		} finally {
 			clearTimeout(timer);
 			finishWait?.(shellTimeout);
+			const refreshed = settle?.().catch(error => logger.debug("MCP tool observer failed", { error }));
+			// A native shell deadline can discard a callback still awaiting the
+			// catalog; return the observed outcome without holding that callback.
+			if (refreshed && result && !result.isError && !ctx.shellMcpWait?.remainingMs) {
+				await withTimeout(refreshed, CATALOG_SETTLE_TIMEOUT_MS, "MCP catalog is still refreshing", signal).catch(
+					error => logger.debug("Stopped waiting for MCP catalog refresh", { error }),
+				);
+			}
 		}
 	}
 

@@ -544,7 +544,8 @@ export class McpEndpoint implements ModuleUnit {
 								connection_state: params.connection_state,
 								role_hold: params.role_hold,
 								listener_state: params.listener_state,
-								rpc_inflight: isRecord(params.rpc_inflight) ? {} : null,
+								// Keep malformed fields distinguishable without relaying their contents.
+								rpc_inflight: params.rpc_inflight === null ? null : isRecord(params.rpc_inflight) ? {} : false,
 								observed_at: params.observed_at,
 								link_generation: params.link_generation,
 								[OmpMeta.childPid]: pid,

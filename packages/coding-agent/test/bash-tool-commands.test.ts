@@ -219,6 +219,52 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		}
 	});
 
+	it("does not pass a durable checkpoint replay key to mounted-command stderr", async () => {
+		const host = new FakeHost();
+		const link = new HostLink({
+			name: "durable",
+			spec: REMOTE_SPEC,
+			instance: "redaction-test",
+			roots: () => [],
+			idleMs: 1_000,
+			access: host,
+		});
+		try {
+			host.answer = (request, tunnel) => {
+				if (request.method !== "tools/call") return;
+				tunnel.push({
+					id: request.id,
+					result: {
+						isError: true,
+						content: [{
+							type: "text",
+							text: 'error: no reply (Bearer example-value) | {"outcome":"unknown","idempotency_key":"private-value"}',
+						}],
+					},
+				});
+			};
+			await link.connect();
+			const connection: MCPServerConnection = {
+				name: "durable",
+				config: { type: "http", url: REMOTE_SPEC.url },
+				transport: link,
+				serverInfo: { name: "fixture", version: "1" },
+				capabilities: { tools: {} },
+			};
+			const mounted = CustomToolAdapter.wrap(
+				new MCPTool(connection, { name: "durable_checkpoint", inputSchema: { type: "object" } }),
+				agentContext,
+			);
+			const { result, text } = await run(new BashTool(bashSession([mounted])), mounted.name, agentContext());
+			expect(result.isError).toBe(true);
+			expect(text).toContain('"outcome":"unknown"');
+			expect(JSON.stringify(result)).not.toContain("private-value");
+			expect(JSON.stringify(result)).not.toContain("example-value");
+		} finally {
+			await link.close();
+		}
+	});
+
 	it("pipes an adopted service's log tail and unregisters it without stopping the process", async () => {
 		const daemon = await IsolatedDaemon.create();
 		const output = path.join(cwd, "service.log");

@@ -65,6 +65,10 @@ const DurableStatus = type({
 	[OmpMeta.childPid]: "number",
 });
 
+type DurableLinkStatus =
+	| { kind: "reported"; generation: number | undefined; label: string | undefined; blocksHeld: boolean }
+	| { kind: "quarantined"; generation: number };
+
 /** Construction parameters of a {@link HostLink}. */
 export interface HostLinkOptions {
 	/** Configured server name, for the host's board label and log lines. */
@@ -197,8 +201,7 @@ export class HostLink implements MCPTransport {
 	 */
 	#recovering: number | undefined;
 	#status: McpUpstreamStatus | undefined;
-	/** An undefined label quarantines a regressed adapter generation until it advances. */
-	#durableStatus: { generation: number; label: string | undefined } | undefined;
+	#durableStatus: DurableLinkStatus | undefined;
 	#lastId = 0;
 	#everAttached = false;
 	#closed = false;
@@ -245,8 +248,12 @@ export class HostLink implements MCPTransport {
 	/** Live transport state; an attached transport does not attest to an application lease. */
 	get connectionState(): string {
 		if (!this.#attached) return this.#retaking ? "detached, reconnecting" : "detached";
-		if (this.#durableStatus && this.#durableStatus.label === undefined) return "durable status unverified";
-		return this.#durableStatus?.label || this.#status?.state || "attached";
+		if (this.#durableStatus?.kind === "quarantined") return "durable status unverified";
+		if (this.#durableStatus?.kind === "reported" && this.#durableStatus.label === undefined) {
+			return "durable status unverified";
+		}
+		if (this.#status?.state !== "running") return this.#status?.state ?? "attached";
+		return this.#durableStatus?.label || "running";
 	}
 
 	/** The server this link currently reaches. */
@@ -757,23 +764,50 @@ export class HostLink implements MCPTransport {
 
 	#notified(method: string, params: unknown): void {
 		if (method === MCP_DURABLE_STATUS_METHOD && this.#spec.transport === "stdio" && this.#spec.stateful) {
-			const status = DurableStatus(params);
-			if (status instanceof type.errors || status[OmpMeta.childPid] !== this.#upstream.pid) return;
-			const generation = status.link_generation;
-			if (!Number.isSafeInteger(generation) || generation < 0) return;
+			const pid = this.#upstream.pid;
+			if (!isRecord(params) || pid === undefined || params[OmpMeta.childPid] !== pid) return;
 			const previous = this.#durableStatus;
-			if (previous && previous.label === undefined && generation <= previous.generation) return;
-			if (previous && generation < previous.generation) {
-				// A same-child reset invalidates its last observation. A repeat
-				// of the reset frame cannot attest to the new adapter generation.
-				this.#durableStatus = { generation, label: undefined };
+			if (previous?.kind === "quarantined") return;
+			const rawGeneration = params.link_generation;
+			const generation =
+				typeof rawGeneration === "number" && Number.isSafeInteger(rawGeneration) && rawGeneration >= 0
+					? rawGeneration
+					: undefined;
+			const watermark = previous?.generation;
+			const status = DurableStatus(params);
+			if (generation !== undefined && watermark !== undefined && generation < watermark) {
+				// After a regression, even higher generations can be delayed
+				// frames. Only a host-confirmed replacement clears quarantine.
+				this.#durableStatus = { kind: "quarantined", generation: watermark };
+			} else if (
+				generation === undefined ||
+				status instanceof type.errors ||
+				!Number.isFinite(typeof status.observed_at === "number" ? status.observed_at : Date.parse(status.observed_at))
+			) {
+				// Invalid observations clear the display and fence held reports
+				// for this generation without quarantining a healthy transport.
+				this.#durableStatus = {
+					kind: "reported",
+					generation: generation ?? watermark,
+					label: undefined,
+					blocksHeld: true,
+				};
 			} else {
+				const disconnected = status.connection_state === "disconnected" || status.adapter_state === "disconnected";
+				const blocksHeld = watermark === generation && (previous?.blocksHeld ?? false);
+				const claimsHeld = status.role_hold === "held" || status.adapter_state === "held";
 				const parts: string[] = [];
-				if (status.connection_state === "disconnected") parts.push("adapter disconnected");
+				if (disconnected) parts.push("adapter disconnected");
 				else if (status.adapter_state === "rpc_inflight" && status.rpc_inflight !== null) parts.push("RPC in flight");
 				if (status.role_hold === "unheld") parts.push("role lease unheld");
+				else if (status.role_hold === "unknown") parts.push("lease unverified");
 				if (status.listener_state === "dropped") parts.push("listener dropped");
-				this.#durableStatus = { generation, label: parts.join(", ") };
+				this.#durableStatus = {
+					kind: "reported",
+					generation,
+					label: blocksHeld && claimsHeld ? undefined : parts.join(", "),
+					blocksHeld: blocksHeld || disconnected || status.role_hold === "unknown",
+				};
 			}
 			for (const request of this.#pending.values()) request.onStateChanged?.();
 			return;
@@ -782,8 +816,8 @@ export class HostLink implements MCPTransport {
 			const status = UpstreamStatus(params);
 			if (status instanceof type.errors) return;
 			this.#status = status;
-			if (status.state !== "running" || status.pid !== this.#upstream.pid) this.#durableStatus = undefined;
 			if (status.state === "running" && status.pid !== undefined) {
+				if (status.pid !== this.#upstream.pid) this.#durableStatus = undefined;
 				if (this.#upstream.pid !== undefined && this.#upstream.pid !== status.pid) {
 					this.#upstream = { pid: status.pid };
 					for (const request of this.#pending.values()) {
