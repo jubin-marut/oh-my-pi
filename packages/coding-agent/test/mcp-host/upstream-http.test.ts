@@ -363,23 +363,39 @@ describe("modern Streamable HTTP binding", () => {
 		expect(analyzeAuthError(relayed, url).oauth).toMatchObject({ authorizationUrl, tokenUrl, scopes: "orders.read" });
 	});
 
-	it("preserves original challenge headers on a non-auth HTTP status", async () => {
+	it.each(["plain text", "JSON-RPC"] as const)("preserves HTTP 429 challenges through HostLink for %s", async shape => {
 		const challenge = 'Bearer realm="fixture", scopes="orders.read"';
-		const { url } = serve(() =>
-			new Response("Slow down", {
-				status: 429,
-				headers: { "WWW-Authenticate": challenge, "Mcp-Auth-Server": "https://issuer.example.test" },
-			}),
-		);
-		const peer = await modernPeer(url);
-		const failure = await rejectionOf(peer.request("tools/list", { _meta: requestMeta() }));
-		if (!(failure instanceof MCPTransportError)) throw failure;
-		const relayed = decodeHostError(JSON.parse(JSON.stringify(encodeHostError(failure))));
-		expect(relayed?.code).toBe(429);
-		expect(relayed?.httpAuth).toMatchObject({
-			wwwAuthenticate: challenge,
-			mcpAuthServer: "https://issuer.example.test",
+		const headers = { "WWW-Authenticate": challenge, "Mcp-Auth-Server": "https://issuer.example.test" };
+		const originalRpc = { code: -32000, message: "Slow down", data: { retry_after: 3 } };
+		const { url, seen } = serve(({ body }) => {
+			if (body.method === "server/discover") {
+				return json(body.id, { supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } });
+			}
+			if (body.method === "tools/list") return json(body.id, { tools: [{ name: "fixture" }] });
+			return shape === "JSON-RPC"
+				? Response.json({ jsonrpc: "2.0", id: body.id, error: originalRpc }, { status: 429, headers })
+				: new Response("Slow down", { status: 429, headers });
 		});
+		const spec = httpSpec(url);
+		const store = McpStore.memory();
+		store.setEra(mcpPublicIdentity(spec), "modern");
+		const host = new LocalMcpHost({ store, upstreams: mcpUpstreams });
+		const link = hostLink(host, spec);
+		try {
+			await link.connect();
+			const failure = await rejectionOf(link.request("tools/call", { name: "fixture", arguments: {} }));
+			expect(failure).toBeInstanceOf(MCPTransportError);
+			expect(failure).toMatchObject({
+				httpAuth: { wwwAuthenticate: challenge, mcpAuthServer: headers["Mcp-Auth-Server"] },
+				...(shape === "JSON-RPC"
+					? { failure: "json_rpc", code: originalRpc.code, rpc: originalRpc }
+					: { failure: "http_status", code: 429 }),
+			});
+			expect(seen.filter(entry => entry.body.method === "tools/call")).toHaveLength(1);
+		} finally {
+			await link.close();
+			await host.dispose();
+		}
 	});
 });
 

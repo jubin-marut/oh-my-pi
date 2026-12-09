@@ -591,6 +591,7 @@ export class HttpUpstream implements MCPTransport {
 			code: rpcError.code,
 			data: rpcError.data,
 			traceId: rpcError.traceId,
+			httpAuth: statusError.httpAuth,
 			rpc,
 			cause: statusError,
 		});

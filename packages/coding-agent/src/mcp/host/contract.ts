@@ -300,6 +300,7 @@ const HostErrorData = type({
 	"data?": "string",
 	"traceId?": "string",
 	"httpAuth?": { "wwwAuthenticate?": "string", "mcpAuthServer?": "string", "jsonBody?": "string" },
+	"rpc?": { code: "number", message: "string", "data?": "unknown" },
 	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
 });
 
@@ -307,11 +308,11 @@ const HostErrorData = type({
 export type McpHostErrorData = typeof HostErrorData.infer;
 
 /**
- * The JSON-RPC error a host sends a session for `error`: the server's own
- * error when it has one, else a {@link MCP_HOST_ERROR_CODE} envelope.
+ * The server's JSON-RPC error when no transport metadata is needed; otherwise
+ * a host envelope that carries both the transport metadata and original error.
  */
 export function encodeHostError(error: MCPTransportError, exit?: McpUpstreamExit): JsonRpcError {
-	if (error.rpc) return error.rpc;
+	if (error.rpc && !error.httpAuth) return error.rpc;
 	const data: McpHostErrorData = {
 		transport: error.transport,
 		stage: error.stage,
@@ -321,6 +322,7 @@ export function encodeHostError(error: MCPTransportError, exit?: McpUpstreamExit
 		data: error.data,
 		traceId: error.traceId,
 		httpAuth: error.httpAuth,
+		rpc: error.rpc,
 		exit,
 	};
 	return { code: MCP_HOST_ERROR_CODE, message: error.message, data };
@@ -345,6 +347,7 @@ export function decodeHostError(error: JsonRpcError): MCPTransportError | undefi
 			(data.failure === "http_status" && (data.code === 401 || data.code === 403)
 				? parseLegacyMCPHttpAuth(error.message)
 				: undefined),
+		rpc: data.rpc,
 	});
 }
 
