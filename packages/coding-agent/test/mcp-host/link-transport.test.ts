@@ -104,6 +104,14 @@ describe("HostLink", () => {
 		observation(52, 3);
 		observation(51, 3);
 		expect(link.connectionState).toBe("durable status unverified");
+		const pending = link.request("tools/call", { name: "checkpoint" });
+		const sent = await tunnel.next("tools/call");
+		expect(link.connectionState).toBe("RPC in flight, durable status unverified");
+		observation(51, 4);
+		expect(link.connectionState).toBe("RPC in flight, durable status unverified");
+		tunnel.push({ id: sent.id, result: { content: [{ type: "text", text: "done" }] } });
+		await pending;
+		expect(link.connectionState).toBe("durable status unverified");
 
 		upstream("running", 52);
 		observation(51, 4);

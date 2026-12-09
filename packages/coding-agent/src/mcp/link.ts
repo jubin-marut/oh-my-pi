@@ -54,8 +54,9 @@ const UpstreamStatus = type({
 	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
 });
 
+const DurableAdapterState = type("'rpc_inflight' | 'disconnected' | 'held' | 'unheld'");
 const DurableStatus = type({
-	adapter_state: "'rpc_inflight' | 'disconnected' | 'held' | 'unheld'",
+	adapter_state: DurableAdapterState,
 	connection_state: "'rpc_inflight' | 'connected' | 'disconnected'",
 	role_hold: "'unknown' | 'held' | 'unheld'",
 	listener_state: "'active' | 'dropped' | 'inactive'",
@@ -108,6 +109,7 @@ export class McpUpstreamChangedError extends Error {
 }
 
 interface PendingRequest {
+	method: string;
 	upstream?: McpUpstreamIdentity;
 	resolve(value: unknown): void;
 	reject(error: Error): void;
@@ -248,8 +250,13 @@ export class HostLink implements MCPTransport {
 	/** Live transport state; an attached transport does not attest to an application lease. */
 	get connectionState(): string {
 		if (!this.#attached) return this.#retaking ? "detached, reconnecting" : "detached";
-		if (this.#durableStatus?.kind === "quarantined") return "durable status unverified";
-		if (this.#durableStatus?.kind === "reported" && this.#durableStatus.label === undefined) {
+		if (
+			this.#durableStatus?.kind === "quarantined" ||
+			(this.#durableStatus?.kind === "reported" && this.#durableStatus.label === undefined)
+		) {
+			for (const pending of this.#pending.values()) {
+				if (pending.method === "tools/call") return "RPC in flight, durable status unverified";
+			}
 			return "durable status unverified";
 		}
 		if (this.#status?.state !== "running") return this.#status?.state ?? "attached";
@@ -775,38 +782,41 @@ export class HostLink implements MCPTransport {
 					: undefined;
 			const watermark = previous?.generation;
 			const status = DurableStatus(params);
-			if (generation !== undefined && watermark !== undefined && generation < watermark) {
-				// After a regression, even higher generations can be delayed
-				// frames. Only a host-confirmed replacement clears quarantine.
-				this.#durableStatus = { kind: "quarantined", generation: watermark };
-			} else if (
+			if (
 				generation === undefined ||
 				status instanceof type.errors ||
 				!Number.isFinite(typeof status.observed_at === "number" ? status.observed_at : Date.parse(status.observed_at))
 			) {
-				// Invalid observations clear the display and fence held reports
-				// for this generation without quarantining a healthy transport.
+				// Invalid frames clear the observation, not the trusted watermark.
+				// They cannot quarantine an attachment or establish a generation.
 				this.#durableStatus = {
 					kind: "reported",
-					generation: generation ?? watermark,
+					generation: watermark,
 					label: undefined,
-					blocksHeld: true,
+					blocksHeld:
+						(previous?.blocksHeld ?? false) ||
+						(watermark !== undefined && generation === watermark && !DurableAdapterState.allows(params.adapter_state)),
 				};
+			} else if (watermark !== undefined && generation < watermark) {
+				// After a valid regression, even higher generations can be delayed
+				// frames. Only a host-confirmed replacement clears quarantine.
+				this.#durableStatus = { kind: "quarantined", generation: watermark };
 			} else {
 				const disconnected = status.connection_state === "disconnected" || status.adapter_state === "disconnected";
 				const blocksHeld = watermark === generation && (previous?.blocksHeld ?? false);
 				const claimsHeld = status.role_hold === "held" || status.adapter_state === "held";
 				const parts: string[] = [];
+				if (status.adapter_state === "rpc_inflight" && status.rpc_inflight !== null) parts.push("RPC in flight");
 				if (disconnected) parts.push("adapter disconnected");
-				else if (status.adapter_state === "rpc_inflight" && status.rpc_inflight !== null) parts.push("RPC in flight");
-				if (status.role_hold === "unheld") parts.push("role lease unheld");
+				if (blocksHeld && claimsHeld) parts.push("durable status unverified");
+				else if (status.role_hold === "unheld") parts.push("role lease unheld");
 				else if (status.role_hold === "unknown") parts.push("lease unverified");
 				if (status.listener_state === "dropped") parts.push("listener dropped");
 				this.#durableStatus = {
 					kind: "reported",
 					generation,
-					label: blocksHeld && claimsHeld ? undefined : parts.join(", "),
-					blocksHeld: blocksHeld || disconnected || status.role_hold === "unknown",
+					label: parts.join(", "),
+					blocksHeld: blocksHeld || disconnected,
 				};
 			}
 			for (const request of this.#pending.values()) request.onStateChanged?.();
@@ -1094,6 +1104,7 @@ export class HostLink implements MCPTransport {
 		};
 
 		this.#pending.set(id, {
+			method,
 			upstream,
 			onStateChanged: options?.onRequestTiming && (() => options.onRequestTiming?.(id, expiresAt)),
 			onProgress: progressSink

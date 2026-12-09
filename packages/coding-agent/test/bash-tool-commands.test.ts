@@ -219,7 +219,23 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		}
 	});
 
-	it("does not pass a durable checkpoint replay key to mounted-command stderr", async () => {
+	it.each([
+		{
+			label: "structured",
+			message: 'error: no reply (Bearer example-value) | {"outcome":"unknown","idempotency_key":"private-value"}',
+			outcome: '"outcome":"unknown"',
+		},
+		{
+			label: "unframed with a space",
+			message: "error: result unknown | idempotency_key: private-value example-value",
+			outcome: "result unknown",
+		},
+		{
+			label: "unframed with a semicolon",
+			message: "error: result unknown | idempotency_key: private-value;example-value",
+			outcome: "result unknown",
+		},
+	])("keeps a $label replay key out of tool results and mounted-command stderr", async ({ message, outcome }) => {
 		const host = new FakeHost();
 		const link = new HostLink({
 			name: "durable",
@@ -236,10 +252,7 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 					id: request.id,
 					result: {
 						isError: true,
-						content: [{
-							type: "text",
-							text: 'error: no reply (Bearer example-value) | {"outcome":"unknown","idempotency_key":"private-value"}',
-						}],
+						content: [{ type: "text", text: message }],
 					},
 				});
 			};
@@ -251,15 +264,24 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 				serverInfo: { name: "fixture", version: "1" },
 				capabilities: { tools: {} },
 			};
-			const mounted = CustomToolAdapter.wrap(
-				new MCPTool(connection, { name: "durable_checkpoint", inputSchema: { type: "object" } }),
-				agentContext,
+			const context = agentContext();
+			const mcp = new MCPTool(connection, { name: "durable_checkpoint", inputSchema: { type: "object" } });
+			const direct = await mcp.execute("direct-checkpoint", {}, undefined, context);
+			const mounted = CustomToolAdapter.wrap(mcp, agentContext);
+			const { result } = await run(
+				new BashTool(bashSession([mounted])),
+				`${mounted.name} >stdout.txt 2>stderr.txt`,
+				context,
 			);
-			const { result, text } = await run(new BashTool(bashSession([mounted])), mounted.name, agentContext());
 			expect(result.isError).toBe(true);
-			expect(text).toContain('"outcome":"unknown"');
-			expect(JSON.stringify(result)).not.toContain("private-value");
-			expect(JSON.stringify(result)).not.toContain("example-value");
+			expect(await Bun.file(path.join(cwd, "stdout.txt")).text()).toBe("");
+			const stderr = await Bun.file(path.join(cwd, "stderr.txt")).text();
+			expect(direct.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(outcome) });
+			expect(stderr).toContain(outcome);
+			for (const rendered of [JSON.stringify(direct), stderr]) {
+				expect(rendered).not.toContain("private-value");
+				expect(rendered).not.toContain("example-value");
+			}
 		} finally {
 			await link.close();
 		}

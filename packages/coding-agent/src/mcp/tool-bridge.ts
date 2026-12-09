@@ -525,14 +525,12 @@ function getMcpAuthChallenge(result: MCPToolCallResult): MCPAuthChallenge | unde
 }
 
 /**
- * The challenge of an HTTP refusal for want of scope (RFC 6750 §3.1), read
- * from the `[WWW-Authenticate: …]` suffix the HTTP upstream appends to its
- * status error. Any other refusal (an expired or revoked token) is the link's
- * to refresh, not a reason to ask the user for more consent.
+ * The challenge of an HTTP scope refusal (RFC 6750 §3.1). An expired or
+ * revoked token is the link's to refresh, not a request for more consent.
  */
 function getStepUpChallenge(error: unknown): MCPAuthChallenge | undefined {
 	if (!(error instanceof MCPTransportError) || error.failure !== "http_status") return undefined;
-	const challenge = error.message.match(/\[WWW-Authenticate: (.*?)(?:; Mcp-Auth-Server: [^\]]*)?\]$/)?.[1];
+	const challenge = error.httpAuth?.wwwAuthenticate;
 	if (challenge === undefined || insufficientScopeOf([challenge]) === undefined) return undefined;
 	return { wwwAuthenticate: [challenge] };
 }

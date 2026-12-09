@@ -81,7 +81,8 @@ it("quarantines a regressed generation until the host attaches a fresh link", as
 it.each([
 	{ malformed: "unrecognized adapter state", args: { fields: { adapter_state: "unknown" } } },
 	{ malformed: "invalid RPC field type", args: { fields: { rpc_inflight: "not an object" } } },
-	{ malformed: "missing listener state", args: { omit: "listener_state", generation: 3 } },
+	{ malformed: "valid generation with an invalid lower frame", args: { generation: 1, fields: { adapter_state: "unknown" } } },
+	{ malformed: "invalid higher frame", args: { omit: "listener_state", generation: 9 } },
 	{ malformed: "missing generation", args: { omit: "link_generation" } },
 ])("clears the last RPC state after $malformed", async ({ args }) => {
 	await withDurableLink(1, true, async link => {
@@ -95,26 +96,42 @@ it.each([
 	});
 });
 
-it.each([
-	{ adapter: "disconnected", connection: "disconnected", rpc: false, warning: "adapter disconnected, lease unverified" },
-	{ adapter: "rpc_inflight", connection: "rpc_inflight", rpc: true, warning: "RPC in flight, lease unverified" },
-])("rejects a same-generation held report after $adapter with unknown authority", async ({
-	adapter, connection, rpc, warning,
-}) => {
+it("keeps a disconnected generation from reporting held but does not hide its in-flight RPC", async () => {
 	await withDurableLink(1, true, async link => {
 		await emitDurableStatus(link, {
-			rpc,
-			fields: { adapter_state: adapter, connection_state: connection, role_hold: "unknown", listener_state: "active" },
+			fields: { adapter_state: "disconnected", connection_state: "disconnected", role_hold: "unknown", listener_state: "active" },
 		});
-		expect(link.connectionState).toBe(warning);
-
-		await emitDurableStatus(link, { fields: { listener_state: "active" } });
-		expect(link.connectionState).toBe("role lease unheld");
-		const held = { adapter_state: "held", role_hold: "held", listener_state: "active" };
-		await emitDurableStatus(link, { fields: held });
-		expect(link.connectionState).toBe("durable status unverified");
-		await emitDurableStatus(link, { generation: 3, fields: held });
+		expect(link.connectionState).toBe("adapter disconnected, lease unverified");
+		await emitDurableStatus(link, { rpc: true, fields: { role_hold: "held", listener_state: "active" } });
+		expect(link.connectionState).toBe("RPC in flight, durable status unverified");
+		await emitDurableStatus(link, {
+			generation: 3,
+			fields: { adapter_state: "held", role_hold: "held", listener_state: "active" },
+		});
 		expect(link.connectionState).toBe("running");
+	});
+});
+
+it("clears temporary lease uncertainty on a verified same-generation report", async () => {
+	await withDurableLink(1, true, async link => {
+		await emitDurableStatus(link, { rpc: true, fields: { listener_state: "active" } });
+		expect(link.connectionState).toBe("RPC in flight, lease unverified");
+		await emitDurableStatus(link, { fields: { adapter_state: "held", role_hold: "held", listener_state: "active" } });
+		expect(link.connectionState).toBe("running");
+		await emitDurableStatus(link, { rpc: true, fields: { role_hold: "held", listener_state: "active" } });
+		expect(link.connectionState).toBe("RPC in flight");
+	});
+});
+
+it("does not let a same-generation held observation overwrite an unknown adapter state", async () => {
+	await withDurableLink(1, true, async link => {
+		await emitDurableStatus(link, { fields: { listener_state: "active" } });
+		await emitDurableStatus(link, { fields: { adapter_state: "unknown", listener_state: "active" } });
+		expect(link.connectionState).toBe("durable status unverified");
+		await emitDurableStatus(link, { rpc: true, fields: { role_hold: "held", listener_state: "active" } });
+		expect(link.connectionState).toBe("RPC in flight, durable status unverified");
+		await emitDurableStatus(link, { generation: 3, rpc: true, fields: { role_hold: "held", listener_state: "active" } });
+		expect(link.connectionState).toBe("RPC in flight");
 	});
 });
 

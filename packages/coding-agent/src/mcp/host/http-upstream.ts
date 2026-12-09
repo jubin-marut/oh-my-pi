@@ -535,9 +535,8 @@ export class HttpUpstream implements MCPTransport {
 	}
 
 	/**
-	 * The error for a non-2xx POST response. The message keeps the
-	 * `HTTP <status>: <body> [WWW-Authenticate: …; Mcp-Auth-Server: …]` form
-	 * OAuth discovery parses.
+	 * The error for a non-2xx POST response. The display message is bounded
+	 * and redacted; OAuth discovery consumes the original challenge headers.
 	 *
 	 * A modern server reports protocol errors (header mismatch, unsupported
 	 * version, unknown method) as a JSON-RPC error body under a 4xx status:
@@ -564,6 +563,10 @@ export class HttpUpstream implements MCPTransport {
 			retryable: status === 404 || status === 502 || status === 503,
 			code: status,
 			traceId,
+			httpAuth:
+				wwwAuthenticate || mcpAuthServer
+					? { wwwAuthenticate: wwwAuthenticate ?? undefined, mcpAuthServer: mcpAuthServer ?? undefined }
+					: undefined,
 		});
 		if (this.#mode === "legacy" || status === 401 || status === 403) return statusError;
 		let parsed: unknown;

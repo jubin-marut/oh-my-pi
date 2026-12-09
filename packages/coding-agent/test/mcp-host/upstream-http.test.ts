@@ -4,14 +4,20 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { type McpRemoteSpec, mcpIdentity, mcpPublicIdentity } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	decodeHostError,
+	encodeHostError,
+	type McpRemoteSpec,
+	mcpIdentity,
+	mcpPublicIdentity,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { encodeMcpHeaderValue, HttpUpstream } from "@oh-my-pi/pi-coding-agent/mcp/host/http-upstream";
 import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import type { McpPeer } from "@oh-my-pi/pi-coding-agent/mcp/host/peer";
 import { mcpUpstreams } from "@oh-my-pi/pi-coding-agent/mcp/host/peers";
 import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
-import { analyzeAuthError } from "@oh-my-pi/pi-coding-agent/mcp/oauth-discovery";
+import { analyzeAuthError, discoverOAuthEndpoints } from "@oh-my-pi/pi-coding-agent/mcp/oauth-discovery";
 import {
 	MCP_LEGACY_PROTOCOL_VERSION,
 	MCP_PROTOCOL_VERSION,
@@ -296,27 +302,45 @@ describe("modern Streamable HTTP binding", () => {
 		expect(failure).toMatchObject({ failure: "json_rpc", rpc: { code: -32602, message: "Unknown tool: nope" } });
 	});
 
-	it("keeps the auth challenge of a 401 readable for OAuth discovery while redacting echoed credentials", async () => {
+	it.each([false, true])("discovers challenge scopes despite a redacted or truncated diagnostic (long body: %s)", async longBody => {
 		const metadataUrl = "https://auth.example.test/prm/probe";
+		const issuer = "https://auth.example.test";
+		const challenge = `Bearer scopes="orders.read orders.write", realm="example", error="invalid_token", resource_metadata="${metadataUrl}", Basic Zml4dHVyZQ==`;
 		const { url } = serve(
 			() =>
-				new Response("rejected Authorization: Bearer server-secret", {
+				new Response(`rejected Authorization: Bearer fixture-body-token ${longBody ? ".".repeat(1_000) : ""}`, {
 					status: 401,
-					headers: { "WWW-Authenticate": `Bearer resource_metadata="${metadataUrl}"` },
+					headers: { "WWW-Authenticate": challenge },
 				}),
 		);
 		const peer = await modernPeer(url);
-
-		const failure = await peer.request("tools/list", { _meta: requestMeta() }).catch((error: unknown) => error);
-
-		expect(failure).toBeInstanceOf(MCPTransportError);
-		if (!(failure instanceof MCPTransportError)) return;
-		expect(failure.failure).toBe("http_status");
-		expect(failure.code).toBe(401);
-		expect(failure.message).not.toContain("server-secret");
-		const auth = analyzeAuthError(failure, url);
+		const failure = await rejectionOf(peer.request("tools/list", { _meta: requestMeta() }));
+		if (!(failure instanceof MCPTransportError)) throw failure;
+		const relayed = decodeHostError(JSON.parse(JSON.stringify(encodeHostError(failure))));
+		if (!relayed) throw new Error("Expected a transport error on the host link");
+		expect(relayed.httpAuth?.wwwAuthenticate).toBe(challenge);
+		expect(relayed.message).not.toContain("fixture-body-token");
+		expect(relayed.message).not.toContain("Zml4dHVyZQ==");
+		if (!longBody) {
+			expect(relayed.message).toContain('Bearer scopes="orders.read orders.write", realm="example", error="invalid_token"');
+		}
+		const auth = analyzeAuthError(relayed, url);
 		expect(auth.requiresAuth).toBe(true);
 		expect(auth.resourceMetadataUrl).toBe(metadataUrl);
+		const oauth = await discoverOAuthEndpoints(url, auth.authServerUrl, auth.resourceMetadataUrl, {
+			protectedScopes: auth.scopes,
+			fetch: async input => {
+				switch (String(input)) {
+					case metadataUrl:
+						return Response.json({ resource: url, authorization_servers: [issuer] });
+					case `${issuer}/.well-known/oauth-authorization-server`:
+						return Response.json({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token` });
+					default:
+						throw new Error(`Unexpected discovery URI: ${input}`);
+				}
+			},
+		});
+		expect(oauth?.scopes).toBe("orders.read orders.write");
 	});
 });
 

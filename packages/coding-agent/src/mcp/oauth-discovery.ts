@@ -8,6 +8,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { withTimeoutSignal } from "../utils/fetch-timeout";
+import { MCPTransportError } from "./errors";
 
 /** Per-request abort deadline for each OAuth discovery metadata fetch. */
 const DISCOVERY_FETCH_TIMEOUT_MS = 10_000;
@@ -254,23 +255,35 @@ export function extractOAuthEndpoints(error: Error): OAuthEndpoints | null {
  * Analyze an error to determine authentication requirements.
  * Returns structured info about what auth is needed.
  */
-export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectionResult {
+export function analyzeAuthError(
+	error: Error,
+	serverUrl?: string,
+	toolChallenges?: readonly string[],
+): AuthDetectionResult {
 	// No auth required unless the error carries an HTTP auth status / auth-failure phrasing.
 	if (!AIError.is(AIError.classify(error), AIError.Flag.AuthFailed)) {
 		return { requiresAuth: false };
 	}
 
-	const authServerUrl = extractMcpAuthServerUrl(error, serverUrl);
-	// Extract resource_metadata URL from challenge entries in error message
-	const resourceMetaMatch = error.message.match(/resource_metadata\s*=\s*"([^"]+)"/i);
+	const headers = error instanceof MCPTransportError ? error.httpAuth : undefined;
+	const protocolHints = [
+		...(toolChallenges ?? []),
+		headers?.wwwAuthenticate,
+		headers?.mcpAuthServer === undefined ? undefined : `Mcp-Auth-Server: ${headers.mcpAuthServer}`,
+	].filter(Boolean);
+	// Parse the original challenge before the diagnostic, which may be
+	// truncated or redacted. Keep the body for JSON endpoint discovery.
+	const discoveryError = protocolHints.length ? new Error(`${protocolHints.join("\n")}\n${error.message}`) : error;
+	const authServerUrl = extractMcpAuthServerUrl(discoveryError, serverUrl);
+	const resourceMetaMatch = discoveryError.message.match(/resource_metadata\s*=\s*"([^"]+)"/i);
 	// RFC 9728 / MCP: when WWW-Authenticate omits resource_metadata, still probe
 	// the path-inserted protected-resource URL. Origin-root authorization-server
 	// documents on shared gateways often name a different issuer.
 	const resourceMetadataUrl = resourceMetaMatch?.[1] ?? rfc9728ProtectedResourceMetadataUrl(serverUrl);
 
 	// Try to extract OAuth endpoints
-	const oauth = extractOAuthEndpoints(error);
-	const challengeScopes = extractOAuthChallengeScopes(error);
+	const oauth = extractOAuthEndpoints(discoveryError);
+	const challengeScopes = extractOAuthChallengeScopes(discoveryError);
 
 	if (oauth) {
 		const mergedScopes = oauth.scopes ?? challengeScopes;
@@ -291,7 +304,7 @@ export function analyzeAuthError(error: Error, serverUrl?: string): AuthDetectio
 	}
 
 	// Check if it might be API key based
-	const errorMsg = error.message.toLowerCase();
+	const errorMsg = discoveryError.message.toLowerCase();
 	// A JSON 401 that mentions JWT is a bearer/OAuth challenge, not a static
 	// API key. The generic "token"/"bearer" heuristic below would otherwise
 	// classify it as apikey and skip protected-resource discovery.

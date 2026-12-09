@@ -29,6 +29,7 @@ interface MCPTransportErrorOptions {
 	code?: string | number;
 	data?: string;
 	traceId?: string;
+	httpAuth?: { wwwAuthenticate?: string; mcpAuthServer?: string };
 	rpc?: JsonRpcError;
 	cause?: unknown;
 }
@@ -80,6 +81,12 @@ export class MCPTransportError extends Error {
 	 * redacted {@link data} string cannot.
 	 */
 	readonly rpc: JsonRpcError | undefined;
+	readonly #httpAuth: MCPTransportErrorOptions["httpAuth"];
+
+	/** Challenge headers for OAuth control flow, separate from sanitized display text. */
+	get httpAuth(): MCPTransportErrorOptions["httpAuth"] {
+		return this.#httpAuth;
+	}
 
 	constructor(options: MCPTransportErrorOptions) {
 		super(
@@ -95,6 +102,7 @@ export class MCPTransportError extends Error {
 		this.data = options.data;
 		this.traceId = options.traceId;
 		this.rpc = options.rpc;
+		this.#httpAuth = options.httpAuth;
 	}
 }
 
@@ -115,6 +123,7 @@ export function nonRetryableMCPTransportError(error: MCPTransportError): MCPTran
 		code: error.code,
 		data: error.data,
 		traceId: error.traceId,
+		httpAuth: error.httpAuth,
 		rpc: error.rpc,
 		cause: error,
 	});
@@ -158,8 +167,11 @@ function redactPlainMCPErrorText(value: string): string {
 	// caller's key, even if the suffix looks like an independent receipt.
 	if (replay !== null) value = `${value.slice(0, replay.index)}[replay key redacted]`;
 	return value
-		// A WWW-Authenticate challenge (`Bearer name="…"`) is not a token.
-		.replace(/\b(Bearer|Basic)\s+(?!(?:realm|resource_metadata|scope|error(?:_description|_uri)?)\s*=\s*")[^\s,;)"'\\]+/gi, "$1 [redacted]")
+		// Match token68 credentials, not auth parameters (including nonstandard `scopes`).
+		.replace(
+			/\b(Bearer|Basic)[ \t]+(?![\w-]+[ \t]*=[ \t]*[^=\s,;)\]])[\w.~+/-]+=*(?=$|[\s,;)\]"'\\])/gi,
+			"$1 [redacted]",
+		)
 		.replace(/([?&](?:access[-_]?token|api[-_]?key|key|token|secret|password)=)[^&#\s"']+/gi, "$1[redacted]")
 		.replace(SENSITIVE_FIELD, (_match: string, field: string, token: string) => {
 			const quote = token[0] === '"' || token[0] === "'" ? token[0] : "";
