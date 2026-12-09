@@ -45,9 +45,9 @@ A server's JSON-RPC error passes through both hops with its code, message and da
 
 ### Deadlines, progress, abort
 
-`HostLink.request` applies the deadline: `OMP_MCP_TIMEOUT_MS`, else the server's `timeout`, else 10 minutes for `tools/call` (raised to a tool's own timeout argument plus 30 s) and 30 s otherwise; `0` disables. Without a configured timeout each progress notification restarts a tool call's deadline, up to one hour. `onProgress` adds `_meta.progressToken`; progress reaches only that request's callback. On abort or deadline the link rejects at once and sends `notifications/cancelled`; a pre-aborted request is never written. A subscription has a deadline only until it is acknowledged.
+`OMP_MCP_TIMEOUT_MS` overrides the server's `timeout`. A positive value caps tool calls; a remaining Bash deadline can shorten that wait. With no positive override, a tool request has a 10-minute idle limit and one-hour total limit, raised when the tool requests a longer wait. A progress callback restarts only the idle limit. Non-tool requests default to 30 seconds; `0` can disable those deadlines, not tool deadlines. On abort or deadline the link rejects and sends `notifications/cancelled` for a sent request. Cancellation is not evidence that the tool did not run. A subscription has a deadline only until it is acknowledged.
 
-Requests issued while the link is re-attaching wait for it. When the tunnel is lost, in-flight requests fail as non-retryable (`failure: "closed"`): they may have run.
+Tool calls on detached links fail before dispatch, even during re-attachment. Discovery can still wait for recovery. When the tunnel is lost, in-flight requests fail as non-retryable: they may have run.
 
 ## Request ids
 

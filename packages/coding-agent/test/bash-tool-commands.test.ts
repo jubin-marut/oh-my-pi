@@ -16,6 +16,10 @@ import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/typ
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { CustomToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/wrapper";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
+import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -25,6 +29,7 @@ import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-m
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
+import { FakeHost, REMOTE_SPEC } from "./mcp-host/link-fake-host";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
@@ -108,6 +113,112 @@ async function run(tool: BashTool, command: string, context?: AgentToolContext) 
 }
 
 describe.skipIf(process.platform === "win32")("tool commands in the bash tool", () => {
+	it.each([
+		{ source: "MCP", timeout: 250, bashTimeout: 0, seconds: "0.25" },
+		{ source: "Bash", timeout: 5_000, bashTimeout: 1, seconds: undefined },
+	])("names a silent MCP command in the background and reports the $source timeout without replay", async ({
+		timeout,
+		bashTimeout,
+		seconds,
+	}) => {
+		const host = new FakeHost();
+		const link = new HostLink({
+			name: "fixture",
+			spec: REMOTE_SPEC,
+			instance: "shell-test",
+			roots: () => [],
+			idleMs: 1_000,
+			timeout,
+			access: host,
+		});
+		const jobs = new AsyncJobManager({});
+		const previousLogPath = process.env.OMP_APPROVAL_LOG_PATH;
+		if (seconds) process.env.OMP_APPROVAL_LOG_PATH = path.join(cwd, "approval-prompts.jsonl");
+		try {
+			await link.connect();
+			const connection: MCPServerConnection = {
+				name: "fixture",
+				config: { type: "http", url: REMOTE_SPEC.url, timeout },
+				transport: link,
+				serverInfo: { name: "fixture", version: "1" },
+				capabilities: { tools: {} },
+			};
+			const reconnect = spyOn(link, "connect");
+			const mounted = CustomToolAdapter.wrap(
+				new MCPTool(connection, {
+					name: "checkpoint",
+					inputSchema: { type: "object", properties: { note: { type: "string" } } },
+				}, async () => {
+					await link.connect();
+					return connection;
+				}),
+				agentContext,
+			);
+			const bash = new BashTool(bashSession([mounted], { asyncJobManager: jobs }));
+			const started = await bash.execute(
+				"mcp-bash",
+				{ command: `${mounted.name} --note private-payload`, async: true, timeout: bashTimeout },
+				undefined,
+				undefined,
+				agentContext(),
+			);
+			const jobId = started.details?.async?.jobId;
+			if (!jobId) throw new Error("expected a background job");
+			const request = await host.tunnel.next("tools/call");
+			expect(jobs.getJob(jobId)?.process?.waitingFor?.()).toEqual(["MCP fixture/checkpoint"]);
+			const snapshot = path.join(cwd, "runtime-waits", `${process.pid}.json`);
+			if (seconds) {
+				await waitFor(async () => {
+					const live = await fs.readFile(snapshot, "utf8").catch(error => {
+						if (error.code === "ENOENT") return undefined;
+						throw error;
+					});
+					return live !== undefined && JSON.parse(live).active.some(
+						(record: { mcp_request_id: number | null }) => record.mcp_request_id === request.id,
+					);
+				}, "watchdog wait publication", 500);
+				const live = await fs.readFile(snapshot, "utf8");
+				expect(live).not.toContain("private-payload");
+				expect(JSON.parse(live).active).toEqual(expect.arrayContaining([
+					expect.objectContaining({ wait_kind: "background_job", parent_job_id: jobId, outcome: "pending" }),
+					expect.objectContaining({
+						wait_kind: "mcp",
+						parent_job_id: jobId,
+						mcp_server: "fixture",
+						mcp_method: "checkpoint",
+						mcp_request_id: request.id,
+						deadline_at: expect.any(Number),
+						transport_state: "attached",
+						outcome: "pending",
+					}),
+				]));
+			}
+			await waitFor(() => jobs.getJob(jobId)?.status === "failed", "background MCP timeout", 2_000);
+			const error = jobs.getJob(jobId)?.errorText;
+			expect(error).toMatch(/result unknown: MCP fixture\/checkpoint did not answer within (?:0\.\d+|1) s \(connection: attached\)/);
+			if (seconds) expect(error).toContain(`within ${seconds} s`);
+			if (seconds) {
+				await waitFor(async () => JSON.parse(await fs.readFile(snapshot, "utf8")).active.length === 0, "watchdog completion publication", 500);
+				const finished = JSON.parse(await fs.readFile(snapshot, "utf8"));
+				expect(finished.active).toEqual([]);
+				expect(finished.recent).toContainEqual(expect.objectContaining({
+					wait_kind: "mcp",
+					parent_job_id: jobId,
+					mcp_request_id: request.id,
+					outcome: "timed_out",
+					execution_outcome: "unknown",
+				}));
+			}
+			expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
+			expect(reconnect).not.toHaveBeenCalled();
+		} finally {
+			if (previousLogPath === undefined) delete process.env.OMP_APPROVAL_LOG_PATH;
+			else process.env.OMP_APPROVAL_LOG_PATH = previousLogPath;
+			await link.close();
+			await jobs.dispose();
+		}
+	});
+
 	it("pipes an adopted service's log tail and unregisters it without stopping the process", async () => {
 		const daemon = await IsolatedDaemon.create();
 		const output = path.join(cwd, "service.log");

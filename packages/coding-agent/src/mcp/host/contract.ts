@@ -237,6 +237,9 @@ export const MCP_RESTART_METHOD = "omp/restart";
  */
 export const MCP_ROOTS_METHOD = "omp/roots";
 
+/** Sanitized service-side status from a stateful durable MCP subprocess. */
+export const MCP_DURABLE_STATUS_METHOD = "notifications/durable/status";
+
 /** How an upstream went away. */
 export interface McpUpstreamExit {
 	code?: number;

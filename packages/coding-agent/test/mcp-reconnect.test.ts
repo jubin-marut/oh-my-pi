@@ -114,17 +114,8 @@ describe("createMCPToolName", () => {
 describe("isRetriableConnectionError", () => {
 	const retriable = [
 		"ECONNREFUSED",
-		"ECONNRESET",
-		"EPIPE",
 		"ENETUNREACH",
 		"EHOSTUNREACH",
-		"fetch failed",
-		"Transport not connected",
-		"network error",
-		"HTTP 404: Not Found",
-		"HTTP 502: Bad Gateway",
-		"HTTP 503: Service Unavailable",
-		"Transport closed",
 	];
 
 	for (const msg of retriable) {
@@ -138,6 +129,15 @@ describe("isRetriableConnectionError", () => {
 		"HTTP 401: Unauthorized",
 		"HTTP 403: Forbidden",
 		"HTTP 400: Bad Request",
+		"ECONNRESET",
+		"EPIPE",
+		"fetch failed",
+		"Transport not connected",
+		"network error",
+		"HTTP 404: Not Found",
+		"HTTP 502: Bad Gateway",
+		"HTTP 503: Service Unavailable",
+		"Transport closed",
 		"Request timeout after 30000ms",
 		"SSE response timeout after 30000ms",
 		"Tool not found: do_stuff",
@@ -173,7 +173,7 @@ describe("isRetriableConnectionError", () => {
 					retryable: true,
 				}),
 			),
-		).toBe(true);
+		).toBe(false);
 		expect(
 			isRetriableConnectionError(
 				new MCPTransportError({
@@ -209,6 +209,22 @@ describe("MCPTool.execute retry on connection error", () => {
 		const result = await tool.execute("call-1", {}, noop, noCtx);
 
 		expect(result.content).toEqual([{ type: "text", text: "Screenshot captured" }, image]);
+		expect(result.isError).not.toBe(true);
+	});
+
+	it("returns an unknown result without retry even if a transport ignores cancellation", async () => {
+		const request = vi.fn(() => Promise.withResolvers<unknown>().promise);
+		const reconnect = vi.fn(async () => makeConnection(mockTransport(async () => toolCallResult("duplicated"))));
+		const connection = makeConnection(mockTransport(request));
+		connection.config.timeout = 20;
+		const result = await new MCPTool(connection, TOOL_DEF, reconnect).execute("hang", {}, noop, noCtx);
+		expect(result.isError).toBe(true);
+		expect(result.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("result unknown: MCP test-server/do_stuff did not answer within 0.02 s (connection: attached)"),
+		});
+		expect(request).toHaveBeenCalledTimes(1);
+		expect(reconnect).not.toHaveBeenCalled();
 	});
 
 	it("reuses refreshed connection on later call", async () => {
@@ -381,7 +397,7 @@ describe("MCPTool.execute retry on connection error", () => {
 	});
 
 	it.each([false, true])("uses refreshed provider metadata when supplied: %s", async refreshed => {
-		const before = failing(new Error("fetch failed"));
+		const before = failing(new Error("ECONNREFUSED"));
 		before._source = { provider: "old", providerName: "Old", path: "/old", level: "user" };
 		const after = makeConnection(mockTransport(async () => toolCallResult("ok")));
 		if (refreshed) after._source = { provider: "new", providerName: "New", path: "/new", level: "user" };

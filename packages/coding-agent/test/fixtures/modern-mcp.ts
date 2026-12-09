@@ -66,6 +66,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 
 function startServer(): void {
+	const durableStatusVersion = Number(process.env.MODERN_MCP_DURABLE_STATUS_VERSION ?? 0);
 	const ttlMs = Number(process.env[TTL_ENV] ?? 60_000);
 	const logFile = process.env[LOG_ENV];
 	const subscriptions = new Map<Id, Subscription>();
@@ -99,6 +100,26 @@ function startServer(): void {
 			case "whoami":
 				reply(id, text({ pid: process.pid, calls, client: record(meta[META_CLIENT])?.name ?? null }));
 				return;
+			case "durable_status_fixture": {
+				const experimental = record(record(meta[META_CAPABILITIES])?.experimental);
+				if (experimental?.durableStatus === true) {
+					write({ jsonrpc: "2.0", method: "notifications/fixture/private", params: { value: "unrelated" } });
+					for (const generation of [2, 1]) {
+						write({ jsonrpc: "2.0", method: "notifications/durable/status", params: {
+							adapter_state: generation === 2 ? "unheld" : "held",
+							connection_state: "connected",
+							role_hold: generation === 2 ? "unheld" : "held",
+							listener_state: generation === 2 ? "dropped" : "active",
+							rpc_inflight: null,
+							background_job: null,
+							link_generation: generation,
+							observed_at: new Date().toISOString(),
+						} });
+					}
+				}
+				reply(id, text({ sentStatus: experimental?.durableStatus === true }));
+				return;
+			}
 			case "slow": {
 				const token = meta.progressToken;
 				if (token !== undefined) {
@@ -205,6 +226,9 @@ function startServer(): void {
 						tools: { listChanged: true },
 						resources: { subscribe: true, listChanged: true },
 						prompts: {},
+						...(durableStatusVersion > 0 && { experimental: {
+							durableStatus: { method: "notifications/durable/status", version: durableStatusVersion },
+						} }),
 					},
 					instructions: INSTRUCTIONS,
 					ttlMs,

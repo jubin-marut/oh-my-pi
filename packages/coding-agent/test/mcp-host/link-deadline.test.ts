@@ -82,10 +82,11 @@ describe("HostLink request deadlines and cancellation", () => {
 		expect(error).toMatchObject({
 			stage: "receive",
 			failure: "timeout",
-			message: "Request timeout after 150ms",
+			message: "result unknown: MCP fixture/hang did not answer within 0.15 s (connection: attached)",
 			retryable: false,
 		});
 		expect(cancellations()).toEqual([{ requestId: request.id, reason: "Request timed out after 150ms" }]);
+		expect(host.tunnel.sent.filter(entry => entry.method === "tools/call")).toHaveLength(1);
 	});
 
 	it("disarms the deadline of an aborted request, so the host hears of the abort alone", async () => {
@@ -187,7 +188,7 @@ describe("HostLink request deadlines and cancellation", () => {
 		]);
 	});
 
-	it("counts the wait for a re-attach against the request's deadline and ends it with the caller's signal", async () => {
+	it("refuses a tool immediately on a detached link while discovery can still wait for recovery", async () => {
 		vi.useFakeTimers();
 		const link = await connected(150);
 		const unit = Promise.withResolvers<void>();
@@ -195,7 +196,12 @@ describe("HostLink request deadlines and cancellation", () => {
 		host.tunnel.drop();
 		const caller = new AbortController();
 
-		const cancelled = rejectionOf(link.request("tools/call", { name: "a" }, { signal: caller.signal }));
+		const tool = await rejectionOf(link.request("tools/call", { name: "a" }));
+		expect(tool).toMatchObject({
+			message: "MCP fixture/a was not sent (connection: detached, reconnecting)",
+			retryable: false,
+		});
+		const cancelled = rejectionOf(link.request("tools/list", undefined, { signal: caller.signal }));
 		const late = rejectionOf(link.request("tools/list"));
 		caller.abort(new Error("cancelled while reconnecting"));
 		expect(await cancelled).toEqual(new Error("cancelled while reconnecting"));
@@ -284,7 +290,10 @@ describe("HostLink request deadlines and cancellation", () => {
 		vi.advanceTimersByTime(40);
 		progress(request, 5);
 
-		expect(await outcome).toMatchObject({ failure: "timeout", message: "Request timeout after 1000ms" });
+		expect(await outcome).toMatchObject({
+			failure: "timeout",
+			message: "result unknown: MCP fixture/slow did not answer within 1 s (connection: attached)",
+		});
 		expect(updates).toEqual([{ progress: 1 }, { progress: 2 }, { progress: 3 }, { progress: 4 }]);
 		expect(cancellations()).toEqual([{ requestId: request.id, reason: "Request timed out after 1000ms" }]);
 	});
@@ -308,7 +317,10 @@ describe("HostLink request deadlines and cancellation", () => {
 		expect(settled).toBe(false);
 
 		vi.advanceTimersByTime(1_000);
-		expect(await outcome).toMatchObject({ failure: "timeout", message: "Request timeout after 600000ms" });
+		expect(await outcome).toMatchObject({
+			failure: "timeout",
+			message: "result unknown: MCP fixture/slow did not answer within 600 s (connection: attached)",
+		});
 	});
 
 	it("ends a default tool call after an hour even when progress never stops", async () => {
@@ -323,7 +335,10 @@ describe("HostLink request deadlines and cancellation", () => {
 		}
 		vi.advanceTimersByTime(300_000);
 
-		expect(await outcome).toMatchObject({ failure: "timeout", message: "Request timeout after 3600000ms" });
+		expect(await outcome).toMatchObject({
+			failure: "timeout",
+			message: "result unknown: MCP fixture/slow did not answer within 3600 s (connection: attached)",
+		});
 	});
 
 	it("gives a listing the short default deadline, which progress does not restart", async () => {

@@ -119,7 +119,7 @@
         "timeout": {
           "type": "number",
           "minimum": 0,
-          "description": "MCP request timeout in milliseconds. Set to 0 to disable client-side MCP timeouts."
+          "description": "MCP request timeout in milliseconds. Zero disables non-tool client request deadlines; tool calls use bounded defaults."
         },
         "requestIdFormat": {
           "type": "string",

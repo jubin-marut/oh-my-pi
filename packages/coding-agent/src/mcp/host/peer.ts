@@ -28,6 +28,8 @@ export interface McpPeerDeps {
 	spawn(spec: ChildSpawn): ManagedChild;
 	/** Roots answered to a handshake-era upstream's `roots/list`, read at call time. */
 	roots(): McpRoot[];
+	/** Route durable status from the current, isolated stdio subprocess without an upstream subscription. */
+	durableStatus?(pid: number | undefined, params: Record<string, unknown>): void;
 }
 
 /** Options of {@link McpPeer.request}. */

@@ -109,12 +109,18 @@ export function createToolCommandHandler(options: {
 	toolCallId: string;
 	signal?: AbortSignal;
 	context?: AgentToolContext;
+	/** Live waiting metadata for this shell invocation, scoped to its dispatch index. */
+	shellMcpWait?: {
+		jobId?: string;
+		remainingMs?: () => number | null;
+		begin(index: number, label: string, connection: () => string): (shellTimeout?: string) => void;
+	};
 	/** A dispatch finished (help or execute), in invocation order. */
 	onDispatch?: (dispatch: ToolCommandDispatch, index: number) => void;
 	/** A running dispatch reported partial details. */
 	onProgress?: (dispatch: ToolCommandDispatch, index: number) => void;
 }): (request: ShellCommandRequest) => Promise<ShellCommandResult> {
-	const { session, toolCallId, signal, onDispatch, onProgress } = options;
+	const { session, toolCallId, signal, onDispatch, onProgress, shellMcpWait } = options;
 	const base = options.context ?? session.getToolContext?.();
 	const context = base && { ...base, programmatic: true };
 	let invocations = 0;
@@ -171,7 +177,16 @@ export function createToolCommandHandler(options: {
 								if (partial.details) onProgress(partial.details, index);
 							}
 						: undefined,
-					context,
+					context && shellMcpWait
+						? {
+								...context,
+								shellMcpWait: {
+									jobId: shellMcpWait.jobId,
+									remainingMs: shellMcpWait.remainingMs,
+									begin: (label, connection) => shellMcpWait.begin(index, label, connection),
+								},
+							}
+						: context,
 				);
 				dispatch = outcome.dispatch;
 				throwIfAborted(signal);

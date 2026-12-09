@@ -112,6 +112,12 @@ export interface CustomToolContext {
 	hasUI?: boolean;
 	/** The calling tool call, for its steering signal. */
 	toolCall?: AgentToolContext["toolCall"];
+	/** The enclosing shell's budget and live waits for mounted MCP commands. */
+	shellMcpWait?: {
+		jobId?: string;
+		remainingMs?: () => number | null;
+		begin?(label: string, connection: () => string): (shellTimeout?: string) => void;
+	};
 }
 
 /** Session event passed to onSession callback */

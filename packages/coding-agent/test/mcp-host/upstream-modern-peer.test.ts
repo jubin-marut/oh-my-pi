@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
+import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import type { McpPeer } from "@oh-my-pi/pi-coding-agent/mcp/host/peer";
 import { mcpUpstreams } from "@oh-my-pi/pi-coding-agent/mcp/host/peers";
+import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPMeta, requestMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { FIXTURES, isAlive, realDeps, stdioSpec, toolJson } from "./upstream-support";
 
@@ -12,6 +15,37 @@ const ROGUE = path.join(import.meta.dir, "upstream-rogue-server.ts");
 function call(name: string, args: Record<string, unknown> = {}): Record<string, unknown> {
 	return { name, arguments: args, _meta: requestMeta() };
 }
+
+it.each([
+	{ version: 1, stateful: true, sentStatus: true, status: "role lease unheld, listener dropped" },
+	{ version: 2, stateful: true, sentStatus: true, status: "running" },
+	{ version: 1, stateful: false, sentStatus: false, status: "running" },
+])("routes durable status only from an isolated child with the supported version ($version/$stateful)", async ({
+	version, stateful, sentStatus, status,
+}) => {
+	const host = new LocalMcpHost({ store: McpStore.memory(), upstreams: mcpUpstreams });
+	const link = new HostLink({
+		name: "fixture",
+		spec: { ...stdioSpec(MODERN, [], { MODERN_MCP_DURABLE_STATUS_VERSION: String(version) }), stateful },
+		instance: "durable-status-test",
+		roots: () => [],
+		idleMs: 5_000,
+		access: host,
+	});
+	const forwarded: string[] = [];
+	link.onNotification = method => forwarded.push(method);
+	try {
+		await link.connect();
+		await link.request("server/discover");
+		const result = await link.request<Record<string, unknown>>("tools/call", { name: "durable_status_fixture" });
+		expect(toolJson(result)).toEqual({ sentStatus });
+		expect(link.connectionState).toBe(status);
+		expect(forwarded).not.toContain("notifications/fixture/private");
+	} finally {
+		await link.close();
+		await host.dispose();
+	}
+});
 
 describe("modern peer over a subprocess", () => {
 	let peer: McpPeer | undefined;

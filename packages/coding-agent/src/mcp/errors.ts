@@ -88,6 +88,11 @@ export class MCPTransportError extends Error {
 	}
 }
 
+/** The call's local wait expired; it may still have had an effect at the server. */
+export function mcpToolTimeoutMessage(label: string, limitMs: number, connection: string): string {
+	return `result unknown: MCP ${label} did not answer within ${limitMs / 1000} s (connection: ${connection})`;
+}
+
 /** Prevent replay once a request may have reached the server. */
 export function nonRetryableMCPTransportError(error: MCPTransportError): MCPTransportError {
 	if (!error.retryable) return error;
@@ -309,7 +314,7 @@ function nextStep(error: MCPTransportError): string {
 		case "connect":
 			return "Check that the MCP server is running and reachable, then retry.";
 		case "timeout":
-			return "Raise this server's `timeout` (ms) in its MCP config or set OMP_MCP_TIMEOUT_MS; the request outcome is unknown.";
+			return "Check whether the tool already ran before retrying. If the wait was expected, adjust the applicable timeout.";
 		case "eof":
 		case "reset":
 			return error.transport === "stdio"
