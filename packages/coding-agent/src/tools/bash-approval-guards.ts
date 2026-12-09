@@ -373,12 +373,12 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 			continue;
 		}
 		if (options && arg.startsWith("-")) {
-			if (/^(?:--no-verify|--push-option(?:=|$)|-[^-]*o)/u.test(arg)) return "prompt";
+			if (/^(?:--force-if-includes|--no-verify|--push-option(?:=|$)|-[^-]*o)/u.test(arg)) return "prompt";
 			if (/^--force-with-lease(?:=|$)/u.test(arg)) {
 				forced = true;
 				if (lease !== undefined) return "prompt";
 				lease = arg === "--force-with-lease" ? "" : arg.slice("--force-with-lease=".length);
-			} else if (/^(?:--force|--force-if-includes|-[uqvf]*f[uqvf]*)$/u.test(arg)) {
+			} else if (/^(?:--force|-[uqvf]*f[uqvf]*)$/u.test(arg)) {
 				forced = true;
 				semantic = false;
 			} else if (/^(?:--delete|-d)$/u.test(arg)) {
@@ -474,6 +474,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		atomic &&
 		positional.length > 1 &&
 		positional.every(refspec => /^[0-9a-fA-F]{40,64}:refs\/heads\//u.test(refspec));
+	let expectedCommit: string | undefined;
 	if (atomicCommitPush) {
 		const leaseRef = lease?.split(":", 1)[0];
 		if (leaseRef && !isFeaturePushRef(leaseRef)) semantic = false;
@@ -483,12 +484,17 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		// Do not exempt source:destination spellings from approval.
 		if (positional.length !== 1 || source.includes(":")) return "prompt";
 		if (lease !== undefined) {
-			const match = /^([^:]+):[0-9a-f]{7,40}$/iu.exec(lease);
-			// Use the short lease name so the lease cannot match a DWIM alias such
-			// as refs/tags/refs/heads/<branch> of the implicit push destination.
-			if (remote !== "origin" || source.startsWith("refs/") || !isFeaturePushRef(source) || match?.[1] !== source) {
+			const match = /^([^:]+):([0-9a-fA-F]{40})$/u.exec(lease);
+			// A short lease must not also match a different remote namespace.
+			if (
+				remote !== "origin" ||
+				/^(?:refs|heads|tags|remotes)\//u.test(source) ||
+				!isFeaturePushRef(source) ||
+				match?.[1] !== source
+			) {
 				return "prompt";
 			}
+			expectedCommit = match[2]!;
 		}
 	}
 	let feature = false;
@@ -501,6 +507,43 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		const source = parts[0]!;
 		const branch = sourceBranch(source);
 		if (!safeSourceBranch(branch)) return "prompt";
+		const upstream = config.get("push.default") === "upstream";
+		if (!atomicCommitPush && (expectedCommit !== undefined || upstream)) {
+			if (branch === undefined) return "prompt";
+			const merge = config.get(`branch.${branch}.merge`);
+			// A one-sided refspec can inherit push.default=upstream's remote
+			// destination. Never prove a lease (or a plain push) across a rename.
+			if (
+				(merge !== undefined || upstream) &&
+				(config.get(`branch.${branch}.remote`) !== "origin" || merge !== `refs/heads/${branch}`)
+			) {
+				return "prompt";
+			}
+		}
+		if (expectedCommit !== undefined) {
+			const sha = expectedCommit;
+			const namedRef = approvalGitOutput(
+				git,
+				[
+					"for-each-ref",
+					"--count=1",
+					"--format=%(refname)",
+					`refs/${sha}`,
+					`refs/heads/${sha}`,
+					`refs/tags/${sha}`,
+					`refs/remotes/${sha}`,
+					`refs/remotes/${sha}/HEAD`,
+				],
+				true,
+			);
+			if (namedRef !== "") return "prompt";
+			const commit = approvalGitOutput(
+				git,
+				["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${sha}^{commit}`],
+				true,
+			);
+			if (commit !== sha.toLowerCase()) return "prompt";
+		}
 		const destination = parts[1] ?? (source === "HEAD" ? currentBranch : source);
 		if (!destination || destination === "HEAD") return "prompt";
 		if (isProtectedPushRef(destination)) return "prompt";
