@@ -183,7 +183,7 @@ describe("resource_metadata chain", () => {
 	it("extracts resource_metadata and challenge scopes from auth errors", () => {
 		const plain = analyzeAuthError(
 			new Error(
-				`HTTP 401: WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}"`,
+				`HTTP 401: denied [WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}"]`,
 			),
 		);
 		expect(plain).toMatchObject({
@@ -414,7 +414,7 @@ describe("resource_metadata chain", () => {
 });
 
 it("resolves a relative Mcp-Auth-Server against the server URL, and only with one", () => {
-	const error = new Error("HTTP 401: WWW-Authenticate: Bearer; Mcp-Auth-Server: /my-service/oauth");
+	const error = new Error("HTTP 401: denied [WWW-Authenticate: Bearer; Mcp-Auth-Server: /my-service/oauth]");
 	expect(extractMcpAuthServerUrl(error)).toBeUndefined();
 	expect(extractMcpAuthServerUrl(error, "https://gateway.example.com/my-service/mcp")).toBe(
 		"https://gateway.example.com/my-service/oauth",

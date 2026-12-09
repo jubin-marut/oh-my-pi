@@ -291,7 +291,10 @@ describe("MCPTool.execute retry on connection error", () => {
 		expect(request).not.toHaveBeenCalled();
 	});
 
-	it("steps up on a legacy shared-host challenge, using the original suffix rather than the display", async () => {
+	it.each([
+		{ source: "the bracketed wire suffix", realHeader: true },
+		{ source: "unframed HTTP body text", realHeader: false },
+	])("checks legacy 403 step-up with $source", async ({ realHeader }) => {
 		const host = new FakeHost();
 		const challenge = 'Bearer error="insufficient_scope", scope="fixture.write", token_url="https://auth.example.test/token"';
 		host.answer = (message, tunnel) => {
@@ -300,7 +303,9 @@ describe("MCPTool.execute retry on connection error", () => {
 				id: message.id,
 				error: {
 					code: MCP_HOST_ERROR_CODE,
-					message: `HTTP 403: denied [WWW-Authenticate: ${challenge}]`,
+					message: realHeader
+						? `HTTP 403: denied [WWW-Authenticate: ${challenge}]`
+						: `HTTP 403: body text quotes WWW-Authenticate: ${challenge}`,
 					data: { transport: "http", stage: "receive", failure: "http_status", code: 403, retryable: false },
 				},
 			});
@@ -323,9 +328,16 @@ describe("MCPTool.execute retry on connection error", () => {
 			});
 			const tool = new MCPTool(makeConnection(link), TOOL_DEF, reconnect);
 			const result = await tool.execute("legacy-step-up", {}, noop, noCtx);
-			expect(result.content).toEqual([{ type: "text", text: "applied" }]);
-			expect(reconnect).toHaveBeenCalledTimes(1);
-			expect(approvedRequest).toHaveBeenCalledTimes(1);
+			if (realHeader) {
+				expect(result.content).toEqual([{ type: "text", text: "applied" }]);
+				expect(reconnect).toHaveBeenCalledTimes(1);
+				expect(approvedRequest).toHaveBeenCalledTimes(1);
+			} else {
+				expect(result.isError).toBe(true);
+				expect(reconnect).not.toHaveBeenCalled();
+				expect(approvedRequest).not.toHaveBeenCalled();
+			}
+			expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
 		} finally {
 			await link.close();
 		}

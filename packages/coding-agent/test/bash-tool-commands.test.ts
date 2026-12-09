@@ -4,7 +4,8 @@
  * records, images, precedence over the session's functions and aliases, and the
  * runners that never see tool commands (pty, client terminals).
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { watch } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -52,6 +53,47 @@ afterAll(async () => {
 beforeEach(async () => {
 	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-bash-tool-commands-"));
 });
+
+interface WaitSnapshot {
+	active: {
+		mcp_request_id: number | null;
+		tool_call_id: string;
+		transport_state: string | null;
+		wait_kind: "mcp" | "background_job";
+		parent_job_id: string | null;
+	}[];
+	recent: WaitSnapshot["active"];
+}
+
+/** Subscribe before reading, so a rename between reads cannot lose the notification. */
+async function nextSnapshot(
+	file: string,
+	matches: (snapshot: WaitSnapshot) => boolean,
+): Promise<{ raw: string; snapshot: WaitSnapshot }> {
+	const dir = path.dirname(file);
+	const basename = path.basename(file);
+	await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+	let changed = Promise.withResolvers<void>();
+	const watcher = watch(dir, { persistent: false }, (_event, name) => {
+		if (name === null || name === basename) changed.resolve();
+	});
+	try {
+		for (;;) {
+			const raw = await fs.readFile(file, "utf8").catch(error => {
+				if (error.code === "ENOENT") return undefined;
+				throw error;
+			});
+			if (raw !== undefined) {
+				const snapshot: WaitSnapshot = JSON.parse(raw);
+				if (matches(snapshot)) return { raw, snapshot };
+			}
+			await changed.promise;
+			changed = Promise.withResolvers<void>();
+		}
+	} finally {
+		watcher.close();
+	}
+}
 
 afterEach(async () => {
 	releaseShellSessions(cwd);
@@ -144,8 +186,15 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			access: host,
 		});
 		const jobs = new AsyncJobManager({});
+		const settled = Promise.withResolvers<void>();
+		const unsubscribe = jobs.onJobSettled(settled.resolve);
 		const previousLogPath = process.env.OMP_APPROVAL_LOG_PATH;
-		if (seconds) process.env.OMP_APPROVAL_LOG_PATH = path.join(snapshotDir, "approval-prompts.jsonl");
+		if (seconds) {
+			process.env.OMP_APPROVAL_LOG_PATH = path.join(snapshotDir, "approval-prompts.jsonl");
+			// Only the MCP-owned deadline uses this clock; Bash's native timeout
+			// is disabled here. Hold time until the pending row is published.
+			vi.useFakeTimers();
+		}
 		try {
 			await link.connect();
 			const connection: MCPServerConnection = {
@@ -180,18 +229,12 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			expect(jobs.getJob(jobId)?.process?.waitingFor?.()).toEqual(["MCP fixture/checkpoint"]);
 			const snapshot = path.join(snapshotDir, "runtime-waits", `${process.pid}.json`);
 			if (seconds) {
-				await waitFor(async () => {
-					const live = await fs.readFile(snapshot, "utf8").catch(error => {
-						if (error.code === "ENOENT") return undefined;
-						throw error;
-					});
-					return live !== undefined && JSON.parse(live).active.some(
-						(record: { mcp_request_id: number | null }) => record.mcp_request_id === request.id,
-					);
-				}, "watchdog wait publication", 500);
-				const live = await fs.readFile(snapshot, "utf8");
-				expect(live).not.toContain("private-payload");
-				expect(JSON.parse(live).active).toEqual(expect.arrayContaining([
+				const live = await nextSnapshot(snapshot, data =>
+					data.active.some(row => row.parent_job_id === jobId && row.mcp_request_id === request.id) &&
+					data.active.some(row => row.parent_job_id === jobId && row.wait_kind === "background_job"),
+				);
+				expect(live.raw).not.toContain("private-payload");
+				expect(live.snapshot.active).toEqual(expect.arrayContaining([
 					expect.objectContaining({ wait_kind: "background_job", parent_job_id: jobId, outcome: "pending" }),
 					expect.objectContaining({
 						wait_kind: "mcp",
@@ -204,14 +247,17 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 						outcome: "pending",
 					}),
 				]));
+				vi.advanceTimersByTime(timeout);
 			}
-			await waitFor(() => jobs.getJob(jobId)?.status === "failed", "background MCP timeout", 2_000);
+			await settled.promise;
+			expect(jobs.getJob(jobId)?.status).toBe("failed");
 			const error = jobs.getJob(jobId)?.errorText;
 			expect(error).toMatch(/result unknown: MCP fixture\/checkpoint did not answer within (?:0\.\d+|1) s \(connection: attached\)/);
 			if (seconds) expect(error).toContain(`within ${seconds} s`);
 			if (seconds) {
-				await waitFor(async () => JSON.parse(await fs.readFile(snapshot, "utf8")).active.length === 0, "watchdog completion publication", 500);
-				const finished = JSON.parse(await fs.readFile(snapshot, "utf8"));
+				const { snapshot: finished } = await nextSnapshot(snapshot, data =>
+					data.active.length === 0 && data.recent.some(row => row.parent_job_id === jobId && row.mcp_request_id === request.id),
+				);
 				expect(finished.active).toEqual([]);
 				expect(finished.recent).toContainEqual(expect.objectContaining({
 					wait_kind: "mcp",
@@ -224,6 +270,8 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			expect(host.tunnel.sent.filter(message => message.method === "tools/call")).toHaveLength(1);
 			expect(reconnect).not.toHaveBeenCalled();
 		} finally {
+			unsubscribe();
+			if (seconds) vi.useRealTimers();
 			if (previousLogPath === undefined) delete process.env.OMP_APPROVAL_LOG_PATH;
 			else process.env.OMP_APPROVAL_LOG_PATH = previousLogPath;
 			await link.close();
@@ -267,21 +315,16 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			status(true);
 			expect(link.connectionState).toBe("RPC in flight");
 			const snapshot = path.join(snapshotDir, "runtime-waits", `${process.pid}.json`);
-			const terminalRecord = async () => {
-				const data = await fs.readFile(snapshot, "utf8").catch(error => {
-					if (error.code === "ENOENT") return undefined;
-					throw error;
-				});
-				return data === undefined
-					? undefined
-					: JSON.parse(data).recent.find((entry: { tool_call_id: string }) => entry.tool_call_id === "checkpoint-before-status");
-			};
+			const matches = (entry: WaitSnapshot["recent"][number]) => entry.tool_call_id === "checkpoint-before-status";
+			await nextSnapshot(snapshot, data =>
+				data.active.some(row => matches(row) && row.transport_state === "RPC in flight"),
+			);
 
 			host.tunnel.push({ id: request.id, result: { content: [{ type: "text", text: "checkpoint applied" }] } });
 			expect((await call).content).toEqual([{ type: "text", text: "checkpoint applied" }]);
-			await waitFor(async () => (await terminalRecord()) !== undefined, "completed MCP wait snapshot", 500);
+			const { snapshot: terminal } = await nextSnapshot(snapshot, data => data.recent.some(matches));
 			expect(link.connectionState).toBe("RPC in flight");
-			const record = await terminalRecord();
+			const record = terminal.recent.find(matches);
 			expect(record).toMatchObject({
 				outcome: "completed",
 				execution_outcome: null,
@@ -290,7 +333,9 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			});
 			status(false);
 			expect(link.connectionState).toBe("running");
-			expect(await terminalRecord()).toEqual(record);
+			const afterNotice: WaitSnapshot = await Bun.file(snapshot).json();
+			expect(afterNotice.active.some(matches)).toBe(false);
+			expect(afterNotice.recent.find(matches)).toEqual(record);
 		} finally {
 			if (savedLogPath === undefined) delete process.env.OMP_APPROVAL_LOG_PATH;
 			else process.env.OMP_APPROVAL_LOG_PATH = savedLogPath;
@@ -323,6 +368,33 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			label: "multiline Basic",
 			message: "error: result unknown (Basic\r\n\texample-value==)",
 			outcome: "result unknown",
+		},
+		...["n", "r", "t", "u000a"].flatMap((escape, index) => [
+			{
+				label: `escaped ${escape} after an auth scheme`,
+				message: `error: result unknown (${index % 2 === 0 ? "Bearer" : "Basic"}\\${escape}example-value)`,
+				outcome: "result unknown",
+			},
+			{
+				label: `escaped ${escape} after a replay-key name`,
+				message: String.raw`error: result unknown | \"idempotency_key\"${`\\${escape}`}: \"example-value\\\"private-value\"`,
+				outcome: "result unknown",
+			},
+		]),
+		{
+			label: "JSON diagnostic with a quoted credential",
+			message: JSON.stringify({ message: 'error: result unknown (Bearer\n"example-value \\"private-value\\"")' }),
+			outcome: "result unknown",
+		},
+		{
+			label: "padded Basic followed by a diagnostic line",
+			message: "error: result unknown\nBasic example-value= \nDiagnostic line should remain",
+			outcome: "Diagnostic line should remain",
+		},
+		{
+			label: "padded Bearer followed by an escaped diagnostic line",
+			message: String.raw`error: result unknown\nBearer example-value=\t\nDiagnostic line should remain`,
+			outcome: "Diagnostic line should remain",
 		},
 	])("keeps a $label credential out of tool results and mounted-command stderr", async ({ message, outcome }) => {
 		const host = new FakeHost();

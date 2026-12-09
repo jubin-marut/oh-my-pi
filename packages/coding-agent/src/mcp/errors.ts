@@ -53,16 +53,29 @@ const FETCH_VERBOSE_ADVICE =
 // their values never reach the exposed `data:` diagnostic.
 const SENSITIVE_KEY =
 	/(?:authorization|bearer|cookie|secret|passw(?:or)?d|pwd|token|credential|api[-_]?key|private[-_]?key|access[-_]?key|signature)/i;
+// Tool errors can contain JSON-escaped whitespace even outside a JSON envelope.
+const ESCAPED_SPACE = String.raw`\\(?:[nrt]|u000[9ad])`;
+const ERROR_SPACE = String.raw`(?:\s|${ESCAPED_SPACE})`;
+const AUTH_PARAM_SPACE = String.raw`(?:[ \t]|\\(?:t|u0009))`;
+const DOUBLE_QUOTED = String.raw`"(?:\\.|[^"\\])*"`;
 const SENSITIVE_FIELD = new RegExp(
-	String.raw`(\b[\w-]*${SENSITIVE_KEY.source}[\w-]*["']?\s*[:=]\s*)(?!\[redacted\])("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;}\]]+)`,
+	String.raw`(\b[\w-]*${SENSITIVE_KEY.source}[\w-]*["']?${ERROR_SPACE}*[:=]${ERROR_SPACE}*)(?!\[redacted\])(${DOUBLE_QUOTED}|'(?:\\.|[^'\\])*'|[^\s&,;}\]]+)`,
 	"gi",
 );
 const REPLAY_KEY = /(?:idempotency|dedup(?:e|lication)?|retry|replay)[-_]?(?:key|token)/i;
 const REPLAY_FIELD = new RegExp(
-	String.raw`(?<![\w-])(?:\\?["'])?[\w-]*${REPLAY_KEY.source}[\w-]*(?:\\?["'])?\s*[:=]`,
+	String.raw`(?<![\w-])(?:\\?["'])?[\w-]*${REPLAY_KEY.source}[\w-]*(?:\\?["'])?${ERROR_SPACE}*[:=]`,
 	"i",
 );
-const ERROR_JSON = /(?:^\s*| \|\s*)(?=[{\[])/;
+const AUTH_SCHEME = String.raw`(?:\b|(?<=${ESCAPED_SPACE}))(Bearer|Basic)${ERROR_SPACE}+`;
+const AUTH_SCHEME_PRESENT = new RegExp(AUTH_SCHEME, "i");
+const AUTH_CREDENTIAL = new RegExp(
+	// Accept token68 or a quoted value, not a WWW-Authenticate parameter.
+	// An unframed escaped quote has no reliable boundary, so withhold its tail.
+	String.raw`${AUTH_SCHEME}(?![\w-]+${AUTH_PARAM_SPACE}*=${AUTH_PARAM_SPACE}*(?:\\?["']|[^=\\\s,;)\]]))(?:${DOUBLE_QUOTED}|[\w.~+/-]+=*(?=$|[\s,;)\]"'\\])|\\"[\s\S]*)`,
+	"gi",
+);
+const ERROR_JSON = /(?:^\s*| \|\s*)(?=[{\["])/;
 const TRACE_KEYS = /^(?:trace[-_]?id|request[-_]?id|correlation[-_]?id|traceparent)$/i;
 
 export class MCPTransportError extends Error {
@@ -114,10 +127,13 @@ export class MCPTransportError extends Error {
 
 /** Read the older daemon's auth envelope from the wire message, before display redaction. */
 export function parseLegacyMCPHttpAuth(message: string): MCPHttpAuth {
-	const packed = message.match(/ \[((?:WWW-Authenticate|Mcp-Auth-Server): [\s\S]*)\]$/i);
-	const headerText = packed?.[1] ?? message;
-	const wwwAuthenticate = headerText.match(/(?:^|\s)WWW-Authenticate:\s*([\s\S]*?)(?=;\s*Mcp-Auth-Server:|$)/i)?.[1];
-	const mcpAuthServer = headerText.match(/(?:^|[;\s])Mcp-Auth-Server:\s*([^;\]\s]+)/i)?.[1];
+	// Only the old daemon's exact suffix is header data; an unframed
+	// mention of WWW-Authenticate in the body is not a refusal to step up.
+	const packed = message.match(
+		/ \[(?:WWW-Authenticate: ([^\r\n]*?)(?:; Mcp-Auth-Server: ([^;\]\s]+))?|Mcp-Auth-Server: ([^;\]\s]+))\]$/i,
+	);
+	const wwwAuthenticate = packed?.[1];
+	const mcpAuthServer = packed?.[2] ?? packed?.[3];
 	const jsonBody = (packed ? message.slice(0, packed.index) : message).match(/\{[\s\S]*\}/)?.[0];
 	return { wwwAuthenticate, mcpAuthServer, jsonBody };
 }
@@ -153,15 +169,15 @@ function errorCode(error: unknown): string | number | undefined {
 
 /** Keep a tool error's reason and outcome without exposing credentials or replay keys. */
 export function redactMCPErrorText(value: string): string {
-	if (REPLAY_FIELD.test(value)) {
+	if (REPLAY_FIELD.test(value) || (value.includes("\\") && AUTH_SCHEME_PRESENT.test(value))) {
 		const envelope = ERROR_JSON.exec(value);
 		if (envelope !== null) {
 			const start = envelope.index + envelope[0].length;
 			const prefix = value.slice(0, start);
 			if (!REPLAY_FIELD.test(prefix)) {
 				try {
-					// Only structured JSON tells us where an arbitrary replay key
-					// ends. Remove the field before rendering any part of its value.
+					// JSON gives replay keys a real boundary and decodes escaped
+					// whitespace and quotes inside diagnostic string values.
 					const clean = JSON.parse(value.slice(start), (key, item: unknown) => {
 						if (REPLAY_KEY.test(key)) return undefined;
 						if (SENSITIVE_KEY.test(key)) return "[redacted]";
@@ -183,11 +199,7 @@ function redactPlainMCPErrorText(value: string): string {
 	// caller's key, even if the suffix looks like an independent receipt.
 	if (replay !== null) value = `${value.slice(0, replay.index)}[replay key redacted]`;
 	return value
-		// Match token68 credentials, not auth parameters (including nonstandard `scopes`).
-		.replace(
-			/\b(Bearer|Basic)\s+(?![\w-]+\s*=\s*[^=\s,;)\]])[\w.~+/-]+=*(?=$|[\s,;)\]"'\\])/gi,
-			"$1 [redacted]",
-		)
+		.replace(AUTH_CREDENTIAL, "$1 [redacted]")
 		.replace(/([?&](?:access[-_]?token|api[-_]?key|key|token|secret|password)=)[^&#\s"']+/gi, "$1[redacted]")
 		.replace(SENSITIVE_FIELD, (_match: string, field: string, token: string) => {
 			const quote = token[0] === '"' || token[0] === "'" ? token[0] : "";

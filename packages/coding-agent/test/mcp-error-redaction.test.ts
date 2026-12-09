@@ -37,3 +37,25 @@ it("fails closed on a truncated structured value rather than resuming at an embe
 	const result = redactMCPErrorText(`${prefix}"idempotency_key":"first|rest \\"escaped\"\n continuation`);
 	expect(result).toBe(`${prefix}[replay key redacted]`);
 });
+
+it("retains a JSON diagnostic and its outcome when a quoted value contains escaped quotes", () => {
+	const body = JSON.stringify({
+		outcome: "unknown",
+		message: 'Bearer\n"first \\"quoted secret\\" second" suffix',
+		request_id: "fixture-request",
+	});
+	expect(JSON.parse(redactMCPErrorText(body))).toEqual({
+		outcome: "unknown",
+		message: "Bearer [redacted] suffix",
+		request_id: "fixture-request",
+	});
+});
+
+it("does not confuse padded token68 before an escaped line break with an auth parameter", () => {
+	expect(redactMCPErrorText(String.raw`Basic first=\t\u000aDiagnostic line`)).toBe(
+		String.raw`Basic [redacted]\t\u000aDiagnostic line`,
+	);
+	expect(redactMCPErrorText(String.raw`Bearer\trealm="fixture", scopes="orders.read"`)).toBe(
+		String.raw`Bearer\trealm="fixture", scopes="orders.read"`,
+	);
+});

@@ -362,6 +362,25 @@ describe("modern Streamable HTTP binding", () => {
 		expect(relayed.message).not.toContain("protocol-param");
 		expect(analyzeAuthError(relayed, url).oauth).toMatchObject({ authorizationUrl, tokenUrl, scopes: "orders.read" });
 	});
+
+	it("preserves original challenge headers on a non-auth HTTP status", async () => {
+		const challenge = 'Bearer realm="fixture", scopes="orders.read"';
+		const { url } = serve(() =>
+			new Response("Slow down", {
+				status: 429,
+				headers: { "WWW-Authenticate": challenge, "Mcp-Auth-Server": "https://issuer.example.test" },
+			}),
+		);
+		const peer = await modernPeer(url);
+		const failure = await rejectionOf(peer.request("tools/list", { _meta: requestMeta() }));
+		if (!(failure instanceof MCPTransportError)) throw failure;
+		const relayed = decodeHostError(JSON.parse(JSON.stringify(encodeHostError(failure))));
+		expect(relayed?.code).toBe(429);
+		expect(relayed?.httpAuth).toMatchObject({
+			wwwAuthenticate: challenge,
+			mcpAuthServer: "https://issuer.example.test",
+		});
+	});
 });
 
 describe("x-mcp-header on Streamable HTTP", () => {
@@ -684,7 +703,9 @@ describe("era probe of a remote server", () => {
 			rpcError(422, body.id, -32022, "Unsupported protocol version", { supported: [MCP_PROTOCOL_VERSION] }),
 		);
 
-		expect(await mcpUpstreams.probe(httpSpec(url), realDeps())).toEqual({ era: "modern" });
+		// This fixture tests protocol recognition, not reuse of pooled sockets
+		// across short-lived loopback servers whose ephemeral ports can recur.
+		expect(await mcpUpstreams.probe(httpSpec(url, { Connection: "close" }), realDeps())).toEqual({ era: "modern" });
 		expect(seen.map(entry => entry.body.method)).toEqual(["server/discover"]);
 	});
 

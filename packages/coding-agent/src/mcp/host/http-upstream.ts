@@ -564,11 +564,11 @@ export class HttpUpstream implements MCPTransport {
 			code: status,
 			traceId,
 			httpAuth:
-				status === 401 || status === 403
+				wwwAuthenticate !== null || mcpAuthServer !== null || status === 401 || status === 403
 					? {
 							wwwAuthenticate: wwwAuthenticate ?? undefined,
 							mcpAuthServer: mcpAuthServer ?? undefined,
-							jsonBody: text.trimStart().startsWith("{") ? text : undefined,
+							jsonBody: (status === 401 || status === 403) && text.trimStart().startsWith("{") ? text : undefined,
 						}
 					: undefined,
 		});

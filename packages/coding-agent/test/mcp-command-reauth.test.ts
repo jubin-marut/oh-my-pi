@@ -37,7 +37,7 @@ const AUTH_SERVER_METADATA = "https://auth.example.com/.well-known/oauth-authori
 const MCP_SERVER_METADATA = "https://mcp.example.com/.well-known/oauth-authorization-server";
 
 const resourceMetadataChallenge = (url: string) =>
-	new Error(`HTTP 401: WWW-Authenticate: Bearer resource_metadata="${url}"`);
+	new Error(`HTTP 401: denied [WWW-Authenticate: Bearer resource_metadata="${url}"]`);
 
 /** The interrupt-key claims `/mcp` OAuth flows take through `ctx.interceptInput`. */
 function probeEscape(ctx: InteractiveModeContext) {
