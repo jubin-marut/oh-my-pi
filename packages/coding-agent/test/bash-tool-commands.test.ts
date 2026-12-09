@@ -362,6 +362,53 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		}
 	});
 
+	it("withdraws a tool call after the deadline while the tunnel is backed up", async () => {
+		const host = new FakeHost();
+		const spec = stdioSpec("fixture");
+		let effects = 0;
+		host.answer = (message, tunnel) => {
+			if (message.method !== "tools/call") return;
+			effects++;
+			tunnel.push({ id: message.id, result: { content: [{ type: "text", text: "effect recorded" }] } });
+		};
+		const link = new HostLink({ name: "fixture", spec, instance: "snapshot", roots: () => [], idleMs: 1_000, access: host });
+		const savedLogPath = process.env.OMP_APPROVAL_LOG_PATH;
+		process.env.OMP_APPROVAL_LOG_PATH = path.join(snapshotDir, "approval-prompts.jsonl");
+		const now = performance.now.bind(performance);
+		let elapsed = 0;
+		const clock = spyOn(performance, "now").mockImplementation(() => now() + elapsed);
+		try {
+			await link.connect();
+			host.tunnel.full = true;
+			await link.notify("notifications/fixture");
+			const connection: MCPServerConnection = {
+				name: "fixture",
+				config: { type: "stdio", command: spec.command, timeout: 5_000 },
+				transport: link,
+				serverInfo: { name: "fixture", version: "1" },
+				capabilities: { tools: {} },
+			};
+			const tool = new MCPTool(connection, { name: "checkpoint", inputSchema: { type: "object" } });
+			const call = tool.execute("queued-checkpoint", {}, undefined, agentContext());
+			const file = path.join(snapshotDir, "runtime-waits", `${process.pid}.json`);
+			const matches = (entry: WaitSnapshot["recent"][number]) => entry.tool_call_id === "queued-checkpoint";
+			await nextSnapshot(file, data => data.active.some(row => matches(row) && row.mcp_request_id !== null));
+
+			elapsed = 5_001;
+			host.tunnel.drain();
+
+			expect((await call).content[0]).toMatchObject({ type: "text", text: expect.stringContaining("was not sent before") });
+			const { snapshot } = await nextSnapshot(file, data => data.recent.some(matches));
+			expect(snapshot.recent.find(matches)).toMatchObject({ outcome: "timed_out", execution_outcome: "not_sent" });
+			expect(effects).toBe(0);
+		} finally {
+			clock.mockRestore();
+			if (savedLogPath === undefined) delete process.env.OMP_APPROVAL_LOG_PATH;
+			else process.env.OMP_APPROVAL_LOG_PATH = savedLogPath;
+			await link.close();
+		}
+	});
+
 	it.each([
 		{
 			label: "structured",

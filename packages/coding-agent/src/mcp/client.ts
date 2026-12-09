@@ -18,6 +18,7 @@ import {
 	MCP_STALE_OK,
 	type McpHostAccess,
 	type McpServerSpec,
+	mcpRoutingIdentity,
 	type McpUpstreamStatus,
 	OmpMeta,
 } from "./host/contract";
@@ -43,6 +44,7 @@ import type {
 	MCPPrompt,
 	MCPPromptsListResult,
 	MCPClientCapabilities,
+	MCPRequestOptions,
 	MCPResource,
 	MCPResourceReadResult,
 	MCPResourcesListResult,
@@ -590,14 +592,40 @@ async function requestWithInput<T>(
 	const resolvers = askResolvers(connection, method, options);
 	const capabilities: MCPClientCapabilities = {};
 	for (const ask of Object.keys(resolvers) as MCPAskMethod[]) Object.assign(capabilities, MCP_ASK_CAPABILITIES[ask]);
-	const requestOptions = { ...options, capabilities };
 	let attempt = params;
-	const upstream = method === "tools/call" ? upstreamOf(connection) : undefined;
+	const transport = connection.transport;
+	const link = transport instanceof HostLink ? transport : undefined;
+	const spec = link?.spec;
+	const upstream = link?.upstreamIdentity;
+	let continuing = false;
+	const checkAttachment = () => {
+		if (!continuing) return;
+		if (
+			connection.transport !== transport ||
+			(link &&
+				(!link.connected ||
+					link.upstreamIdentity !== upstream ||
+					(spec !== undefined && spec !== link.spec && mcpRoutingIdentity(spec) !== mcpRoutingIdentity(link.spec))))
+		) {
+			throw new McpUpstreamChangedError();
+		}
+	};
+	const requestOptions: MCPRequestOptions = {
+		...options,
+		capabilities,
+		beforeSend: () => {
+			checkAttachment();
+			return options?.beforeSend?.() ?? true;
+		},
+	};
 	for (let round = 0; round < MCP_MAX_ROUND_TRIPS; round++) {
+		checkAttachment();
 		if (upstream?.pid !== undefined && upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
-		const result = await connection.transport.request<T | MCPInputRequiredResult>(method, attempt, requestOptions);
+		const result = await transport.request<T | MCPInputRequiredResult>(method, attempt, requestOptions);
 		if (upstream?.pid !== undefined && upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
 		if (resultTypeOf(result) === "complete") return result as T;
+		continuing = true;
+		options?.onInputRequired?.();
 		const { inputRequests, requestState } = result as MCPInputRequiredResult;
 		if (inputRequests === undefined && requestState === undefined) {
 			throw new Error(`MCP server "${connection.name}" asked for input on ${method} without saying which`);

@@ -147,6 +147,11 @@ export function mcpToolTimeoutMessage(label: string, limitMs: number, connection
 	return `result unknown: MCP ${label} did not answer within ${limitMs / 1000} s (connection: ${connection})`;
 }
 
+/** The local deadline passed before the transport was given the request. */
+export function mcpToolNotSentTimeoutMessage(label: string, limitMs: number, connection: string): string {
+	return `MCP ${label} was not sent before its ${limitMs / 1000} s deadline (connection: ${connection})`;
+}
+
 /** Prevent replay once a request may have reached the server. */
 export function nonRetryableMCPTransportError(error: MCPTransportError): MCPTransportError {
 	if (!error.retryable) return error;
@@ -574,7 +579,7 @@ function nextStep(error: MCPTransportError): string {
 }
 
 /** Render an MCP tool failure as stable, actionable diagnostic fields. */
-export function formatMCPToolFailure(error: unknown, serverName: string, toolName: string): string {
+export function formatMCPToolFailure(error: unknown, serverName: string, toolName: string, outcomeUnknown = false): string {
 	const diagnostic =
 		error instanceof MCPTransportError
 			? error
@@ -586,12 +591,18 @@ export function formatMCPToolFailure(error: unknown, serverName: string, toolNam
 		`transport: ${diagnostic.transport}`,
 		`stage: ${diagnostic.stage}`,
 		`failure: ${diagnostic.failure}`,
-		`retryable: ${diagnostic.retryable ? "yes" : "no"}`,
-		`message: ${diagnostic.message}`,
+		`retryable: ${!outcomeUnknown && diagnostic.retryable ? "yes" : "no"}`,
+		`message: ${
+			outcomeUnknown && diagnostic.failure === "timeout" && diagnostic.stage === "connect"
+				? "The continuation did not reach the transport before its deadline."
+				: diagnostic.message
+		}`,
 	];
 	if (diagnostic.code !== undefined) lines.push(`code: ${String(diagnostic.code)}`);
 	if (diagnostic.traceId !== undefined) lines.push(`trace_id: ${diagnostic.traceId}`);
 	if (diagnostic.data !== undefined) lines.push(`data: ${diagnostic.data}`);
-	lines.push(`next: ${nextStep(diagnostic)}`);
+	lines.push(outcomeUnknown
+		? "next: result unknown. The tool may already have run; check its effect before retrying."
+		: `next: ${nextStep(diagnostic)}`);
 	return lines.join("\n");
 }

@@ -162,6 +162,16 @@ export function mcpPublicIdentity(spec: McpServerSpec): string {
 	return spec.transport === "stdio" ? mcpIdentity(spec) : sha256([spec.transport, spec.url]);
 }
 
+/** Route reached by a tool invocation, independent of refreshable HTTP credentials. */
+export function mcpRoutingIdentity(spec: McpServerSpec): string {
+	if (spec.transport === "stdio") return `${spec.stateful === true}:${mcpIdentity(spec)}`;
+	const headers = lowercaseKeys(spec.headers);
+	for (const name of ["authorization", "proxy-authorization", "cookie", "api-key", "x-api-key", "x-auth-token"]) {
+		delete headers[name];
+	}
+	return sha256([spec.transport, spec.url, spec.stateful === true, spec.headerPolicy, headers]);
+}
+
 /**
  * Unit key of the upstream `instance` reaches. Every session shares the one
  * modern unit; a handshake-era unit belongs to a single MCP manager.

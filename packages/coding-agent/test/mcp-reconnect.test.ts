@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { connectToServer, listTools } from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { buildServerSpec, callTool, connectToServer, listTools } from "@oh-my-pi/pi-coding-agent/mcp/client";
 import {
 	createMCPJsonRpcError,
 	MCPTransportError,
@@ -11,6 +11,7 @@ import {
 import { MCP_HOST_ERROR_CODE } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
+import { MCP_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPReconnect } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import {
@@ -584,7 +585,7 @@ describe("MCPTool.execute retry on connection error", () => {
  * A handshake-era remote server, Streamable HTTP or HTTP+SSE, that counts the
  * tool calls reaching it.
  */
-function startRemoteServer(type: "http" | "sse") {
+function startRemoteServer(type: "http" | "sse", withForm = false) {
 	const encoder = new TextEncoder();
 	const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
 	const seen = { toolCalls: 0 };
@@ -607,10 +608,13 @@ function startRemoteServer(type: "http" | "sse") {
 				);
 			}
 			if (request.method !== "POST") return new Response(null, { status: 200 });
-			const message = (await request.json()) as { id?: string | number; method: string };
+			const message = (await request.json()) as { id?: string | number; method: string; params?: { requestState?: string } };
 			if (message.id === undefined) return new Response(null, { status: 202 });
 			let result: unknown = {};
 			switch (message.method) {
+				case "server/discover":
+					if (withForm) result = { supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } };
+					break;
 				case "initialize":
 					result = {
 						protocolVersion: "2025-03-26",
@@ -622,8 +626,22 @@ function startRemoteServer(type: "http" | "sse") {
 					result = { tools: [TOOL_DEF] };
 					break;
 				case "tools/call":
-					seen.toolCalls++;
-					result = toolCallResult("recovered");
+					if (withForm && message.params?.requestState === undefined) {
+						seen.toolCalls++;
+						result = {
+							resultType: "input_required",
+							requestState: "resume",
+							inputRequests: {
+								confirm: {
+									method: "elicitation/create",
+									params: { message: "Continue?", requestedSchema: { type: "object", properties: {} } },
+								},
+							},
+						};
+					} else {
+						if (!withForm) seen.toolCalls++;
+						result = toolCallResult("recovered");
+					}
 					break;
 			}
 			const response = { jsonrpc: "2.0", id: message.id, result };
@@ -648,7 +666,7 @@ describe("a remote tool call that fails before it is sent", () => {
 		await disposeLocalMcpHost();
 	});
 
-	it("does not send an old tool invocation to a new HTTP endpoint serving the same tool", async () => {
+	it.each(["endpoint", "workspace", "OAuth token"] as const)("fences a detached HTTP invocation when the %s changes", async changed => {
 		const originalServer = startRemoteServer("http");
 		const replacementServer = startRemoteServer("http");
 		let original: MCPServerConnection | undefined;
@@ -659,17 +677,89 @@ describe("a remote tool call that fails before it is sent", () => {
 			await originalServer.stop();
 			await replacementServer.stop();
 		};
-		original = await connectToServer("remote", { type: "http", url: originalServer.url });
-		replacement = await connectToServer("remote", { type: "http", url: replacementServer.url });
+		original = await connectToServer("remote", {
+			type: "http",
+			url: originalServer.url,
+			headers: { "X-Workspace": "blue", Authorization: "Bearer old" },
+		});
+		replacement = await connectToServer("remote", {
+			type: "http",
+			url: changed === "endpoint" ? replacementServer.url : originalServer.url,
+			headers: { "x-workspace": changed === "workspace" ? "green" : "blue", authorization: "Bearer refreshed" },
+		});
 		await listTools(original);
 		await listTools(replacement);
 		const reconnect = vi.fn(async () => replacement ?? null);
 		const tool = new MCPTool(original, TOOL_DEF, reconnect);
 		await original.transport.close();
 		const result = await tool.execute("old-call", { stale: true }, noop, noCtx);
-		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringMatching(/MCP upstream changed.*was not sent/) });
+		if (changed === "OAuth token") {
+			expect(result.content).toEqual([{ type: "text", text: "recovered" }]);
+			expect(originalServer.seen.toolCalls).toBe(1);
+		} else {
+			expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringMatching(/MCP upstream changed.*was not sent/) });
+			expect(originalServer.seen.toolCalls + replacementServer.seen.toolCalls).toBe(0);
+		}
 		expect(reconnect).toHaveBeenCalledTimes(1);
-		expect(replacementServer.seen.toolCalls).toBe(0);
+	});
+
+	it("does not forward request state or answers after an HTTP link is retargeted during elicitation", async () => {
+		const original = startRemoteServer("http", true);
+		const replacement = startRemoteServer("http");
+		const config = { type: "http" as const, url: original.url };
+		const connection = await connectToServer("remote", config);
+		cleanup = async () => {
+			await connection.transport.close();
+			await original.stop();
+			await replacement.stop();
+		};
+		const elicit = vi.fn(async () => {
+			await connection.transport.retarget(buildServerSpec({ ...config, url: replacement.url }));
+			return { action: "accept" as const, content: {} };
+		});
+		await expect(callTool(connection, TOOL_DEF.name, {}, { elicit })).rejects.toThrow("MCP upstream changed");
+		expect(elicit).toHaveBeenCalledTimes(1);
+		expect(original.seen.toolCalls).toBe(1);
+		expect(replacement.seen.toolCalls).toBe(0);
+	});
+
+	it.each(["ready", "never resolves"] as const)("does not restart a partially delivered HTTP invocation when reconnect is %s", async availability => {
+		const remote = startRemoteServer("http", true);
+		let connection: MCPServerConnection | undefined;
+		cleanup = async () => {
+			await connection?.transport.close();
+			await remote.stop();
+		};
+		const connected = await connectToServer("remote", { type: "http", url: remote.url, timeout: 500 });
+		connection = connected;
+		await listTools(connected);
+
+		let refusals = 0;
+		const send = globalThis.fetch;
+		vi.spyOn(globalThis, "fetch").mockImplementation(
+			asGlobalFetch(async (input, init) => {
+				if (refusals === 0 && typeof init?.body === "string" && init.body.includes('"requestState":"resume"')) {
+					refusals++;
+					throw Object.assign(new TypeError("Connection refused"), { code: "ECONNREFUSED" });
+				}
+				return send(input, init);
+			}),
+		);
+		const reconnect = vi.fn(async () =>
+			availability === "ready" ? connected : Promise.withResolvers<MCPServerConnection>().promise,
+		);
+		const dialog = vi.fn(async () => ({ data: {} }));
+		const ctx = { hasUI: true, ui: { declinableFormDialog: dialog } } as Parameters<MCPTool["execute"]>[3];
+		const result = await new MCPTool(connected, TOOL_DEF, reconnect).execute("input-rounds", {}, noop, ctx);
+		expect(refusals).toBe(1);
+		expect(result.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringMatching(/result unknown.*may already have run/),
+		});
+		expect(result.content[0]).not.toMatchObject({ text: expect.stringContaining("was not sent") });
+		expect(remote.seen.toolCalls).toBe(1);
+		expect(dialog).toHaveBeenCalledTimes(1);
+		expect(reconnect).not.toHaveBeenCalled();
 	});
 
 	for (const type of ["http", "sse"] as const) {
