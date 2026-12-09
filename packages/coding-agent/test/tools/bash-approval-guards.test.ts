@@ -597,6 +597,138 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			).toBe("prompt");
 		});
 	});
+	it.each([
+		["git -C", (repo: string) => `git -C ${repo} push`],
+		["leading absolute cd", (repo: string) => `cd ${repo} && git push`],
+		["leading relative cd", (repo: string) => `cd ${path.basename(repo)} && git push`],
+	] as const)("preserves the feature push proof with output-only redirects and %s", async (_form, prefix) => {
+		await withGitRepo(async (repo, git) => {
+			for (const branch of ["main", "staging", "prod"]) git(["branch", branch]);
+			git(["tag", "v1"]);
+			git(["remote", "add", "other", "https://example.invalid/other.git"]);
+			const bash = createBashTool(
+				{
+					"bash.patterns": [
+						{ match: "git push *", approval: "prompt" },
+						{ match: "git -* push *", approval: "prompt" },
+					],
+				},
+				{ cwd: path.dirname(repo) },
+			);
+			const push = prefix(repo);
+			const feature = "-u origin feature/topic";
+			for (const redirect of ["", " 2>&1", " 1>&2", " >&2", " 2>/dev/null", " 2>/dev/null 1>&2"]) {
+				const command = `${push} ${feature}${redirect}`;
+				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("allow");
+			}
+			for (const args of [
+				"origin main",
+				"origin staging",
+				"origin prod",
+				"--force origin feature/topic",
+				"--no-verify origin feature/topic",
+				"--tags origin",
+				"origin refs/tags/v1",
+				"origin :feature/topic",
+				"--delete origin prod",
+				"other feature/topic",
+				"origin $BRANCH",
+			]) {
+				const command = `${push} ${args} 2>&1`;
+				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("prompt");
+			}
+			for (const redirect of ["2>push.log", ">&push.log", "2>&1 >push.log", "&>push.log"]) {
+				const command = `${push} ${feature} ${redirect}`;
+				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("prompt");
+			}
+		});
+	});
+	it("preserves an independent prompt in a chain with a proven feature push", async () => {
+		await withGitRepo(async repo => {
+			for (const allowCompound of [false, true]) {
+				const bash = createBashTool(
+					{
+						"bash.allowCompoundCommands": allowCompound,
+						"bash.patterns": [
+							{ match: "git push *", approval: "prompt" },
+							{ match: "git -* push *", approval: "prompt" },
+							{ match: "echo review", approval: "prompt" },
+							{ match: "git push * --quiet", approval: "prompt" },
+						],
+					},
+					{ cwd: path.dirname(repo) },
+				);
+				for (const [command, policy] of [
+					[`git -C ${repo} push origin feature/topic 2>&1 && echo review`, "prompt"],
+					[`cd ${repo} && git push origin feature/topic && echo review`, "prompt"],
+					[`cd ${repo} && git push origin feature/topic 2>&1 && echo review`, "prompt"],
+					[`echo review && git -C ${repo} push origin feature/topic 2>&1`, "prompt"],
+					[`git -C ${repo} push origin feature/topic 2>&1 && git -C ${repo} log --grep push HEAD`, "prompt"],
+					[`cd ${repo} && git push origin feature/topic --quiet 2>&1`, "prompt"],
+					[`git -C ${repo} push origin feature/topic 2>&1 && echo "$(echo review)"`, "prompt"],
+					[`git -C ${repo} push origin feature/topic 2>&1 && echo done`, "allow"],
+				] as const) {
+					expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe(policy);
+				}
+				const command = `git -C ${repo} push origin feature/topic 2>&1 && echo done`;
+				expect((await resolveApproval(bash, { command }, "always-ask")).policy).toBe("prompt");
+			}
+		});
+	});
+	it("exempts only the leading cd that proves the push's directory from the approval mode", async () => {
+		await withGitRepo(async repo => {
+			const bash = createBashTool(
+				{
+					"bash.patterns": [
+						{ match: "git push *", approval: "prompt" },
+						{ match: "git -* push *", approval: "prompt" },
+					],
+				},
+				{ cwd: path.dirname(repo) },
+			);
+			const push = "push origin feature/topic 2>&1";
+			for (const [command, strictPolicy] of [
+				[`git -C ${repo} ${push} && cd ..`, "prompt"],
+				[`cd ${repo} && git ${push} && cd ${repo}`, "prompt"],
+				[`cd ${repo} && git -C ${repo} ${push}`, "prompt"],
+				[`cd ${repo} && git ${push}`, "allow"],
+				[`cd ${repo} && git -C . ${push}`, "allow"],
+			] as const) {
+				expect((await resolveApproval(bash, { command }, "always-ask")).policy, command).toBe(strictPolicy);
+				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("allow");
+			}
+		});
+	});
+	it("keeps assignment-only and redirect-only clauses subject to the approval mode", async () => {
+		await withGitRepo(async repo => {
+			const bash = createBashTool(
+				{ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] },
+				{ cwd: path.dirname(repo) },
+			);
+			const push = `git -C ${repo} push origin feature/topic`;
+			for (const command of [
+				`${push} 2>&1 && X=1`,
+				`${push} 2>&1 && > f`,
+				`${push} 2>&1 && >f`,
+				`${push}; X=1`,
+			]) {
+				expect((await resolveApproval(bash, { command }, "always-ask")).policy, command).toBe("prompt");
+				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("allow");
+			}
+		});
+	});
+	it("does not infer a cwd from a non-leading, expanded, or non-conditional cd before an output-redirected push", async () => {
+		await withGitRepo(async repo => {
+			const bash = createBashTool(
+				{ "bash.patterns": [{ match: "git push *", approval: "prompt" }] },
+				{ cwd: path.dirname(repo) },
+			);
+			for (const setup of ["cd $VAR &&", `cd ${repo}* &&`, `cd ${repo};`, `true && cd ${repo} &&`]) {
+				const command = `${setup} git push -u origin feature/topic 2>&1`;
+				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("prompt");
+			}
+		});
+	});
 	it("allows atomic multi-refspec commit-SHA feature pushes with exact force-with-lease, while prompting protected targets", async () => {
 		await withGitRepo(async (cwd, git) => {
 			const sha = git(["rev-parse", "HEAD"]).trim();

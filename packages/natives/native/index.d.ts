@@ -1413,6 +1413,8 @@ export interface ApprovalAndClause {
   simple?: ApprovalSimpleCommand
   /** A single safely redirected simple command, with operand uncertainty retained. */
   redirectedSimple?: ApprovalSimpleCommand
+  /** All redirects on `redirected_simple` only route stdout/stderr. */
+  outputOnlyRedirects: boolean
   syntacticallyStateful: boolean
   stageCommands: Array<Array<string>>
   restrictionSegments: Array<string>
@@ -1766,6 +1768,8 @@ export interface BashApprovalAnalysis {
   hasControlChars: boolean
   hasComment: boolean
   single?: ApprovalSimpleCommand
+  /** A single simple command with only literal stdout/stderr redirects. */
+  outputRedirectedSingle?: ApprovalSimpleCommand
   andChain?: Array<ApprovalAndClause>
   restrictionSegments: Array<string>
   restrictionIncomplete: boolean

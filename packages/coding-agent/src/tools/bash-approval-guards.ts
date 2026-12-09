@@ -14,6 +14,7 @@ interface ApprovalDirectory {
 	directory: string | undefined;
 	sawSymlink: boolean;
 	uncertain: boolean;
+	leadingCd?: string;
 }
 
 interface GitApprovalCommand {
@@ -23,6 +24,7 @@ interface GitApprovalCommand {
 	searchPath: string | undefined;
 	home: string | undefined;
 	directory: string | undefined;
+	leadingCd?: string;
 	configOverride: boolean;
 	repositoryOverride: boolean;
 	pathUncertain: boolean;
@@ -42,6 +44,8 @@ export interface SemanticBashGuardInput {
 	basePromptMatch?: string;
 	baseAllowMatch?: string;
 	matchesPattern: (text: string, pattern: string) => boolean;
+	/** Remove only broad push prompts accounted for by these proven shell units. */
+	reviewFeaturePushPrompts?: (provenPushes: readonly string[], setupCd: string | undefined) => SemanticBashGuardResult;
 	cliPolicies?: BashCliPolicies;
 	/** Reports the resolution assumptions an automatically allowed call must use. */
 	resolution?: {
@@ -81,7 +85,7 @@ function advanceApprovalDirectory(state: ApprovalDirectory, target: string): App
 		if (components.includes("..") || (error as NodeJS.ErrnoException).code !== "ENOENT") uncertain = true;
 	}
 	if (sawSymlink && components.includes("..")) uncertain = true;
-	return { directory: path.resolve(raw), sawSymlink, uncertain };
+	return { ...state, directory: path.resolve(raw), sawSymlink, uncertain };
 }
 
 function detectUnknownArgvIndices(simple: ApprovalSimpleCommand): number[] {
@@ -156,6 +160,7 @@ function normalizeGitApprovalArgv(
 			searchPath,
 			home,
 			directory,
+			leadingCd: location.leadingCd,
 			configOverride,
 			repositoryOverride,
 			pathUncertain: location.uncertain,
@@ -689,6 +694,10 @@ interface CommandUnit {
 	assignNames: readonly string[];
 	unknown: readonly number[];
 	strictlyLiteral: boolean;
+	/** Native argv is literal and its redirects only route stdout/stderr. */
+	literalOutputRedirects?: boolean;
+	/** Original first pipeline stage, before removing its output routing. */
+	pushPolicyText?: string;
 	directory: ApprovalDirectory;
 	gitExecutionUncertain?: boolean;
 	unprovenPipelineInput?: boolean;
@@ -861,10 +870,11 @@ function parseOutputFilterPipeline(
 	text: string,
 	directory: string | undefined,
 	{ dialect, searchPath }: Pick<SemanticBashGuardInput, "dialect" | "searchPath">,
-): ApprovalSimpleCommand[] | undefined {
+): { stages: ApprovalSimpleCommand[]; firstSource: string } | undefined {
 	if (!text.includes("|")) return undefined;
 	const tokens = lexShellCommand(text);
 	const stages: ApprovalSimpleCommand[] = [];
+	let firstSource = "";
 	let stageText = "";
 	const finishStage = () => {
 		const parsed = analyzeBashApproval(stageText, dialect);
@@ -893,6 +903,7 @@ function parseOutputFilterPipeline(
 		const token = tokens[i]!;
 		if (token.kind === "separator") {
 			if (token.raw.trim() === "|") {
+				if (stages.length === 0) firstSource = text.slice(0, token.start).trim();
 				if (!finishStage()) return undefined;
 				continue;
 			}
@@ -904,7 +915,7 @@ function parseOutputFilterPipeline(
 		}
 		stageText += token.raw;
 	}
-	return stages.length > 0 && finishStage() ? stages : undefined;
+	return stages.length > 0 && finishStage() ? { stages, firstSource } : undefined;
 }
 
 function simpleCommandUnit(
@@ -1050,16 +1061,21 @@ function unknownShellDirectory(dir: ApprovalDirectory): ApprovalDirectory {
 	return { directory: undefined, sawSymlink: dir.sawSymlink, uncertain: true };
 }
 
-function directoryAfterCd(unit: CommandUnit, dir: ApprovalDirectory): ApprovalDirectory {
+function directoryAfterCd(unit: CommandUnit, dir: ApprovalDirectory, leadingLiteral = false): ApprovalDirectory {
 	const target = unit.argv[1];
-	return unit.argv[0] === "cd" &&
-		unit.strictlyLiteral &&
-		unit.assignNames.length === 0 &&
-		unit.argv.length === 2 &&
-		target &&
-		!/^(?:-|[+-]\d+$)/u.test(target)
-		? advanceApprovalDirectory(dir, target)
-		: unknownShellDirectory(dir);
+	if (
+		unit.argv[0] !== "cd" ||
+		!unit.strictlyLiteral ||
+		unit.assignNames.length > 0 ||
+		unit.argv.length !== 2 ||
+		!target ||
+		/^(?:-|[+-]\d+$)/u.test(target)
+	) {
+		return unknownShellDirectory(dir);
+	}
+	const next = advanceApprovalDirectory(dir, target);
+	next.leadingCd = leadingLiteral && !next.uncertain ? unit.text : undefined;
+	return next;
 }
 
 function isSequentialSeparator(separator: string): boolean {
@@ -1231,6 +1247,28 @@ export function extractCommandUnits(
 		});
 		return { units, sawNonLiteralChain: false };
 	}
+	const outputRedirected = analysis?.outputRedirectedSingle;
+	if (
+		outputRedirected &&
+		path.basename(outputRedirected.argv[0] ?? "") === "git" &&
+		outputRedirected.argv.includes("push") &&
+		analysis?.valid &&
+		!options.splitRedirects &&
+		!analysis.hasComment &&
+		!analysis.hasControlChars &&
+		!analysis.restrictionIncomplete
+	) {
+		units.push({
+			text: outputRedirected.text,
+			argv: outputRedirected.argv,
+			assignNames: outputRedirected.assignNames,
+			unknown: redirectedUnknownArgvIndices(outputRedirected),
+			strictlyLiteral: false,
+			literalOutputRedirects: outputRedirected.strictlyLiteral,
+			directory: initialDir,
+		});
+		return { units, sawNonLiteralChain: true };
+	}
 	// Native analysis exposes && clauses, but not an andChain for a standalone pipeline.
 	const standalone =
 		analysis?.valid && !analysis.andChain && !analysis.hasComment && !analysis.hasControlChars &&
@@ -1239,7 +1277,17 @@ export function extractCommandUnits(
 			: undefined;
 	const clauses =
 		analysis?.andChain ??
-		(standalone ? [{ text: command, simple: null, redirectedSimple: undefined, stageCommands: [], syntacticallyStateful: false }] : undefined);
+		(standalone
+			? [
+					{
+						text: command,
+						simple: null,
+						redirectedSimple: undefined,
+						outputOnlyRedirects: false,
+						stageCommands: [],
+					},
+				]
+			: undefined);
 	if (analysis?.valid && clauses && !analysis.hasComment) {
 		let dir = initialDir;
 		let sawNonLiteralChain = false;
@@ -1257,7 +1305,7 @@ export function extractCommandUnits(
 			const pipeline = clause.simple
 				? undefined
 				: (standalone ?? parseOutputFilterPipeline(clause.text, dir.directory, options));
-			const simple = clause.simple ?? pipeline?.[0];
+			const simple = clause.simple ?? pipeline?.stages[0];
 			if (simple) {
 				if (simple.argv.length === 0) {
 					const bindings = leadingLiteralAssignments(lexShellCommand(clause.text));
@@ -1273,14 +1321,15 @@ export function extractCommandUnits(
 					sourceStart >= 0 && offset >= 0 ? sourceStart + offset : -1,
 				);
 				unit.gitExecutionUncertain = gitExecutionUncertain;
+				if (pipeline) unit.pushPolicyText = pipeline.firstSource;
 				const effect = commandShellEffect(unit);
 				gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
 				units.push(unit);
 				if (unit.argv[0] === "cd" && !unit.strictlyLiteral) sawNonLiteralChain = true;
 				if (pipeline) {
-					appendOutputFilterUnits(units, pipeline, dir);
+					appendOutputFilterUnits(units, pipeline.stages, dir);
 				} else if (effect === "directory") {
-					dir = directoryAfterCd(unit, dir);
+					dir = directoryAfterCd(unit, dir, i === 0 && simple.strictlyLiteral);
 				} else if (effect === "unknown") {
 					dir = unknownShellDirectory(dir);
 				}
@@ -1295,6 +1344,11 @@ export function extractCommandUnits(
 						assignNames: redirected.assignNames,
 						unknown,
 						strictlyLiteral: false,
+						literalOutputRedirects:
+							clause.outputOnlyRedirects &&
+							!analysis.restrictionIncomplete &&
+							redirected.strictlyLiteral &&
+							(dir === initialDir || dir.leadingCd !== undefined),
 						directory: dir,
 						gitExecutionUncertain,
 					});
@@ -1479,15 +1533,16 @@ export function extractCommandUnits(
 			if (pipeline) {
 				const prefix = tokens.slice(0, start).map(t => t.raw).join("");
 				if (start === 0 || analyzeBashApproval(`${prefix}:`, options.dialect).valid) {
-					const stage = pipeline[0]!;
+					const stage = pipeline.stages[0]!;
 					const offset = text.indexOf(stage.text);
 					const unit = simpleCommandUnit(
 						stage, stage.text, dir, literalVars, recordSite,
 						offset < 0 ? -1 : tokens[start]!.start + offset,
 					);
 					unit.gitExecutionUncertain = gitExecutionUncertain;
+					unit.pushPolicyText = pipeline.firstSource;
 					units.push(unit);
-					appendOutputFilterUnits(units, pipeline, dir);
+					appendOutputFilterUnits(units, pipeline.stages, dir);
 					const effect = commandShellEffect(unit);
 					gitExecutionUncertain ||= effect === "unknown" || effect === "variables";
 					nextSegment = rawSegments[after - 1]!.index + 1;
@@ -1629,14 +1684,15 @@ export function isBroadRmForcePrompt(match: string): boolean {
 	return match === RM_HOME_FORCE_PROMPT || /^rm -\*f\* (?:\*~(?:\/\*)?|\*\$(?:HOME|\{HOME\})\*)$/u.test(match);
 }
 
+export function isBroadGitPushPrompt(match: string): boolean {
+	return /^(?:git (?:-\* )?push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
+}
+
 function isBroadGitPromptRule(
 	match: string,
-	safeKind: "config" | "push" | "worktree" | "worktree-discard" | "worktree-force-remove",
+	safeKind: "config" | "worktree" | "worktree-discard" | "worktree-force-remove",
 ): boolean {
 	if (safeKind === "config") return /^git config(?: \*)?$/u.test(match);
-	if (safeKind === "push") {
-		return /^(?:git (?:-\* )?push(?: \*)?|git push --force-with-lease(?:=\*:\*)? origin \*)$/u.test(match);
-	}
 	if (safeKind === "worktree-discard") {
 		return /^git (?:-C \* )?(?:reset\*?--hard\*?|restore(?: \*)?|checkout --(?: \*)?)$/u.test(match);
 	}
@@ -1689,7 +1745,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	const readOnlyGitSpellings: string[] = [];
 	let nonCdUnits = 0;
 	let allUnitsSafe = true;
-	let gitPushCount = 0;
+	const provenPushes: string[] = [];
+	let setupCd: string | undefined;
 	let allGitPushesSafe = true;
 	let gitDiscardCount = 0;
 	let allGitDiscardsInWorktree = true;
@@ -1795,7 +1852,6 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		}
 
 		if (sub === "push") {
-			gitPushCount++;
 			if (unit.gitExecutionUncertain || hasProtectedEnv) {
 				return { kind: "prompt", reason: "git push (uncertain shell executable or environment)" };
 			}
@@ -1811,8 +1867,10 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 				allUnitsSafe = false;
 				continue;
 			}
-			if (strictlyLiteral && cleanEnv && pushAssessment === "safe") {
+			if ((strictlyLiteral || unit.literalOutputRedirects) && cleanEnv && pushAssessment === "safe") {
 				safeKinds.add("push");
+				provenPushes.push(unit.pushPolicyText ?? unit.text);
+				setupCd ??= git.leadingCd;
 				continue;
 			}
 			allGitPushesSafe = false;
@@ -1882,8 +1940,8 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 	}
 	if (input.baseKind === "prompt" && input.basePromptMatch && nonCdUnits > 0) {
 		const promptMatch = input.basePromptMatch;
-		if (gitPushCount > 0 && allGitPushesSafe && isBroadGitPromptRule(promptMatch, "push")) {
-			return { kind: "allow" };
+		if (provenPushes.length > 0 && allGitPushesSafe && isBroadGitPushPrompt(promptMatch)) {
+			return input.reviewFeaturePushPrompts?.(provenPushes, setupCd) ?? { kind: "none" };
 		}
 		if (gitDiscardCount > 0 && allGitDiscardsInWorktree && isBroadGitPromptRule(promptMatch, "worktree-discard")) {
 			return { kind: "allow" };
@@ -1900,7 +1958,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 		}
 		if (allUnitsSafe && safeKinds.size === 1) {
 			const [only] = safeKinds;
-			if (only === "config" || only === "push" || only === "worktree") {
+			if (only === "config" || only === "worktree") {
 				if (isBroadGitPromptRule(promptMatch, only)) return { kind: "allow" };
 			}
 			if (only === "readonly" && readOnlyGitSpellings.every(s => !input.matchesPattern(s, promptMatch))) {

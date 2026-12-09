@@ -16,6 +16,7 @@
 - Bash commands require approval before piping into a stage that cannot be proven safe; trusted read-only filters still work without an extra prompt.
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.
 - Proven-safe Git feature pushes no longer prompt just because tests or repository scripts run first in the same worktree.
+- Proven-safe Git feature pushes no longer prompt just for combining stdout and stderr or discarding stderr, including after a leading `cd <worktree> &&`.
 - Bash prompt rules no longer mistake `HEAD` in a later read-only command for the destination of a feature push.
 - Bash allow rules for `rm`, `rmdir`, and `unlink` now require approval for any path that is not individually allowed or cannot be determined before execution.
 - Bash checks each literal path in `rm -f` as if it were passed to plain `rm` when `-f` is the sole flag. Existing denies and prompts for protected paths still apply.

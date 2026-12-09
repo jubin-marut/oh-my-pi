@@ -244,6 +244,8 @@ pub struct ApprovalAndClause {
 	pub simple:                 Option<ApprovalSimpleCommand>,
 	/// A single safely redirected simple command, with operand uncertainty retained.
 	pub redirected_simple:      Option<ApprovalSimpleCommand>,
+	/// All redirects on `redirected_simple` only route stdout/stderr.
+	pub output_only_redirects: bool,
 	pub syntactically_stateful: bool,
 	pub stage_commands:         Vec<Vec<String>>,
 	pub restriction_segments:   Vec<String>,
@@ -255,6 +257,7 @@ impl From<CoreApprovalAndClause> for ApprovalAndClause {
 			text:                   v.text,
 			simple:                 v.simple.map(Into::into),
 			redirected_simple:      v.redirected_simple.map(Into::into),
+			output_only_redirects: v.output_only_redirects,
 			syntactically_stateful: v.syntactically_stateful,
 			stage_commands:         v.stage_commands,
 			restriction_segments:   v.restriction_segments,
@@ -269,6 +272,8 @@ pub struct BashApprovalAnalysis {
 	pub has_control_chars:      bool,
 	pub has_comment:            bool,
 	pub single:                 Option<ApprovalSimpleCommand>,
+	/// A single simple command with only literal stdout/stderr redirects.
+	pub output_redirected_single: Option<ApprovalSimpleCommand>,
 	pub and_chain:              Option<Vec<ApprovalAndClause>>,
 	pub restriction_segments:   Vec<String>,
 	pub restriction_incomplete: bool,
@@ -283,6 +288,7 @@ impl From<CoreBashApprovalAnalysis> for BashApprovalAnalysis {
 			has_control_chars:      v.has_control_chars,
 			has_comment:            v.has_comment,
 			single:                 v.single.map(Into::into),
+			output_redirected_single: v.output_redirected_single.map(Into::into),
 			and_chain:              v.and_chain.map(|c| c.into_iter().map(Into::into).collect()),
 			restriction_segments:   v.restriction_segments,
 			restriction_incomplete: v.restriction_incomplete,
