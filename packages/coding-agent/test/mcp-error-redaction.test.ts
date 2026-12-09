@@ -87,14 +87,26 @@ it.each([
 it("keeps allowed params from each combined authentication challenge", () => {
 	const value = [
 		"HTTP/1.1 401 Unauthorized",
-		'WWW-Authenticate: Basic realm="fixture, Bearer scopes=not-a-separate-challenge", password="fixture-private", Bearer scope="tools.read", error="insufficient_scope", resource_metadata="https://fixture.test/metadata?token=fixture-private"',
+		'WWW-Authenticate: Basic realm="fixture, Bearer scopes=not-a-separate-challenge", password="fixture-private", Bearer scope="tools.read,tools.write", error="insufficient_scope", resource_metadata="https://fixture.test/metadata?token=fixture-private"',
 		"",
 		'{"status":401}',
 	].join("\r\n");
 	const text = redactMCPErrorText(value);
-	expect(text).toContain('Basic realm="fixture, Bearer scopes=not-a-separate-challenge", [redacted], Bearer scope="tools.read"');
+	expect(text).toContain('Basic realm="fixture, Bearer scopes=not-a-separate-challenge", [redacted], Bearer scope="tools.read,tools.write"');
 	expect(text).toContain('error="insufficient_scope", resource_metadata="https://fixture.test/metadata"');
 	expect(text).not.toContain("fixture-private");
+});
+
+it.each([
+	'Bearer realm="fixture-secret-first", scope="fixture-secret-unterminated',
+	'Basic realm="fixture-secret-first"fixture-junk, Bearer scope="fixture-secret-second"',
+])("withholds the entire malformed authentication header", challenge => {
+	const value = `HTTP 401 Unauthorized\nWWW-Authenticate: ${challenge}\n\n{"status":401}`;
+	const normalized = normalizeMCPTransportError(new Error(value), { transport: "http", stage: "receive" });
+	const formatted = formatMCPToolFailure(normalized, "fixture", "checkpoint");
+	expect(redactMCPErrorText(value)).toBe('HTTP 401\nWWW-Authenticate: [redacted]\n\n{"status":401}');
+	expect(formatted).toContain('WWW-Authenticate: [redacted]\n\n{"status":401}');
+	expect(formatted).not.toContain("fixture-secret");
 });
 
 it("retains a JSON diagnostic and its outcome when a quoted value contains escaped quotes", () => {

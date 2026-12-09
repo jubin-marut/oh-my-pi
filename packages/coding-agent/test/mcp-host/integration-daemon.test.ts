@@ -418,22 +418,29 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 		}
 	}, 3_000);
 
-	it.each(["control retry", "tunnel handshake"])("rechecks the active MCP daemon after a %s takeover", async takeover => {
-		let advertisedVersion = 2;
+	it.each([
+		{ takeover: "call retry", caps: 1, compatible: ["call"] },
+		{ takeover: "call retry", caps: null, compatible: ["call"] },
+		{ takeover: "open retry", caps: 42, compatible: ["call", "open"] },
+		{ takeover: "tunnel handshake", caps: 1, compatible: ["call", "open"] },
+		{ takeover: "tunnel handshake", caps: null, compatible: ["call", "open"] },
+		{ takeover: "initial welcome", caps: null, compatible: [] },
+	])("rejects incompatible MCP cap $caps during $takeover and uses the local host", async ({ takeover, caps, compatible }) => {
+		let advertisedVersion: number | null = takeover === "initial welcome" ? caps : 2;
 		const connections = new Set<IpcConnection>();
-		const requestsOnV1: string[] = [];
-		const requestsOnV2: string[] = [];
+		const incompatibleRequests: string[] = [];
+		const compatibleRequests: string[] = [];
 		const broker = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, conn => {
 			connections.add(conn);
-			let version: number | undefined;
+			let version: number | null | undefined;
 			conn.start(
 				line => {
 					if (version === undefined) {
 						version = advertisedVersion;
 						conn.send(JSON.stringify({
 							v: DAEMON_PROTOCOL_VERSION,
-							daemon: { pid: process.pid, build: daemonBuildId(), startedAt: version },
-							caps: { mcp: version },
+							daemon: { pid: process.pid, build: daemonBuildId(), startedAt: version ?? 0 },
+							...(version === null ? {} : { caps: { mcp: version } }),
 						}));
 						return;
 					}
@@ -442,14 +449,14 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 						conn.send(JSON.stringify({ id, ok: true, result: {} }));
 						return;
 					}
-					if (version === 1) {
-						requestsOnV1.push(op);
-						conn.send(JSON.stringify({ id, ok: false, error: "unexpected MCP frame on v1" }));
+					if (version !== 2) {
+						incompatibleRequests.push(op);
+						conn.send(JSON.stringify({ id, ok: false, error: "unexpected MCP frame on incompatible daemon" }));
 						return;
 					}
-					requestsOnV2.push(op);
-					if (takeover === "control retry") {
-						advertisedVersion = 1;
+					compatibleRequests.push(op);
+					if (takeover === `${op} retry`) {
+						advertisedVersion = caps;
 						conn.send(JSON.stringify({ id, ok: false, error: "Daemon is restarting" }));
 						conn.end();
 					} else if (op === "call") {
@@ -457,14 +464,15 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 					} else if (op === "open") {
 						// The successor now owns the raw tunnel endpoint; the original
 						// control socket's earlier welcome is still v2.
-						advertisedVersion = 1;
+						advertisedVersion = caps;
 						conn.send(JSON.stringify({ id, ok: true, result: { unit: { id: "old-unit" }, lease: "old-lease" } }));
 					}
 				},
 				() => connections.delete(conn),
 			);
 		});
-		let toolsCalled = 0;
+		const token = "Bearer fixture-takeover";
+		const toolCredentials: Array<string | null> = [];
 		const remote = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -479,29 +487,34 @@ describe.skipIf(process.platform === "win32")("MCP through the daemon", () => {
 						result: { resultType: "complete", supportedVersions: [MCP_PROTOCOL_VERSION], capabilities: { tools: {} } },
 					});
 				}
-				if (method === "tools/call") toolsCalled++;
+				if (method === "tools/call") toolCredentials.push(request.headers.get("Authorization"));
 				return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "local" }] } });
 			},
 		});
 		let link: HostLink | undefined;
 		try {
 			const access = await mcpHostAccess();
-			expect(access.shared).toBe(true);
+			expect(access.shared).toBe(takeover !== "initial welcome");
 			link = new HostLink({
 				name: "takeover",
 				instance: "takeover",
 				access,
 				roots: () => [],
 				idleMs: 0,
-				spec: { transport: "http", url: `http://127.0.0.1:${remote.port}/mcp`, headers: {}, timeoutMs: 1_000 },
+				spec: {
+					transport: "http",
+					url: `http://127.0.0.1:${remote.port}/mcp`,
+					headers: { Authorization: token },
+					timeoutMs: 1_000,
+				},
 			});
 			await link.connect();
 			expect(await link.request("tools/call", { name: "fixture", arguments: {} })).toEqual({
 				content: [{ type: "text", text: "local" }],
 			});
-			expect(toolsCalled).toBe(1);
-			expect(requestsOnV1).toEqual([]);
-			expect(requestsOnV2).toEqual(takeover === "control retry" ? ["call"] : ["call", "open"]);
+			expect(toolCredentials).toEqual([token]);
+			expect(incompatibleRequests).toEqual([]);
+			expect(compatibleRequests).toEqual(compatible);
 		} finally {
 			await link?.close();
 			await broker.close();

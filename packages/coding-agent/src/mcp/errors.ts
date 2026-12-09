@@ -236,28 +236,39 @@ function displayAuthChallenges(value: string): string {
 	// A comma outside a quoted string starts another challenge only if the
 	// next item is not an auth-param. Never scan past an unterminated quote.
 	const item = /(?:[^",]+|"(?:\\.|[^"\\])*")*/y;
-	const parameterStart = /[ \t]*[a-z][\w-]*[ \t]*=/iy;
+	const parameterStart = /[ \t]*[!#$%&'*+.^_`|~\w-]+[ \t]*=/y;
 	const challenges: string[] = [];
 	let start = 0;
 	let position = 0;
 	for (;;) {
 		item.lastIndex = position;
-		const match = item.exec(value);
-		if (!match || value[item.lastIndex] !== ",") break;
+		item.exec(value);
+		if (item.lastIndex === value.length) break;
+		if (value[item.lastIndex] !== ",") return "[redacted]";
 		position = item.lastIndex + 1;
 		parameterStart.lastIndex = position;
 		if (parameterStart.test(value)) continue;
-		challenges.push(displayAuthChallenge(value.slice(start, position - 1).trim()));
+		const display = displayAuthChallenge(value.slice(start, position - 1).trim());
+		if (display === undefined) return "[redacted]";
+		challenges.push(display);
 		start = position;
 	}
-	challenges.push(displayAuthChallenge(value.slice(start).trim()));
+	const display = displayAuthChallenge(value.slice(start).trim());
+	if (display === undefined) return "[redacted]";
+	challenges.push(display);
 	return challenges.join(", ");
 }
 
-function displayAuthChallenge(value: string): string {
-	const scheme = /^(Bearer|Basic)(?=[ \t]|$)/i.exec(value)?.[0];
-	if (!scheme) return "[redacted]";
-	const parameter = /[ \t,]+([a-z][\w-]*)[ \t]*=[ \t]*("(?:\\.|[^"\\])*"|[\w.~+:/-]+)/iy;
+function displayAuthChallenge(value: string): string | undefined {
+	if (value === "[redacted]") return value;
+	const scheme = /^[!#$%&'*+.^_`|~\w-]+(?=[ \t]|$)/.exec(value)?.[0];
+	if (!scheme) return undefined;
+	const known = /^(?:Bearer|Basic|Digest|Negotiate)$/i.test(scheme);
+	const payload = value.slice(scheme.length).trim();
+	if (payload === "") return known ? scheme : "[redacted]";
+	// A standalone token68 is a credential, never an auth parameter.
+	if (payload === "[redacted]" || /^[\w.~+/-]+=*$/.test(payload)) return known ? `${scheme} [redacted]` : "[redacted]";
+	const parameter = /[ \t,]+([!#$%&'*+.^_`|~\w-]+)[ \t]*=[ \t]*("(?:\\.|[^"\\])*"|[!#$%&'*+.^_`|~\w-]+)(?=[ \t]*(?:,|$))/y;
 	let position = scheme.length;
 	let withheld = false;
 	const fields: string[] = [];
@@ -284,7 +295,11 @@ function displayAuthChallenge(value: string): string {
 		}
 		fields.push(`${name}=${JSON.stringify(redactPlainMCPErrorText(text))}`);
 	}
-	if (withheld || value.slice(position).trim() !== "") fields.push("[redacted]");
+	// Don't retain even a seemingly safe prefix if the rest of the challenge
+	// was malformed: a stray quote could turn credential bytes into a value.
+	if (position !== value.length) return undefined;
+	if (!known) return "[redacted]";
+	if (withheld) fields.push("[redacted]");
 	return fields.length ? `${scheme} ${fields.join(", ")}` : scheme;
 }
 
