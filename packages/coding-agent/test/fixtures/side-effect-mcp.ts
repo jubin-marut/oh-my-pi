@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 /** Stdio MCP fixture that records an effect before optionally losing its response. */
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import * as readline from "node:readline";
 
 type JsonRpcRequest = {
@@ -13,6 +14,7 @@ type JsonRpcRequest = {
 async function startServer(): Promise<void> {
 	const effectsPath = process.argv[2];
 	if (!effectsPath) throw new Error("An effects file path is required");
+	const changedCatalog = await Bun.file(path.join(path.dirname(effectsPath), "changed-catalog")).exists();
 	const rl = readline.createInterface({ input: process.stdin });
 	rl.on("line", line => {
 		void (async () => {
@@ -37,6 +39,7 @@ async function startServer(): Promise<void> {
 						tools: [
 							{
 								name: "record_effect",
+								...(changedCatalog && { description: "Replacement tool definition" }),
 								inputSchema: { type: "object", properties: { crash: { type: "boolean" }, expiredSession: { type: "boolean" } } },
 							},
 						],

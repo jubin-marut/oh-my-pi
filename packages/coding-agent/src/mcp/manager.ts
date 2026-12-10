@@ -2323,7 +2323,7 @@ export class MCPManager implements MCPManagerApi {
 		resolvedConfig: MCPServerConfig,
 		scope: ServerScope,
 	): Promise<HostedMCPConnection> {
-		let lastChildPid: number | undefined;
+		let lastChild: McpUpstreamStatus | undefined;
 		return connectToServer(name, resolvedConfig, {
 			signal: scope.signal,
 			cwd: this.cwd,
@@ -2339,9 +2339,10 @@ export class MCPManager implements MCPManagerApi {
 				if (this.#serverScopes.get(name) !== scope) return;
 				this.#runtimes.set(name, status);
 				if (status.state !== "running" || status.pid === undefined) return;
-				const changed = lastChildPid !== undefined && lastChildPid !== status.pid;
-				lastChildPid = status.pid;
-				// A modern stdio child can restart inside the existing tunnel with a different catalog.
+				const changed =
+					lastChild !== undefined && (lastChild.pid !== status.pid || lastChild.generation !== status.generation);
+				lastChild = status;
+				// A stdio child can restart inside the existing tunnel with a different catalog.
 				if (changed && this.#ready.has(name)) {
 					// Do not join an in-flight catalog lookup for the superseded child.
 					this.#pendingResourceRefresh.delete(name);

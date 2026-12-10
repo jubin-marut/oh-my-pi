@@ -166,6 +166,25 @@ describe("HostLink", () => {
 		expect(other).toEqual(["notifications/tools/list_changed"]);
 	});
 
+	it("ignores late progress and results from a child the host marked failed", async () => {
+		const link = await connected({ spec: stdioSpec("fixture") });
+		const tunnel = host.tunnel;
+		tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "running", pid: 41, links: 1 } });
+		const progress: MCPProgress[] = [];
+		const outcome = rejectionOf(
+			link.request("tools/call", { name: "crashed" }, { onProgress: update => progress.push(update) }),
+		);
+		const request = await tunnel.next("tools/call");
+		tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "failed", links: 1 } });
+		tunnel.push({
+			method: "notifications/progress",
+			params: { progressToken: metaOf(request).progressToken, progress: 1 },
+		});
+		tunnel.push({ id: request.id, result: { content: [{ type: "text", text: "late" }] } });
+		expect(await outcome).toMatchObject({ message: expect.stringContaining("MCP upstream changed") });
+		expect(progress).toEqual([]);
+	});
+
 	it("withdraws a request still waiting for the tunnel instead of cancelling it on the host", async () => {
 		const link = await connected();
 		const tunnel = host.tunnel;

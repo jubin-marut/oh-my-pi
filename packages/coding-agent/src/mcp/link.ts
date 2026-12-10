@@ -57,6 +57,8 @@ const UpstreamStatus = type({
 	era: "'modern' | 'legacy'",
 	state: "'idle' | 'starting' | 'running' | 'failed'",
 	"pid?": "number",
+	"generation?": "string",
+	"replacement?": "true",
 	links: "number",
 	"exit?": { "code?": "number", "signal?": "number", stderr: "string" },
 });
@@ -103,9 +105,12 @@ export interface HostLinkReattach {
 	identityChanged: boolean;
 }
 
-/** Native attachment identity, updated only when its actual child is replaced. */
+/** Native attachment identity, invalidated when its child dies or is replaced. */
 export interface McpUpstreamIdentity {
 	readonly pid?: number;
+	readonly generation?: string;
+	/** A tool catalog from an earlier child or attachment cannot authorize a call here. */
+	readonly replacement?: true;
 }
 
 export class McpUpstreamChangedError extends Error {
@@ -188,7 +193,7 @@ export class HostLink implements MCPTransport {
 	#access: McpHostAccess | undefined;
 	#offReconnect: (() => void) | undefined;
 	#attached: Attached | undefined;
-	#upstream: { pid?: number } = {};
+	#upstream: { pid?: number; generation?: string; replacement?: true } = {};
 	/**
 	 * Bumped whenever the attachment is superseded: lost, retargeted, closed.
 	 * Whatever was started for an earlier value — an attach, a credential
@@ -575,7 +580,7 @@ export class HostLink implements MCPTransport {
 		this.#attached = attached;
 		this.#status = undefined;
 		this.#durableStatus = undefined;
-		this.#upstream = {};
+		this.#upstream = this.#upstream.pid !== undefined || this.#upstream.replacement ? { replacement: true } : {};
 		this.#everAttached = true;
 		host.tunnel.start(
 			chunk => {
@@ -847,17 +852,29 @@ export class HostLink implements MCPTransport {
 			const status = UpstreamStatus(params);
 			if (status instanceof type.errors) return;
 			this.#status = status;
+			if ((status.state === "failed" || status.state === "idle") && this.#upstream.pid !== undefined) {
+				// Preserve the host's error for requests on the old child, but don't
+				// fence new requests to its pid or accept late successes from it.
+				this.#upstream = { replacement: true };
+				this.#durableStatus = undefined;
+			}
 			if (status.state === "running" && status.pid !== undefined) {
-				if (status.pid !== this.#upstream.pid) this.#durableStatus = undefined;
-				if (this.#upstream.pid !== undefined && this.#upstream.pid !== status.pid) {
-					this.#upstream = { pid: status.pid };
+				const { pid, generation } = status;
+				if (
+					this.#upstream.pid !== undefined &&
+					(this.#upstream.pid !== pid || this.#upstream.generation !== generation)
+				) {
+					this.#durableStatus = undefined;
+					this.#upstream = { pid, generation, replacement: true };
 					for (const request of this.#pending.values()) {
 						if (request.upstream) request.reject(new McpUpstreamChangedError());
 					}
 				} else {
-					this.#upstream.pid = status.pid;
+					this.#upstream.pid = pid;
+					this.#upstream.generation = generation;
 				}
 			}
+			if (status.replacement) this.#upstream.replacement = true;
 			this.onStatus?.(status);
 			for (const request of this.#pending.values()) request.onStateChanged?.();
 			return;
@@ -1010,6 +1027,7 @@ export class HostLink implements MCPTransport {
 				wireParams._meta[OmpMeta.childPid] = owned.expect.childPid;
 			} else if (method === "tools/call" && upstream?.pid !== undefined && isRecord(wireParams._meta)) {
 				wireParams._meta[OmpMeta.childPid] = upstream.pid;
+				if (upstream.generation !== undefined) wireParams._meta[OmpMeta.childGeneration] = upstream.generation;
 			}
 			line = encodeJsonLine({
 				jsonrpc: "2.0",
@@ -1099,6 +1117,10 @@ export class HostLink implements MCPTransport {
 			}),
 			beforeSend: () => {
 				if (settled) return false;
+				if (upstream && upstream !== this.#upstream) {
+					settle(new McpUpstreamChangedError());
+					return false;
+				}
 				try {
 					if (options?.beforeSend?.() === false || performance.now() >= sendBy) {
 						settle(this.#timeoutError(limit, toolName, false));
@@ -1143,6 +1165,7 @@ export class HostLink implements MCPTransport {
 			onStateChanged: options?.onRequestTiming && (() => options.onRequestTiming?.(id, expiresAt)),
 			onProgress: progressSink
 				? progress => {
+						if (upstream && upstream !== this.#upstream) return;
 						if (timer) armTimer();
 						if (!settled) progressSink(progress);
 					}
