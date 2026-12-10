@@ -51,7 +51,8 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 			while (entries[firstPrompt]?.segment === "✓") firstPrompt++;
 			const prompted = entries[firstPrompt]?.segment === "?";
 			const prelude = entries.slice(0, command);
-			const contextRows = prelude.filter(entry => entry.explanationPrefix === undefined).length;
+			// Reserve one row for the description before keeping extra allowed segments.
+			const contextRows = prelude.filter(entry => entry.explanationPrefix === undefined).length + 1;
 			const allowed = prompted ? firstPrompt - command - 1 : 0;
 			const required = prompted ? 2 : 1;
 			if (contextRows + allowed + required > DETAIL_ROWS) {
@@ -85,6 +86,7 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 	}
 	// Explanation paragraphs wrap once at the available terminal width. Their
 	// continuation indent is always two spaces; other detail layouts stay unchanged.
+	const detailsKey = term.expandable ? expandKeyLabel(theme) : undefined;
 	const layout = (width: number): string[] => {
 		const lines: string[] = [];
 		const detailRows = entries.reduce(
@@ -92,13 +94,14 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 				total + (entry.explanationPrefix === undefined ? (entry.wraps ? wrap(entry.text, width).length : 1) : 0),
 			0,
 		);
-		const explanationBudget = term.expanded ? undefined : Math.max(0, DETAIL_ROWS - detailRows);
+		const explanationBudget = term.expanded ? undefined : Math.max(1, DETAIL_ROWS - detailRows);
 		for (let i = 0; i < entries.length; i++) {
 			const entry = entries[i]!;
 			if (entry.explanationPrefix === undefined) {
 				lines.push(...(entry.wraps ? wrap(entry.text, width) : [entry.text]));
 				continue;
 			}
+			const firstPrefix = entry.explanationPrefix;
 			const wrapped: string[] = [];
 			do {
 				const paragraph = entries[i]!;
@@ -107,7 +110,11 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 				i++;
 			} while (i < entries.length && entries[i]!.explanationPrefix !== undefined);
 			i--;
-			lines.push(...capApprovalExplanation(wrapped, width, explanationBudget).map(row => theme.fg("accent", row)));
+			const visible = capApprovalExplanation(wrapped, width, explanationBudget, {
+				firstPrefix,
+				detailsKey: term.expanded ? undefined : detailsKey,
+			});
+			lines.push(...visible.map(row => theme.fg("accent", row)));
 		}
 		return lines;
 	};
@@ -153,7 +160,7 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 				approve,
 				deny,
 			];
-	if (term.expandable) hints.push(`${expandKeyLabel(theme)} ${term.expanded ? "less" : "details"}`);
+	if (detailsKey) hints.push(`${detailsKey} ${term.expanded ? "less" : "details"}`);
 	// A draft holds the keys: no scrolling, and typing already steers.
 	if (!term.drafting) {
 		if (lines.length > DETAIL_ROWS)

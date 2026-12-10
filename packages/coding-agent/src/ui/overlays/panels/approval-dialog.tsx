@@ -293,11 +293,10 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 								return details().map((line, i) => {
 									const explanationLine = boundary?.lines[i + 1 - boundary.start];
 									const explanation = explanationLine !== undefined;
-									const explanationPrefix = explanation
-										? i + 1 === boundary!.start
-											? "Intent: "
-											: "  "
-										: undefined;
+									const explanationPrefix = explanationLine?.slice(
+										0,
+										explanationLine.startsWith("  ") ? 2 : explanationLine.indexOf(": ") + 2,
+									);
 									const cut = !(expanded() && full) && !explanation;
 									const spans = explanation ? undefined : segmentSpans(line);
 									return spans ? (

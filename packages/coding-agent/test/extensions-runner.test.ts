@@ -2011,6 +2011,7 @@ describe("ExtensionRunner", () => {
 				expect(emit.mock.calls.filter(([event]) => event.type === "prompt_timeout")).toHaveLength(call);
 				expect(emit).toHaveBeenCalledWith(expect.objectContaining({
 					type: "prompt_timeout", kind: "approval", toolCallId: `call-timeout-${call}`,
+					recoveryText: expect.stringContaining(`Reason: ${error.reason ?? "No policy reason supplied"}`),
 				}));
 				expect(rec.slice((call - 1) * 2)).toEqual([
 					expect.objectContaining({ type: "tool_approval_requested" }),
@@ -2049,9 +2050,11 @@ describe("ExtensionRunner", () => {
 			}
 			const agentDir = tempDir.join("profile");
 			fs.mkdirSync(agentDir);
+			const restricted = path.join(agentDir, "restricted");
+			fs.mkdirSync(restricted);
 			fs.writeFileSync(
 				path.join(agentDir, "config.yml"),
-				"tools:\n  approvalMode: always-ask-cached\n  approvalTimeout: 0.02\n  approvalTimeoutRouteToInbox: true\n",
+				`tools:\n  approvalMode: yolo\n  approvalTimeout: 0.02\n  approvalTimeoutRouteToInbox: true\n  restrictedFolders: [${JSON.stringify(restricted)}]\n`,
 			);
 			const settings = await loadTemporarySettings(tempDir.path(), agentDir);
 			const sessionDir = tempDir.join("approval-sessions");
@@ -2087,14 +2090,17 @@ describe("ExtensionRunner", () => {
 			init(runner, { ui: controller.getToolUIContext() });
 			const approve = vi.spyOn(controller, "showCollabAwareApproval");
 			const execute = vi.fn(approvalTool.execute);
-			const target = "timeout-test://profile-action";
-			const tool: AgentTool = { ...promptTool(), approvalCacheTargets: () => [target], execute };
+			const target = path.join(restricted, "input.txt");
+			const tool: AgentTool = { ...promptTool(), approval: "read", approvalCacheTargets: () => [target], execute };
 			const secret = "SECRET_PROFILE_APPROVAL_ARGS_2468";
 			const error = await wrap(tool, runner)
 				.execute("call-profile-timeout", { command: secret }, undefined, undefined, toolContext(undefined, { settings }))
 				.catch(error => error);
 			expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
 			expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
+			const reason = `Restricted folder: ${restricted}`;
+			expect(error.reason).toBe(reason);
+			expect(approve.mock.calls[0]![0].full).toContain(`Reason: ${reason}`);
 			expect(approve.mock.calls[0]![0].full).toContain(secret);
 			expect(steer).toHaveBeenCalledTimes(1);
 			expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_STOP_STEER, undefined, { attribution: "agent" });

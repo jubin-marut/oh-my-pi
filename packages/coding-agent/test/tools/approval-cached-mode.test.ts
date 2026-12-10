@@ -219,6 +219,7 @@ describe("grant choices in the prompt", () => {
 		]);
 		expect(prompts[0]!.full.split("\n")).toEqual([
 			"Allow tool: read",
+			"What this does: No explanation provided by the agent",
 			`Folder: ${label} — 3 entries (1 folder, 2 files)`,
 			"  - TestFolder/",
 			"  - alpha.txt",
@@ -239,13 +240,13 @@ describe("grant choices in the prompt", () => {
 		const { ui, prompts } = recordingUi();
 		await requestApproval(ui, pathTool("write", "write", huge), { path: "entry-000.txt" }, { grants: true });
 		const compact = prompts[0]!.compact.split("\n");
-		expect(compact[1]).toContain("200+ entries");
+		expect(compact[2]).toContain("200+ entries");
 		expect(compact.at(-1)).toBe("  … 196 more");
 		// The scan stops after 200 of the 205 entries, in the order the directory returns them:
 		// creation order on some filesystems, name-hash order on others (ext4), so which five go
 		// unread depends on the machine. The prompt names the first four in sort order of those it
 		// read; with five unread at most, the i-th of them lies between the i-th and the (i+5)-th name.
-		const listed = compact.slice(2, -1);
+		const listed = compact.slice(3, -1);
 		expect(listed).toHaveLength(4);
 		const listedNames = listed.map(line => line.replace(/^ {2}- /, ""));
 		expect(listed).toEqual(listedNames.map(name => `  - ${name}`));

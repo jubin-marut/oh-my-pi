@@ -1049,6 +1049,10 @@ function readOnlyGithubPatternPolicy(
 
 const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline unless tools.maxTimeout caps it; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
 
+const BASH_APPROVAL_SUMMARY = type("string").describe(
+	"Required for any command that may prompt for approval: one plain-English sentence (up to 300 characters) stating what it does, what it changes, and whether and how it can be undone. Display only; never changes approval policy.",
+);
+
 // Blank stays valid: some tool-call layers spell an unset field as "".
 const SERVICE_NAME = type(/^(?:\s*|[A-Za-z0-9][A-Za-z0-9._-]{0,47})$/).describe(
 	"starts a long-lived supervised service under this name; omit for finite commands, async jobs included. 1-48 of [A-Za-z0-9._-]",
@@ -1063,12 +1067,14 @@ const SERVICE_READY = type({
 
 const bashSchemaBase = type({
 	command: type("string"),
+	"approval_summary?": BASH_APPROVAL_SUMMARY,
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"pty?": "boolean",
 });
 
 const bashSchemaWithAsync = type({
 	command: "string",
+	"approval_summary?": BASH_APPROVAL_SUMMARY,
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"pty?": "boolean",
 	"async?": "boolean",
@@ -1077,6 +1083,7 @@ const bashSchemaWithAsync = type({
 
 const bashSchemaWithService = type({
 	command: "string",
+	"approval_summary?": BASH_APPROVAL_SUMMARY,
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"pty?": "boolean",
 	"notify?": "string",
@@ -1086,6 +1093,7 @@ const bashSchemaWithService = type({
 
 const bashSchemaWithAsyncAndService = type({
 	command: "string",
+	"approval_summary?": BASH_APPROVAL_SUMMARY,
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"pty?": "boolean",
 	"async?": "boolean",
@@ -1109,6 +1117,8 @@ type BashToolSchema =
 
 export interface BashToolInput {
 	command: string;
+	/** Agent-written description, displayed only when requesting approval. */
+	approval_summary?: string;
 	timeout?: number;
 	name?: string;
 	ready?: ServiceReady;
@@ -2193,6 +2203,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return ["Command:", ...rows];
 	}
 
+	readonly formatApprovalFallback = (reason: string | undefined): string | undefined => {
+		// Only report the operation the approval guard flagged, not what the entire script does.
+		const prefix = "Prompt required by bash pattern: ";
+		if (!reason?.startsWith(prefix)) return undefined;
+		const match = reason.slice(prefix.length);
+		if (isBroadGitPushPrompt(match) || match.startsWith("git push (")) {
+			return "The rule flagged a Git push, which can change remote branches or tags; undoing it may require another push.";
+		}
+		if (isBroadRmForcePrompt(match)) {
+			return "The rule flagged forced file removal in the home folder; deleted files may not be recoverable.";
+		}
+		return undefined;
+	};
+
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const rawCommand = (args as Partial<BashToolInput>).command;
 		const command = typeof rawCommand === "string" ? rawCommand : "(missing)";
@@ -2758,6 +2782,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		approvedResolution: ShellResolution | undefined;
 		approvedShellConfig: ShellConfig | undefined;
 		assertApprovalCurrent: () => void;
+		approvalSummary?: string;
 		/** Session the call started in; its shell, even if the session changes before the job runs. */
 		sessionId: string | undefined;
 		/** That session's identity for the command (see {@link BashTool.#sessionEnv}). */
@@ -2978,7 +3003,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						onStart: probe => {
 							pids = probe;
 						},
-					}).finally(() => {
+					}, options.approvalSummary).finally(() => {
 						pids = NO_PIDS;
 						liveTrace = undefined;
 						outputTap.close();
@@ -3084,6 +3109,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		context: AgentToolContext | undefined,
 		assertApprovalCurrent: () => void,
 		options: BashExecutorOptions,
+		approvalSummary?: string,
 	): Promise<BashResult> {
 		const result = await executeBash(command, options);
 		if (!result.approvalRejected) return result;
@@ -3097,7 +3123,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		try {
 			context.onApprovalPrompt?.();
 			const answer = await untilAborted(options.signal, () =>
-				requestApproval(ui, this, { command }, {
+				requestApproval(ui, this, { command, approval_summary: approvalSummary }, {
 					reason: "The persistent shell could not verify the literal variable values checked by automatic approval. This run may use different values.",
 					intent: context.toolCall?.intent,
 					appendix: options.cwd ? [`Working directory: ${options.cwd}`] : [],
@@ -3467,6 +3493,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				approvedResolution,
 				approvedShellConfig: approval.shellConfig,
 				assertApprovalCurrent,
+				approvalSummary: input.approval_summary,
 				sessionId,
 				sessionEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
@@ -3526,6 +3553,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				approvedResolution,
 				approvedShellConfig: approval.shellConfig,
 				assertApprovalCurrent,
+				approvalSummary: input.approval_summary,
 				sessionId,
 				sessionEnv,
 				intent: this.session.getToolCallIntent?.(toolCallId),
@@ -4010,7 +4038,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							: undefined,
 					onMinimizedSave: originalText =>
 						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
-				});
+				}, input.approval_summary);
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)
