@@ -20,6 +20,8 @@
 - After a stateless MCP stdio server crashes, you can call its tool again on a fresh child if the definition still matches. The crashed call is never replayed.
 - Bash approval rules now use the same command resolution as execution; earlier functions, aliases, and `PATH` or `HOME` changes no longer affect automatically approved commands.
 - Bash reports missing command names without asking for approval when that is the only issue, and suggests quoting arguments split by shell operators.
+- Bash diagnostics identify missing commands before a persistent shell is created when no startup snapshot can supply functions or aliases.
+- Unchanged direnv environments stay cached between commands instead of rerunning `.envrc` when the process and filesystem clocks disagree.
 - Approved `git worktree add` commands no longer ask again just because Bash routes them through omp to create a copy-on-write checkout.
 - Bash commands require approval before piping into a stage that cannot be proven safe; trusted read-only filters still work without an extra prompt.
 - In auto-approve mode, Bash no longer adds an extra prompt after `cd` when embedded `timeout` or `env` launches a trusted executable with literal arguments and no rule requires approval.

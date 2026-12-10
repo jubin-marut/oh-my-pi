@@ -12,6 +12,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import type { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
 import type { BashToolDetails } from "../src/tools/details/bash";
+import { TestDaemon } from "./fixtures/daemon-proc-harness";
 
 const savedEnv = new Map<string, string | undefined>();
 const tmpDirs: TempDir[] = [];
@@ -91,6 +92,29 @@ it("keeps the approval PATH and HOME after loading an allowed environment", asyn
 	expect(output.output.trim()).toBe(`/usr/bin:/bin:${home}:loaded`);
 });
 
+it("loads the same approved direnv exports with or without Temporal", async () => {
+	const cwd = tmp();
+	await allowedEnvrc(cwd, "printf x >> runs\nexport DIRENV_MARK=loaded\n");
+	const script = `import { loadDirenvEnv } from "@oh-my-pi/pi-coding-agent/exec/direnv";
+		const dir = Bun.argv[1];
+		const first = await loadDirenvEnv(dir);
+		const second = await loadDirenvEnv(dir);
+		console.log(JSON.stringify([typeof Temporal, first?.set.DIRENV_MARK, second?.set.DIRENV_MARK]));`;
+	for (const [useTemporal, kind, runs] of [["1", "object", "x"], ["0", "undefined", "xxx"]] as const) {
+		const child = Bun.spawn([process.execPath, "-e", script, cwd], {
+			cwd: import.meta.dir,
+			env: { ...Bun.env, BUN_JSC_useTemporal: useTemporal },
+			stdout: "pipe",
+			stderr: "pipe",
+			signal: AbortSignal.timeout(3_000),
+		});
+		const [status, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+		expect(status, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual([kind, "loaded", "loaded"]);
+		expect(await text(cwd, "runs")).toBe(runs);
+	}
+}, 10_000);
+
 it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
 	"keeps the %s Bash decision for a direnv-only command in cold and warm shells",
 	async mode => {
@@ -119,6 +143,11 @@ it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
 			} as unknown as ConstructorParameters<typeof BashTool>[0]);
 			return { tool, settings };
 		};
+		// Bash tracks filesystem changes through the daemon even on a read-only command.
+		// Without a daemon, each call waits out the startup budget in an isolated HOME.
+		const { daemon } = await TestDaemon.start();
+		setEnv("OMP_DAEMON_DIR", daemon.dir);
+		setEnv("OMP_DAEMON_TCP", undefined);
 		try {
 			const { tool, settings } = makeTool(cwd, "auto", cwd);
 			const prompts: string[] = [];
@@ -148,7 +177,10 @@ it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
 				expect(prompts, phase).toHaveLength(mode === "yolo" ? 0 : 1);
 				expect(prompts.join("\n"), phase).not.toContain("is not a command");
 				expect(result.isError, phase).not.toBe(true);
-				expect(result.content, phase).toContainEqual({ type: "text", text: "direnv executable\n" });
+				expect(result.content, phase).toContainEqual({
+					type: "text",
+					text: expect.stringMatching(/^direnv executable\n(?:\n\n\[took \d+\.\d{2}s\])?$/u),
+				});
 			}
 			expect(await Bun.file(marker).text()).toBe("loaded");
 
@@ -161,8 +193,10 @@ it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
 			}
 		} finally {
 			releaseShellSessions(cwd);
+			await daemon.dispose();
 		}
 	},
+	30_000,
 );
 
 it("keeps a dotenv candidate inconclusive without loading or trusting it", async () => {

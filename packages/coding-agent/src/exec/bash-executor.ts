@@ -381,8 +381,10 @@ export async function inspectShellCommandDefinitions(
 	const key = buildSessionKey(shell, prefix, snapshotPath, shellSessionEnv(env, options), options.sessionKey, minimizer);
 	if (shellSessionsInUse.has(key)) return undefined;
 	const session = shellSessions.get(key);
-	// A new shell with no startup script has no functions or aliases.
-	if (!session) return snapshotPath === null ? [] : undefined;
+	// A shell without a startup snapshot has no retained functions or aliases.
+	if (!session && snapshotPath === null) return [];
+	// An uncreated startup shell has not sourced its snapshot; its absence is inconclusive.
+	if (!session) return undefined;
 	return session.definedCommandNames?.(names, searchPath) ?? undefined;
 }
 

@@ -6,6 +6,9 @@ import { Shell } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { cfgBashDirenvLoadTimeoutMs } from "./settings";
 
+// Bun's Temporal runtime predates its type declarations.
+declare const Temporal: { Now: { instant(): { epochNanoseconds: bigint } } };
+
 let zlibCache: typeof Zlib | undefined;
 
 const CACHE_MAX = 512;
@@ -272,7 +275,8 @@ export async function loadDirenvEnv(
 		)
 			return cached.diff;
 		exportCache.delete(candidate);
-		const config = await configWatches(base);
+		const clock = typeof Temporal === "undefined" ? undefined : Temporal.Now;
+		const config = clock && (await configWatches(base));
 		signal.throwIfAborted();
 		const shell = new Shell({ sessionEnv: { ...base, [UTILITY_GATE]: "0" } });
 		// Only the builtin knows whether load_dotenv is enabled. A nearer .env
@@ -281,8 +285,9 @@ export async function loadDirenvEnv(
 			path.basename(candidate) === ".env" ? await allowedFile(shell, candidateDir, signal, base) : candidate;
 		if (!envrc) return null;
 		const dir = path.dirname(envrc);
-		const rc = await statWatch(envrc);
-		const loadStartedNs = BigInt(Math.trunc((performance.timeOrigin + performance.now()) * 1e6));
+		const rc = clock && (await statWatch(envrc));
+		// Filesystem ctime is realtime, not the process's monotonic clock projected onto its startup epoch.
+		const loadStartedNs = clock?.instant().epochNanoseconds;
 		const { exitCode, stdout } = await runBuiltin(shell, "export json", dir, signal, base);
 		if (signal.aborted || exitCode !== 0 || !stdout.trim()) return null;
 		const diff = parseDirenvExport(stdout);
@@ -294,7 +299,7 @@ export async function loadDirenvEnv(
 		}
 		// High-resolution stats supplement direnv's whole-second watch protocol.
 		// Pin the pre-run envrc and config stats, never ones taken after execution.
-		if (diff.set.DIRENV_WATCHES) {
+		if (loadStartedNs !== undefined && rc && config && diff.set.DIRENV_WATCHES) {
 			const watches = await snapshotNativeWatches(diff.set.DIRENV_WATCHES, envrc, loadStartedNs, signal);
 			if (watches && (await watchesUnchanged([rc, ...config], signal))) {
 				if (exportCache.size >= CACHE_MAX) exportCache.clear();

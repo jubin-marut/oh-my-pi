@@ -25,14 +25,14 @@ const COMMENT_TOOL = "jira_addcomment";
 const ISSUE_TOOL = "linear_create_issue";
 
 /** Session with both tools mounted and `bash` active, so both resolve as commands. */
-function mountedBashSession(settings: Record<string, unknown> = {}): ToolSession {
+function mountedBashSession(settings: Record<string, unknown> = {}, cwd = "."): ToolSession {
 	const toolCommands: ToolCommandState = {
 		tools: new Map(),
 		mountedNames: new Set([COMMENT_TOOL, ISSUE_TOOL]),
 		builtInNames: new Set(),
 		isActive: () => false,
 	};
-	return toolSession(".", {
+	return toolSession(cwd, {
 		settings: Settings.isolated(settings),
 		toolCommands,
 		isToolActive: name => name === "bash",
@@ -95,8 +95,19 @@ describe("bash gate for tool-command lines", () => {
 		}
 	});
 
-	it("does not grant the read tier to an unmounted command name", async () => {
-		expect(await bashApproval("unmounted_tool body=hi")).toMatchObject({ tier: "exec", policy: "prompt" });
+	it.skipIf(process.platform === "win32")("reports an unmounted, missing executable to the model", async () => {
+		using cwd = TempDir.createSync("@pi-unmounted-command-");
+		const session = mountedBashSession({ "bash.direnv": "off" }, cwd.path());
+		// Use a fixed POSIX PATH and a shell without a startup snapshot so absence is provable on a cold call.
+		vi.spyOn(session.settings, "getShellConfig").mockReturnValue({
+			shell: "/bin/sh",
+			args: ["-c"],
+			env: { PATH: cwd.path() },
+			prefix: undefined,
+		});
+		expect(await new BashTool(session).approval({ command: "omp69_truly_unmounted_tool body=hi" })).toMatchObject({
+			tier: "exec", policy: "prompt", inputError: expect.stringContaining("`omp69_truly_unmounted_tool` is not a command"),
+		});
 	});
 });
 
