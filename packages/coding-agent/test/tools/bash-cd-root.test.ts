@@ -107,6 +107,34 @@ describe("bash leading cd filesystem root", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")("pins a standalone timeout child against a later PATH shadow", async () => {
+		workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bash-timeout-pin-")));
+		const bin = path.join(workspace, ".nix-profile", "bin");
+		const writable = path.join(workspace, "writable");
+		await fs.mkdir(bin, { recursive: true });
+		await fs.mkdir(writable);
+		const executable = path.join(bin, MARKER);
+		const shadow = path.join(writable, MARKER);
+		await Bun.write(executable, '#!/bin/sh\nprintf "pinned-child\\n"\n');
+		await fs.chmod(executable, 0o700);
+		const session = sessionFor(workspace);
+		spyOn(session.settings, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: [writable, bin, "/usr/bin", "/bin"].join(path.delimiter), HOME: workspace },
+			prefix: undefined,
+		});
+		const tool = new BashTool(session);
+		const input = { command: `timeout 5 ${MARKER}` };
+		expect((await resolveApproval(tool, input, "yolo")).policy).toBe("allow");
+		await Bun.write(shadow, '#!/bin/sh\nprintf "shadowed-child\\n"\n');
+		await fs.chmod(shadow, 0o700);
+		const result = await tool.execute("timeout-pin", input);
+		expect(result.isError).toBeUndefined();
+		expect(linesOf(textOf(result))).toContain("pinned-child");
+		expect((await resolveApproval(tool, { ...input }, "yolo")).policy).toBe("prompt");
+	});
+
 	it.skipIf(process.platform === "win32")("pins inline Python against a later PATH shadow, alone and with Git", async () => {
 		workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bash-python-pin-")));
 		const bin = path.join(workspace, ".nix-profile", "bin");

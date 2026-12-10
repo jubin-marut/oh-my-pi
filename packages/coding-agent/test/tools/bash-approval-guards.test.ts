@@ -353,6 +353,60 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
+	it("requires a bound launch for standalone timeout and inline shells even in yolo", async () => {
+		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-launch-fallback-")));
+		try {
+			const env = approvalFixtureEnv(home, "bun", "python3", "fm-durable-python");
+			env.PATH = `${home}/.nix-profile/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
+			const allow = (match: string) => ({ match, approval: "allow" });
+			const rules = ["bun *", "nohup *", "exec *", "sudo *", "bash *", "sh *", "zsh *", "dash *", "python3 *"].map(allow);
+			const normal = createBashTool({ "bash.patterns": rules }, { cwd: home, env });
+			const permissive = createBashTool({ "bash.patterns": [...rules, allow("timeout *")] }, { cwd: home, env });
+			for (const tool of [normal, permissive]) {
+				for (const launch of [
+					"timeout 35 nohup bun --version",
+					"timeout 35 exec -a spoof bun --version",
+					"timeout 35 sudo bun --version",
+					"timeout 35 timeout 5 bun --version",
+					"command -- timeout 35 nohup bun --version",
+					"command -p -- timeout 35 nohup bun --version",
+					'timeout 35 nohup command python3 -c "print(1)"',
+					'nohup env PATH=/tmp python3 -c "print(1)"',
+					'./python3 -c "print(1)"',
+					'bash -c "echo hi"',
+					'sh -c "ls"',
+					"zsh -lc 'echo hi'",
+					"dash -c 'echo hi'",
+					"command -- /bin/sh -c 'echo hi'",
+					"command -p -- sh -c 'echo hi'",
+					`sh "$mode" 'echo hi'`,
+				]) {
+					for (const command of [launch, `cd ${home} && ${launch}`]) {
+						expect(await resolveApproval(tool, { command }, "yolo"), command).toMatchObject({
+							policy: "prompt", source: "tool",
+						});
+					}
+				}
+			}
+			for (const launch of [
+				'python3 -c "print(1)"',
+				`${home}/.nix-profile/bin/fm-durable-python -c "import sys"`,
+				"timeout 35 bun --version",
+			]) {
+				for (const command of [launch, `cd ${home} && ${launch}`]) {
+					expect(await resolveApproval(normal, { command }, "yolo"), command).toMatchObject({
+						policy: "allow", tier: "exec",
+					});
+				}
+			}
+			for (const command of ["timeout --help", "command -v timeout"]) {
+				expect((await resolveApproval(normal, { command }, "yolo")).policy, command).toBe("allow");
+			}
+		} finally {
+			fs.rmSync(home, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["env uname -s", "/usr/bin/env uname -s", "xargs uname", "find . -exec uname \\;", "sh -c 'uname -s'"])(
 		"prompts before crossing a second resolution boundary: %s",
 		async command => {

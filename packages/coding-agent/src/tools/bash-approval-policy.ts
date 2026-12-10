@@ -103,8 +103,8 @@ const POSIX_SHELLS = new Set([
 ]);
 
 
-export function isShellCommandInterpreter(name: string): boolean {
-	return POSIX_SHELLS.has(name);
+export function isShellCommandInterpreter(executable: string): boolean {
+	return POSIX_SHELLS.has(commandBasename(executable).toLowerCase());
 }
 const SHELL_INTERPRETER_COMMANDS = new Set([...POSIX_SHELLS, "busybox", "env", "nocorrect", "noglob", "sudo"]);
 
