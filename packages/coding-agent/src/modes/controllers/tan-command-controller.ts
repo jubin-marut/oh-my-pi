@@ -257,6 +257,25 @@ export class TanCommandController {
 								onClose: recordMCPToolGrants(cloneId),
 							})
 						: undefined;
+					const mcpTools = mcpFollower?.proxyTools();
+					const unavailableMcpNames = new Set<string>();
+					if (mcpManager && mcpFollower) {
+						for (const tool of mcpManager.getTools()) {
+							if (
+								!tool.mcpServerName ||
+								!tool.mcpToolName ||
+								!mcpManager.canAccessServer(tool.mcpServerName, mcpFollower.scope)
+							) {
+								unavailableMcpNames.add(tool.name);
+							}
+						}
+					}
+					const cloneToolNames = toolNames.filter(name => !unavailableMcpNames.has(name));
+					const cloneMountedNames = mountedToolNames.filter(name => !unavailableMcpNames.has(name));
+					// The owner's cached prefix can name tools and instructions the clone must not see.
+					const sameMcpView =
+						unavailableMcpNames.size === 0 &&
+						mcpManager?.getServerInstructions().size === mcpManager?.getServerInstructions(mcpFollower?.scope).size;
 					try {
 						try {
 							const created = await sdk.createAgentSession({
@@ -265,9 +284,9 @@ export class TanCommandController {
 								sessionManager: cloneManager,
 								model,
 								thinkingLevel,
-								systemPrompt,
-								toolNames,
-								mountedToolNames,
+								systemPrompt: sameMcpView ? systemPrompt : undefined,
+								toolNames: cloneToolNames,
+								mountedToolNames: cloneMountedNames,
 								advertiseHeadlessAsk: activeToolNames.includes("ask"),
 								advertiseVibeTools: VIBE_TOOL_NAMES.some(name => toolNames.includes(name)),
 								hasEditTool,
@@ -279,7 +298,8 @@ export class TanCommandController {
 								settings,
 								hasUI: false,
 								enableMCP: false,
-								mcpTools: mcpFollower?.proxyTools(),
+								mcpManager,
+								mcpTools,
 								mcpToolScope: mcpFollower?.scope,
 								syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 								enableLsp,
@@ -304,13 +324,13 @@ export class TanCommandController {
 								parentMnemopiSessionState,
 							});
 							clone = created.session;
-							await clone.setActiveToolPresentation(toolNames, mountedToolNames);
+							await clone.setActiveToolPresentation(cloneToolNames, cloneMountedNames);
 						} catch (error) {
 							mcpFollower?.dispose();
 							throw error;
 						}
 						mcpFollower?.bind(clone);
-						clone.agent.inheritToolDescriptions(ownerTools);
+						if (sameMcpView) clone.agent.inheritToolDescriptions(ownerTools);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
 							task: trimmedWork,

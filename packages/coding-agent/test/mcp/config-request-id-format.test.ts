@@ -10,8 +10,10 @@ import * as path from "node:path";
 import { validateJsonSchemaValue } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
+import { discoverAndLoadMCPTools } from "@oh-my-pi/pi-coding-agent/mcp/loader";
 import { logger } from "@oh-my-pi/pi-utils";
 import mcpSchema from "../../src/config/mcp-schema.json" with { type: "json" };
+import { INIT_LOG_ENV } from "../fixtures/lazy-loader-mcp";
 import { useMcpTestEnv } from "../helpers/halve-mcp-command";
 
 const env = useMcpTestEnv();
@@ -51,6 +53,39 @@ it.each([".omp/mcp.json", ".mcp.json"])("requestIdFormat from %s reaches the tra
 	expect(configs.xcode?.requestIdFormat).toBe("number");
 	// Unset stays unset so the allocator keeps its integer default.
 	expect(configs.plain?.requestIdFormat).toBeUndefined();
+});
+
+it.each([".omp/mcp.json", ".mcp.json"])("child discovery skips an opted-out server in %s without connecting", async file => {
+	const initLog = path.join(env.projectDir, "initialize.log");
+	const fixture = {
+		command: process.execPath,
+		args: [path.join(import.meta.dir, "../fixtures/lazy-loader-mcp.ts")],
+		stateful: true,
+	};
+	await Bun.write(
+		path.join(env.projectDir, file),
+		JSON.stringify({
+			mcpServers: {
+				privatecatalog: { ...fixture, env: { [INIT_LOG_ENV]: initLog }, childInherit: false },
+				publiccatalog: fixture,
+			},
+		}),
+	);
+	const child = await discoverAndLoadMCPTools(env.projectDir, { childSession: true, startupTimeoutMs: 0 });
+	try {
+		expect(child.connectedServers).toContain("publiccatalog");
+		expect(child.connectedServers).not.toContain("privatecatalog");
+		expect(await Bun.file(initLog).exists()).toBe(false);
+	} finally {
+		await child.manager.disconnectAll();
+	}
+	const parent = await discoverAndLoadMCPTools(env.projectDir, { startupTimeoutMs: 0 });
+	try {
+		expect(parent.connectedServers).toContain("privatecatalog");
+		expect(await Bun.file(initLog).text()).toContain("initialize\n");
+	} finally {
+		await parent.manager.disconnectAll();
+	}
 });
 
 it.each([
@@ -107,6 +142,7 @@ it.each([
 	expect(
 		valid({
 			enabled: false,
+			childInherit: false,
 			timeout: 120_000,
 			requestIdFormat: "string",
 			instructions: false,
@@ -114,6 +150,8 @@ it.each([
 			oauth: { clientId: "client" },
 		}),
 	).toBe(true);
+	expect(valid({ childInherit: true })).toBe(true);
+	expect(valid({ childInherit: "false" })).toBe(false);
 	expect(valid({ instructions: "false" })).toBe(false);
 	expect(valid({ timeout: -1 })).toBe(false);
 	expect(valid({ bogus: true })).toBe(false);

@@ -116,6 +116,11 @@
           "type": "boolean",
           "description": "Whether OMP should try to connect this server."
         },
+        "childInherit": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether child agents can discover and use this server. The owning session is unaffected."
+        },
         "timeout": {
           "type": "number",
           "minimum": 0,
@@ -155,6 +160,7 @@
           "required": ["command"],
           "properties": {
             "enabled": {},
+            "childInherit": {},
             "timeout": {},
             "requestIdFormat": {},
             "instructions": {},
@@ -210,6 +216,7 @@
           "required": ["type", "url"],
           "properties": {
             "enabled": {},
+            "childInherit": {},
             "timeout": {},
             "requestIdFormat": {},
             "instructions": {},
@@ -248,6 +255,7 @@
           "required": ["type", "url"],
           "properties": {
             "enabled": {},
+            "childInherit": {},
             "timeout": {},
             "requestIdFormat": {},
             "instructions": {},

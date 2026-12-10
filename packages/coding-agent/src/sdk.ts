@@ -2213,7 +2213,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// Agent identity and rule/custom-tool discovery depend only on options/cwd/agentDir;
 	// kick off their filesystem scans in parallel with the other independent discoveries.
-	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix);
+	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix || options.parentAgentId);
 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
 	const tuiTranscript = options.tuiTranscript === true && !isSubagentSession;
@@ -3126,7 +3126,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		/** Manager this session created by running discovery (it owns its callbacks); unset when reused. */
 		let ownedMcpManager: MCPManager | undefined;
 		toolSession.mcpManager = mcpManager;
-		toolSession.mcpToolScope = options.mcpToolScope;
+		const mcpToolScope =
+			options.mcpToolScope ?? (isSubagentSession ? (sessionManager.getSessionId() ?? Snowflake.next()) : undefined);
+		if (mcpManager && mcpToolScope !== undefined && options.mcpToolScope === undefined && !isMainThread()) {
+			const manager = mcpManager;
+			if (!manager.openToolScope(mcpToolScope)) throw new Error(`MCP tool view "${mcpToolScope}" is already open`);
+			let open = true;
+			const close = () => {
+				if (!open) return;
+				open = false;
+				manager.closeToolScope(mcpToolScope);
+			};
+			disposeCallbacks.add(close);
+			startupCleanup.defer(close);
+		}
+		toolSession.mcpToolScope = mcpToolScope;
 		toolSession.syncMCPTools = options.syncMCPTools;
 		toolSession.enableMCP = enableMCP;
 		const deferMCPDiscoveryForUI = enableMCP && !mcpManager && options.hasUI === true;
@@ -3155,7 +3169,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		if (enableMCP && !mcpManager && isMainThread()) {
 			if (deferMCPDiscoveryForUI) {
-				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs);
+				const deferredMCPManager = new MCPManager(cwd, undefined, mcpIdleStopMs, undefined, isSubagentSession);
 				ownedMcpManager = deferredMCPManager;
 				mcpManager = deferredMCPManager;
 				deferredMCPManager.setAuthStorage(authStorage);
@@ -3212,6 +3226,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const mcpResult = await logger.time("discoverAndLoadMCPTools", discoverAndLoadMCPTools, cwd, {
 					...mcpDiscoverOptions,
 					idleStopMs: mcpIdleStopMs,
+					childSession: isSubagentSession,
 					authStorage,
 				});
 				const discoveredMCPManager = mcpResult.manager;
@@ -3244,7 +3259,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// receive the parent's manager via `options.mcpManager`, and reassigning
 		// the singleton to the same value is a no-op — keep the gate explicit
 		// to mirror the AsyncJobManager ownership rule.
-		if (mcpManager instanceof MCPManager && !options.parentTaskPrefix) MCPManager.setInstance(mcpManager);
+		if (mcpManager instanceof MCPManager && !isSubagentSession) MCPManager.setInstance(mcpManager);
 
 		const builtInToolNames = [...toolRegistry.keys()];
 		let customToolPaths: ToolPathWithSource[] = [];
@@ -4245,16 +4260,44 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? []
 				: (options.customTools?.filter(tool => !isLegacyBuiltinToolDefinition(tool)) ?? []);
 		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
+		// An SDK child can provide an MCP tool object, but not owner authority to run it.
+		// Tan and revive can pass an already-borrowed manager without enabling discovery.
+		const inheritedMcpManager = options.mcpManager ?? mcpManager;
 		const sdkMcpTools = restrictToolNames
 			? []
-			: (options.mcpTools ?? []).filter(tool => !explicitCustomToolNames.has(tool.name));
+			: (options.mcpTools ?? []).filter(tool => {
+					if (explicitCustomToolNames.has(tool.name)) return false;
+					if (mcpToolScope === undefined) return true;
+					return (
+						!!tool.mcpServerName &&
+						!!tool.mcpToolName &&
+						inheritedMcpManager?.canAccessServer(tool.mcpServerName, mcpToolScope) === true
+					);
+				});
 		initialMcpManagerTools.push(...sdkMcpTools);
+		const scopedMcpTools = mcpToolScope === undefined ? undefined : new Set(sdkMcpTools);
 		const sdkCustomTools = [...sdkMcpTools, ...explicitCustomTools];
 		const sdkCustomToolNames = new Set(sdkCustomTools.map(tool => tool.name));
 		const allCustomTools = [
 			...registeredTools,
 			...sdkCustomTools.map(tool => {
 				const definition = isCustomTool(tool) ? customToolToDefinition(tool) : tool;
+				if (mcpToolScope !== undefined && inheritedMcpManager && scopedMcpTools?.has(tool as CustomTool)) {
+					const execute = definition.execute;
+					definition.execute = async (toolCallId, ...args) => {
+						const server = definition.mcpServerName;
+						if (!server || !inheritedMcpManager.canAccessServer(server, mcpToolScope)) {
+							throw new Error(`MCP tool "${definition.name}" is not available to child agents`);
+						}
+						const invocationId = `${toolCallId}:${crypto.randomUUID()}`;
+						const release = inheritedMcpManager.trackToolCall(mcpToolScope, invocationId);
+						try {
+							return await execute(invocationId, ...args);
+						} finally {
+							release();
+						}
+					};
+				}
 				return { definition, extensionPath: "<sdk>", sourceInfo: extensionToolSourceInfo(definition, "<sdk>") };
 			}),
 		];
@@ -4511,20 +4554,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Mounted commands are absent from the advertised tool set, so a miss on a
 		// command name has nothing to suggest unless the loop is told they exist.
 		const suggestToolCommandNames = (): Iterable<string> => toolSession.toolCommands?.mountedNames ?? [];
-		// Cursor's resource frames ask what THIS client's servers advertise; only
-		// live connections have any. Built once: the advisor bridges answer from
-		// the same connections the primary does.
-		const cursorMcpResources: CursorMcpResourceAdapter | undefined = mcpManager && {
-			serverNames: () => mcpManager.getConnectedServers(),
-			getServerResources: async name => {
-				// The manager registers a server's tools before its background
-				// resource load finishes, so a frame arriving in that window
-				// would read an empty cache and report "advertises nothing".
-				await mcpManager.ensureServerResources(name);
-				return mcpManager.getServerResources(name);
-			},
-			readServerResource: (name, uri) => mcpManager.readServerResource(name, uri),
-		};
+		// Cursor resource frames use the caller's view of live connections.
+		const cursorMcpResources = (scope?: MCPToolScope): CursorMcpResourceAdapter | undefined =>
+			mcpManager && {
+				serverNames: () => mcpManager.getConnectedServers(scope),
+				getServerResources: async name => {
+					// Tools can register before the background resource catalog settles.
+					await mcpManager.ensureServerResources(name, scope);
+					return mcpManager.getServerResources(name, scope);
+				},
+				readServerResource: (name, uri) => mcpManager.readServerResource(name, uri, undefined, scope),
+			};
 		const cursorExecHandlers = async () => {
 			const [{ CursorExecHandlers }, { createBridgeEditTool, createBridgeGrepFactory }] = await Promise.all([
 				import("./cursor"),
@@ -4561,7 +4601,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				getEditReplaceTool: getCursorBridgeEditTool,
 				getToolContext: () => toolContextStore.getContext(),
 				getJudge: (purpose, s) => extensionRunner.getJudge(purpose, s),
-				mcpResources: cursorMcpResources,
+				mcpResources: cursorMcpResources(mcpToolScope),
 				emitEvent: event => cursorEventEmitter?.(event),
 				getTodoPhases: () => session.getTodoPhases(),
 				commitTodoPhases: phases => session.commitTodoPhases(phases),
@@ -4618,10 +4658,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// One omp process asks the model for a hint; the others wait on the daemon and read its answer.
 		const hintLock = (job: string) => daemonMutex("routing-hints").lock(job);
+		const namespaceResources = {
+			getServerResources: (name: string) => toolSession.mcpManager?.getServerResources(name, mcpToolScope),
+			async ensureServerResources(name: string) {
+				await toolSession.mcpManager?.ensureServerResources(name, mcpToolScope);
+			},
+		};
 		mcpNamespaces = new MCPEvalNamespaceCatalog({
 			store: hintStore,
 			deferCompression: true,
-			resources: () => toolSession.mcpManager,
+			resources: () => namespaceResources,
 			compress: createSkillDescriptionCompressor(modelRegistry, settings, {
 				...hintCompressorOptions,
 				purpose: "mcp-namespace-hint",
@@ -4635,7 +4681,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let hostMcpServerInstructions: (() => Map<string, string> | undefined) | undefined;
 		/** Live server instructions from the session's own manager and any host source, sorted by server name. */
 		const readMcpServerInstructions = (): Map<string, string> | undefined => {
-			const own = mcpManager?.getServerInstructions();
+			const own = mcpManager?.getServerInstructions(mcpToolScope);
 			const hosted = hostMcpServerInstructions?.();
 			if (!hosted || hosted.size === 0) return own;
 			if (!own || own.size === 0) return hosted;
@@ -5634,6 +5680,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// (defaulting to read/grep/glob).
 		const createAdvisorToolSession = (): ToolSession => ({
 			...toolSession,
+			mcpToolScope: mcpToolScope ?? advisorAgent.id,
 			state: new ToolConversationState(),
 			// An advisor is a conversation of its own with no hidden-message channel: its preludes stay read-first.
 			noteEvalPreludeCall: undefined,
@@ -5862,10 +5909,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			interactivePrompts: options.interactivePrompts,
 			rebindModelAfterDiscovery: options.model === undefined || options.rebindModelAfterDiscovery === true,
 			toolRegistry,
-			reconcileBrowserMcpFilter: mcpManager
+			reconcileBrowserMcpFilter: ownedMcpManager
 				? async enabled => {
-						await mcpManager.reconcileBrowserFilter(enabled);
-						return mcpManager.getTools();
+						await ownedMcpManager.reconcileBrowserFilter(enabled);
+						return ownedMcpManager.getTools();
 					}
 				: undefined,
 			restrictToolNames,
@@ -5943,7 +5990,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorGetToolContext: toolCall => toolContextStore.getContext(toolCall),
 			// Same live connections the primary bridge reads; an advisor's
 			// resource frame would otherwise report every server as empty.
-			advisorMcpResources: cursorMcpResources,
+			advisorMcpResources: cursorMcpResources(mcpToolScope ?? advisorAgent.id),
 			titleSystemPrompt: options.titleSystemPrompt,
 			autoTitle: options.autoTitle === true && !isSubagentSession,
 		});
@@ -6801,7 +6848,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// init. Both drop-oldest under pressure at cap 100.
 			unsubscribeMcpNotifications = mcpManager.addNotificationListener((server, method, params) => {
 				void extensionRunner.emitMcpNotification({ server, method, params });
-			});
+			}, mcpToolScope);
 			// postmortem.register returns a cancel function; capture it so explicit
 			// session.dispose can remove this from the global list (see finally above).
 			unregisterMcpPostmortem = postmortem.register("mcp-notification-listener-cleanup", () =>

@@ -335,7 +335,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			let mcpManager: MCPManagerApi | undefined;
 			try {
 				mcpManager = await withTimeout(
-					MCPManager.load(),
+					context?.session?.mcpManager ? Promise.resolve(context.session.mcpManager) : MCPManager.load(),
 					UNKNOWN_SKILL_MCP_WAIT_MS,
 					"MCP startup outlasted the unknown-skill wait",
 					context?.signal,
@@ -351,6 +351,7 @@ export class SkillProtocolHandler implements ProtocolHandler {
 					exact: true,
 					waitMs: Math.max(0, deadline - Date.now()),
 					signal: context?.signal,
+					scope: context?.session?.mcpToolScope,
 				}));
 			if (!resource) throw error;
 			// The server, not a loaded skill, sizes this text: keep `read`'s normal result limits.

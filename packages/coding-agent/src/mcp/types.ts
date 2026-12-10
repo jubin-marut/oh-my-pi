@@ -75,6 +75,8 @@ export type MCPRequestIdFormat = "string" | "number";
 interface MCPServerConfigBase {
 	/** Whether this server is enabled (default: true) */
 	enabled?: boolean;
+	/** Whether child agents can see and call this server's tools (default: true). */
+	childInherit?: boolean;
 	/** Request timeout in milliseconds. Zero disables non-tool request deadlines; tool calls use bounded defaults. */
 	timeout?: number;
 	/**

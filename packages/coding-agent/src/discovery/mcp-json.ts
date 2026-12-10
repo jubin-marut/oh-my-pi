@@ -25,6 +25,7 @@ interface MCPConfigFile {
 		string,
 		{
 			enabled?: boolean;
+			childInherit?: boolean;
 			timeout?: number;
 			requestIdFormat?: "string" | "number";
 			instructions?: boolean;
@@ -114,6 +115,7 @@ function transformMCPConfig(config: MCPConfigFile, source: SourceMeta): MCPServe
 			const server: MCPServer = {
 				name,
 				enabled,
+				childInherit: typeof serverConfig.childInherit === "boolean" ? serverConfig.childInherit : undefined,
 				timeout,
 				requestIdFormat,
 				instructions,

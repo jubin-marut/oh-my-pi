@@ -206,6 +206,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			result.push({
 				name: serverName,
 				enabled,
+				childInherit: typeof serverConfig.childInherit === "boolean" ? serverConfig.childInherit : undefined,
 				timeout,
 				requestIdFormat,
 				instructions,

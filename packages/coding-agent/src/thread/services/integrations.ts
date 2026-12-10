@@ -301,26 +301,54 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 /** An MCP tool view a worker opened on main and has not closed. */
 interface WorkerToolScope {
 	readonly manager: MCPManager;
+	readonly generation: number;
 	/** Registry id of the agent whose session the view serves, once that session opened on main. */
 	owner?: string;
 }
 
 /** Main-side subscriptions and MCP tool views one worker holds, ended when it exits. */
 class PeerIntegrationState {
+	/** Mutation authority comes from this main-side link state, never the RPC payload. */
+	readonly mcpScope: MCPToolScope = crypto.randomUUID();
 	readonly subscriptions = new Set<() => void>();
 	readonly #toolScopes = new Map<MCPToolScope, WorkerToolScope>();
 
+	#ownedScope(manager: MCPManager, scope: MCPToolScope): WorkerToolScope | undefined {
+		const registration = this.#toolScopes.get(scope);
+		return registration?.manager === manager && manager.toolScopeGeneration(scope) === registration.generation
+			? registration
+			: undefined;
+	}
+
+	requireScope(manager: MCPManager, scope: MCPToolScope): WorkerToolScope {
+		const registration = this.#ownedScope(manager, scope);
+		if (!registration) throw new Error(`MCP tool view "${scope}" is not open on this worker link`);
+		return registration;
+	}
+
+	resolveScope(manager: MCPManager, scope?: MCPToolScope): MCPToolScope {
+		if (scope === undefined) return this.mcpScope;
+		this.requireScope(manager, scope);
+		return scope;
+	}
+
+	/** A notification listener may use only a view this link opened on this manager. */
+	notificationScope(manager: MCPManager, scope: MCPToolScope | undefined): MCPToolScope {
+		return scope !== undefined && this.#ownedScope(manager, scope) ? scope : this.mcpScope;
+	}
+
 	/** Open `scope` for the worker; only a view this open opened is the worker's to close when it exits. */
 	openToolScope(manager: MCPManager, scope: MCPToolScope, seed: MCPToolScope | null | undefined): boolean {
-		const opened = manager.openToolScope(scope, seed);
-		if (opened) this.#toolScopes.set(scope, { manager });
-		return opened;
+		if (seed != null) this.requireScope(manager, seed);
+		if (!manager.openToolScope(scope, seed)) return false;
+		this.#toolScopes.set(scope, { manager, generation: manager.toolScopeGeneration(scope)! });
+		return true;
 	}
 
 	closeToolScope(manager: MCPManager, scope: MCPToolScope): MCPToolGrant[] {
-		const grants = manager.closeToolScope(scope);
-		if (this.#toolScopes.get(scope)?.manager === manager) this.#toolScopes.delete(scope);
-		return grants;
+		this.requireScope(manager, scope);
+		this.#toolScopes.delete(scope);
+		return manager.closeToolScope(scope);
 	}
 
 	/** `agentId` owns the open view `scope`, if the worker opened one. */
@@ -337,6 +365,7 @@ class PeerIntegrationState {
 		// Each unsubscribe deletes its own (already visited) entry, which Set iteration tolerates.
 		for (const unsubscribe of this.subscriptions) unsubscribe();
 		for (const [scope, { manager, owner }] of this.#toolScopes) {
+			if (!this.#ownedScope(manager, scope)) continue;
 			const grants = manager.closeToolScope(scope);
 			if (owner !== undefined) AgentRegistry.global().setHistory(owner, { mcpToolGrants: grants });
 		}
@@ -371,44 +400,78 @@ function settleQuietly(result: unknown): void {
 }
 
 /** `scope`'s tools as worker views, omitted when `knownVersion` is still current. */
-function toolsReply(manager: MCPManager, knownVersion: number, scope: MCPToolScope | undefined): McpToolsReply {
+function toolsReply(
+	state: PeerIntegrationState,
+	manager: MCPManager,
+	knownVersion: number,
+	scope: MCPToolScope | undefined,
+): McpToolsReply {
+	const registration = scope === undefined ? undefined : state.requireScope(manager, scope);
+	const view = scope ?? state.mcpScope;
 	const version = manager.toolViewsRevision;
 	if (version === knownVersion) return { version };
-	return { version, tools: manager.getTools(scope).map(tool => toWorkerCustomTool(tool)) };
+	const tools = manager.getTools(view).map((tool): typeof tool => ({
+		...toWorkerCustomTool(tool),
+		async execute(toolCallId, params, onUpdate, ctx, signal) {
+			if (scope !== undefined && state.requireScope(manager, scope) !== registration) {
+				throw new Error(`MCP tool view "${scope}" was reopened on this worker link`);
+			}
+			const server = tool.mcpServerName;
+			if (!server || !tool.mcpToolName || !manager.canAccessServer(server, view)) {
+				throw new Error(`MCP tool "${tool.name}" is not available to child agents`);
+			}
+			const invocationId = `${toolCallId}:${crypto.randomUUID()}`;
+			const release = manager.trackToolCall(view, invocationId);
+			try {
+				return await tool.execute(invocationId, params, onUpdate, ctx, signal);
+			} finally {
+				release();
+			}
+		},
+	}));
+	return { version, tools };
 }
 
 function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpManagerProtocol> {
 	return {
-		tools: toolsReply,
+		tools: (manager, version, scope) => toolsReply(state, manager, version, scope),
+		canAccessServer: (manager, name, scope) => manager.canAccessServer(name, state.resolveScope(manager, scope)),
 		openToolScope: (manager, scope, seed) => state.openToolScope(manager, scope, seed),
 		closeToolScope: (manager, scope) => state.closeToolScope(manager, scope),
-		grantToolScope: (manager, scope, tools) => manager.grantToolScope(scope, tools),
-		trackToolCall: (manager, scope, toolCallId) =>
-			trackWorkerSubscription(state.subscriptions, manager.trackToolCall(scope, toolCallId)),
+		grantToolScope: (manager, scope, tools) => {
+			state.requireScope(manager, scope);
+			manager.grantToolScope(scope, tools);
+		},
+		trackToolCall: (manager, scope, toolCallId) => {
+			state.requireScope(manager, scope);
+			return trackWorkerSubscription(state.subscriptions, manager.trackToolCall(scope, toolCallId));
+		},
 		onToolsChanged: (manager, listener) =>
 			trackWorkerSubscription(
 				state.subscriptions,
 				manager.addToolsChangedListener(() => settleQuietly(listener())),
 			),
-		onNotification: (manager, listener) =>
+		onNotification: (manager, listener, scope) =>
 			trackWorkerSubscription(
 				state.subscriptions,
-				manager.addNotificationListener((serverName, method, params) =>
-					settleQuietly(listener(serverName, method, params)),
+				manager.addNotificationListener(
+					(serverName, method, params) => settleQuietly(listener(serverName, method, params)),
+					state.notificationScope(manager, scope),
 				),
 			),
-		connectedServers: manager => manager.getConnectedServers(),
-		serverResources: (manager, name) => manager.getServerResources(name),
-		ensureServerResources: (manager, name) => manager.ensureServerResources(name),
+		connectedServers: (manager, scope) => manager.getConnectedServers(state.resolveScope(manager, scope)),
+		serverResources: (manager, name, scope) => manager.getServerResources(name, state.resolveScope(manager, scope)),
+		ensureServerResources: (manager, name, scope) => manager.ensureServerResources(name, state.resolveScope(manager, scope)),
 		waitForPendingConnections: manager => manager.waitForPendingConnections(),
-		readServerResource: (manager, name, uri, options) => manager.readServerResource(name, uri, options),
-		serverInstructions: manager => manager.getServerInstructions(),
-		reconcileBrowserFilter: (manager, enabled) => manager.reconcileBrowserFilter(enabled),
-		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options),
-		unmountServer: (manager, name) => manager.unmountServer(name),
-		restartServer: (manager, name) => manager.restartServer(name),
-		listServers: manager => manager.listServers(),
-		describeServer: (manager, name) => manager.describeServer(name),
+		readServerResource: (manager, name, uri, options, scope) =>
+			manager.readServerResource(name, uri, options, state.resolveScope(manager, scope)),
+		serverInstructions: (manager, scope) => manager.getServerInstructions(state.resolveScope(manager, scope)),
+		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options, state.mcpScope),
+		unmountServer: (manager, name) => manager.unmountServer(name, state.mcpScope),
+		restartServer: (manager, name) => manager.restartServer(name, state.mcpScope),
+		listServers: manager => manager.listServers().filter(server => manager.canAccessServer(server.name, state.mcpScope)),
+		describeServer: (manager, name) =>
+			manager.canAccessServer(name, state.mcpScope) ? manager.describeServer(name) : undefined,
 	};
 }
 

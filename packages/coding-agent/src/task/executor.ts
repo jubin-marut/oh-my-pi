@@ -1161,7 +1161,9 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 					.find(t => t.mcpServerName === serverName && t.mcpToolName === mcpToolName);
 				if (!source?.execute) {
 					return {
-						content: [{ type: "text" as const, text: `MCP error: tool ${mcpToolName} no longer available` }],
+						content: [
+							{ type: "text" as const, text: `MCP error: tool ${mcpToolName} is not available in this child session` },
+						],
 						details: { serverName, mcpToolName, isError: true },
 					};
 				}
@@ -5044,7 +5046,10 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
  * read from `options.settings`; a call without settings runs here.
  */
 export async function runSubprocess(options: ExecutorOptions): Promise<SingleResult> {
-	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
+	// Keep a nested spawn on the host of the MCP view it inherits; another worker
+	// link cannot use that view as its seed.
+	const borrowedMcpView = options.mcpManager !== undefined && options.mcpToolScope !== undefined;
+	const pool = !borrowedMcpView && isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
 }
 

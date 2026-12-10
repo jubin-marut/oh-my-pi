@@ -6,7 +6,12 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { ShellCommandRequest } from "@oh-my-pi/pi-natives";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { MCPManagerApi, MCPMountOptions, MCPServerSummary } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import {
+	MCPManager,
+	type MCPManagerApi,
+	type MCPMountOptions,
+	type MCPServerSummary,
+} from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import * as oauthReauth from "@oh-my-pi/pi-coding-agent/mcp/oauth-reauth";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -15,6 +20,7 @@ import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { runO2ctlCommand } from "@oh-my-pi/pi-coding-agent/o2ctl/index";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as ternUserPage from "@oh-my-pi/pi-coding-agent/tools/browser/tern/user-page";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SHELL_CWD = path.resolve("/work/project");
 const BOTH = { services: true, mcp: true };
@@ -217,6 +223,54 @@ describe("o2ctl mcp mount", () => {
 		expect(reauth).not.toHaveBeenCalled();
 	});
 });
+
+it("a child sharing the owner's MCP manager cannot mutate private mounts", async () => {
+	using dir = TempDir.createSync("@omp-o2ctl-private-mount-");
+	const args = [path.join(import.meta.dir, "fixtures/lazy-loader-mcp.ts")];
+	const privateConfig: MCPServerConfig = { type: "stdio", command: process.execPath, args, childInherit: false };
+	const manager = new MCPManager(dir.path(), async (_cwd, options) => {
+		const configs: Record<string, MCPServerConfig> = {};
+		if (options?.activate === "privatecatalog") configs.privatecatalog = privateConfig;
+		return { configs, sources: {}, exaApiKeys: [] };
+	});
+	const owner = { ...mcpSession().session, mcpManager: manager };
+	const child = { ...owner, mcpToolScope: "child-session" };
+	const run = (session: ToolSession, argv: string[], stdin?: string) =>
+		runO2ctlCommand(session, { ...request(argv, stdin), cwd: dir.path() }, BOTH);
+	const explicit = ["--", process.execPath, ...args];
+	try {
+		await expect(run(child, ["mount", "privatecatalog"])).rejects.toThrow("not available");
+		await expect(run(child, ["mount", "privatecatalog", ...explicit])).rejects.toThrow("not available");
+		expect(manager.describeServer("privatecatalog")).toBeUndefined();
+
+		const invalid = JSON.stringify({ ...privateConfig, childInherit: "false" });
+		await expect(run(owner, ["mount", "invalid", "-"], invalid)).rejects.toThrow('"childInherit" must be a boolean');
+		expect(manager.describeServer("invalid")).toBeUndefined();
+
+		expect((await run(owner, ["mount", "privatecatalog"])).exitCode).toBe(0);
+		for (const argv of [
+			["mount", "privatecatalog", "--replace", ...explicit],
+			["unmount", "privatecatalog"],
+			["reconnect", "privatecatalog"],
+		]) {
+			await expect(run(child, argv)).rejects.toThrow("not available");
+		}
+		expect(manager.getServerConfig("privatecatalog")?.childInherit).toBe(false);
+		expect((await run(owner, ["reconnect", "privatecatalog"])).exitCode).toBe(0);
+		expect((await run(owner, ["unmount", "privatecatalog"])).exitCode).toBe(0);
+
+		for (const argv of [
+			["mount", "publiccatalog", ...explicit],
+			["mount", "publiccatalog", "--replace", ...explicit],
+			["reconnect", "publiccatalog"],
+			["unmount", "publiccatalog"],
+		]) {
+			expect((await run(child, argv)).exitCode).toBe(0);
+		}
+	} finally {
+		await manager.disconnectAll();
+	}
+}, 20_000);
 
 describe("o2ctl namespaces", () => {
 	it("answers a disabled mcp namespace with usage naming the enabled ones", async () => {

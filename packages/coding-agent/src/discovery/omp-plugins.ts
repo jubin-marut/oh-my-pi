@@ -241,6 +241,7 @@ interface RawMcpServer {
 	requestIdFormat?: unknown;
 	instructions?: unknown;
 	stateful?: unknown;
+	childInherit?: unknown;
 	command?: string;
 	args?: string[];
 	env?: Record<string, string>;
@@ -316,6 +317,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 			items.push({
 				name: serverName,
 				...(cfg.enabled !== undefined && { enabled: cfg.enabled }),
+				...(typeof cfg.childInherit === "boolean" && { childInherit: cfg.childInherit }),
 				...(cfg.timeout !== undefined && { timeout: cfg.timeout }),
 				...(requestIdFormat !== undefined && { requestIdFormat }),
 				...(instructions !== undefined && { instructions }),

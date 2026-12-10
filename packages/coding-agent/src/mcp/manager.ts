@@ -159,11 +159,8 @@ export interface MCPToolGrant {
 interface ScopedToolEntry {
 	/** Taken from the manager-wide counter that only goes up, so no other entry of the manager has it. */
 	readonly id: number;
-	readonly scopes: Set<MCPToolScope>;
+	readonly scopes: Set<MCPToolScope | symbol>;
 }
-
-/** Scope of the session that owns the manager. */
-const OWNER_TOOL_SCOPE: MCPToolScope = "owner";
 
 function createMcpStartupFailure(serverName: string, error: string, source?: SourceMeta): McpConnectionStatusEvent {
 	return source
@@ -172,10 +169,8 @@ function createMcpStartupFailure(serverName: string, error: string, source?: Sou
 }
 
 /**
- * Bounded buffer for notifications received before any listener attaches.
- * Mirrors {@link IrcBus}'s `MAILBOX_CAP` — drop-oldest on overflow. Drained
- * into the first {@link MCPManager.addNotificationListener} subscriber, then
- * cleared; subsequent frames deliver directly to attached listeners.
+ * Notifications with no eligible listener wait for the first matching subscription.
+ * Mirrors {@link IrcBus}'s `MAILBOX_CAP` — drop-oldest on overflow.
  */
 const NOTIFICATION_BUFFER_CAP = 100;
 
@@ -285,6 +280,8 @@ export interface MCPManagerApi {
 	 * connect, and tools a server adds while no call to it runs, every session sees.
 	 */
 	getTools(scope?: MCPToolScope): CustomTool<TSchema, MCPToolDetails>[];
+	/** Whether a named server is available in this session's view. Unknown servers are not inherited. */
+	canAccessServer(name: string, scope?: MCPToolScope): boolean;
 	/**
 	 * Open the view of the session `scope` names. A view opened for the first
 	 * time starts from `seed`'s (default: the owner's; `null`: none), so a child
@@ -319,13 +316,19 @@ export interface MCPManagerApi {
 	/** Subscribe to tool-set changes; returns an unsubscribe fn. */
 	addToolsChangedListener(listener: () => void): () => void;
 	/** Subscribe to every server notification frame; returns an unsubscribe fn. */
-	addNotificationListener(listener: (serverName: string, method: string, params: unknown) => void): () => void;
+	addNotificationListener(
+		listener: (serverName: string, method: string, params: unknown) => void,
+		scope?: MCPToolScope,
+	): () => void;
 	/** Names of currently connected servers. */
-	getConnectedServers(): string[];
+	getConnectedServers(scope?: MCPToolScope): string[];
 	/** Cached resources/templates of one server. */
-	getServerResources(name: string): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined;
+	getServerResources(
+		name: string,
+		scope?: MCPToolScope,
+	): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined;
 	/** Wait until one server's resource catalog is loaded. */
-	ensureServerResources(name: string): Promise<void>;
+	ensureServerResources(name: string, scope?: MCPToolScope): Promise<void>;
 	/** Wait for in-flight connection attempts. */
 	waitForPendingConnections(): Promise<void>;
 	/** Read one resource from a server. */
@@ -333,17 +336,21 @@ export interface MCPManagerApi {
 		name: string,
 		uri: string,
 		options?: MCPInputRequestOptions,
+		scope?: MCPToolScope,
 	): Promise<MCPResourceReadResult | undefined>;
 	/** Server-provided instructions by server name. */
-	getServerInstructions(): Map<string, string>;
-	/** Apply the browser-MCP filter after the built-in browser capability toggled. */
-	reconcileBrowserFilter(enabled: boolean): Promise<void>;
+	getServerInstructions(scope?: MCPToolScope): Map<string, string>;
 	/** Connect `config` as server `name` for this process; `undefined` activates a configured but inactive server. Resolves once its tools are published and the owning session refreshed. */
-	mountServer(name: string, config: MCPServerConfig | undefined, options?: MCPMountOptions): Promise<MCPServerSummary>;
+	mountServer(
+		name: string,
+		config: MCPServerConfig | undefined,
+		options?: MCPMountOptions,
+		scope?: MCPToolScope,
+	): Promise<MCPServerSummary>;
 	/** Disconnect and forget a mounted server; rejects for configured or unknown names. */
-	unmountServer(name: string): Promise<void>;
+	unmountServer(name: string, scope?: MCPToolScope): Promise<void>;
 	/** Manual reconnect (`/mcp reconnect` semantics: restart upstream, reload tools); rejects when it fails. */
-	restartServer(name: string): Promise<MCPServerSummary>;
+	restartServer(name: string, scope?: MCPToolScope): Promise<MCPServerSummary>;
 	/** Every configured, connected, and mounted server, sorted by name. */
 	listServers(): MCPServerSummary[];
 	/** One server's detail, undefined when unknown. */
@@ -504,16 +511,17 @@ export class MCPManager implements MCPManagerApi {
 	#builtinDrops = new Map<string, MCPDroppedServer>();
 	#authStorage: AuthStorage | null = null;
 	#authHandler?: MCPAuthHandler;
-	#notificationListeners = new Set<(serverName: string, method: string, params: unknown) => void>();
+	#notificationListeners = new Set<{
+		listener: (serverName: string, method: string, params: unknown) => void;
+		scope?: MCPToolScope;
+	}>();
 	#connectionStatusListeners = new Set<(event: McpConnectionStatusEvent) => void>();
 	#catalogChangeListeners = new Set<(event: McpCatalogChangeEvent) => void>();
 	#toolsChangedListeners = new Set<() => void>();
 	/**
-	 * Notifications received before any listener attached, to be drained on
-	 * the first {@link addNotificationListener} call. Bounded by
-	 * {@link NOTIFICATION_BUFFER_CAP}, drop-oldest on overflow.
+	 * Notifications waiting for an eligible listener, bounded by {@link NOTIFICATION_BUFFER_CAP}.
 	 */
-	#pendingNotifications: Array<{ server: string; method: string; params: unknown }> = [];
+	#pendingNotifications: Array<{ server: string; method: string; params: unknown; ownerOnly: boolean }> = [];
 	#onToolsChanged?: (tools: CustomTool<TSchema, MCPToolDetails>[]) => void | Promise<void>;
 	/** In-flight owner-handler run; changes arriving while it runs coalesce into one trailing call. */
 	#ownerToolsRun?: Promise<void>;
@@ -539,6 +547,8 @@ export class MCPManager implements MCPManagerApi {
 	#epoch = 0;
 	/** Aborts the handshakes of the current epoch; replaced on disconnectAll. */
 	#connectAbort = new AbortController();
+	/** Owner grants never share a key space with caller-provided session ids. */
+	readonly #ownerToolScope = Symbol("MCP owner tool view");
 	/**
 	 * Views open now, each with the number of its open; each leaves at {@link closeToolScope},
 	 * when its session is disposed. A call grants its view only while the open it started in
@@ -575,6 +585,8 @@ export class MCPManager implements MCPManagerApi {
 		private idleMs: number = MCP_DEFAULT_IDLE_MS,
 		/** Where this manager's servers are hosted; the process-wide host when absent. Tests script their own. */
 		private hostAccess?: McpHostAccess,
+		/** A child without a shared manager may discover only inheritable servers. */
+		private childSession = false,
 	) {}
 
 	/**
@@ -685,8 +697,8 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Register a listener for server-initiated MCP notifications.
 	 *
-	 * The listener is called for every JSON-RPC notification received from any
-	 * connected server, AFTER the manager's own handling of known methods
+	 * A listener receives notifications from servers in its view, after the
+	 * manager's own handling of known methods
 	 * (`notifications/tools/list_changed`, `notifications/resources/list_changed`,
 	 * `notifications/resources/updated`, `notifications/prompts/list_changed`).
 	 * For list-change methods the internal refresh promise is awaited before
@@ -695,10 +707,8 @@ export class MCPManager implements MCPManagerApi {
 	 * server-initiated events into session-level behavior (e.g. an extension
 	 * injecting a steer via `pi.sendMessage`).
 	 *
-	 * Notifications received before any listener attached are buffered
-	 * (bounded FIFO, cap {@link NOTIFICATION_BUFFER_CAP}, drop-oldest) and
-	 * drained into the first subscriber — matches {@link setOnPromptsChanged}'s
-	 * replay-on-attach and {@link IrcBus}'s mailbox semantics.
+	 * If no attached listener can see a notification, it waits in the bounded
+	 * buffer for the first eligible subscriber.
 	 *
 	 * Returns an unsubscribe function; call it to remove the listener.
 	 *
@@ -706,14 +716,21 @@ export class MCPManager implements MCPManagerApi {
 	 * isolation — a listener that throws does not prevent other listeners from
 	 * firing.
 	 */
-	addNotificationListener(listener: (serverName: string, method: string, params: unknown) => void): () => void {
-		const wasEmpty = this.#notificationListeners.size === 0;
-		this.#notificationListeners.add(listener);
+	addNotificationListener(
+		listener: (serverName: string, method: string, params: unknown) => void,
+		scope?: MCPToolScope,
+	): () => void {
+		const registration = { listener, scope };
+		this.#notificationListeners.add(registration);
 
-		// Drain startup-buffered notifications into the first attaching listener.
-		if (wasEmpty && this.#pendingNotifications.length > 0) {
+		// Drain only frames this listener can see; a child must not consume the owner's backlog.
+		if (this.#pendingNotifications.length > 0) {
 			const pending = this.#pendingNotifications.splice(0);
 			for (const frame of pending) {
+				if ((frame.ownerOnly && scope !== undefined) || !this.canAccessServer(frame.server, scope)) {
+					this.#pendingNotifications.push(frame);
+					continue;
+				}
 				try {
 					listener(frame.server, frame.method, frame.params);
 				} catch (error) {
@@ -727,7 +744,7 @@ export class MCPManager implements MCPManagerApi {
 		}
 
 		return () => {
-			this.#notificationListeners.delete(listener);
+			this.#notificationListeners.delete(registration);
 		};
 	}
 
@@ -942,7 +959,7 @@ export class MCPManager implements MCPManagerApi {
 
 	/** Load configs and remember which servers built-in transforms dropped. */
 	async #discoverConfigs(options: LoadMCPConfigsOptions): Promise<LoadMCPConfigsResult> {
-		const loaded = await this.loadConfigs(this.cwd, options);
+		const loaded = await this.loadConfigs(this.cwd, { ...options, childSession: this.childSession });
 		this.#builtinDrops.clear();
 		const dropped = loaded.dropped ?? {};
 		for (const name in dropped) {
@@ -1088,6 +1105,7 @@ export class MCPManager implements MCPManagerApi {
 		const connectionTasks: ConnectionTask[] = [];
 
 		for (const [name, config] of Object.entries(configs)) {
+			if (this.childSession && config.childInherit === false) continue;
 			this.#startupServers.add(name);
 			// Connecting a server by name (`/mcp enable`) ends its built-in drop.
 			this.#builtinDrops.delete(name);
@@ -1337,8 +1355,11 @@ export class MCPManager implements MCPManagerApi {
 	 */
 	#observeToolCall(name: string): MCPToolCallObserver {
 		return toolCallId => {
-			const scope = this.#toolCallScopes.get(toolCallId) ?? OWNER_TOOL_SCOPE;
-			const open = this.#toolScopes.get(scope);
+			const scope = this.#toolCallScopes.get(toolCallId);
+			if (!this.canAccessServer(name, scope)) {
+				throw new Error(`MCP server "${name}" is not available to child agents`);
+			}
+			const open = scope === undefined ? undefined : this.#toolScopes.get(scope);
 			this.#inFlightToolCalls.set(name, (this.#inFlightToolCalls.get(name) ?? 0) + 1);
 			return async () => {
 				const remaining = (this.#inFlightToolCalls.get(name) ?? 1) - 1;
@@ -1356,35 +1377,43 @@ export class MCPManager implements MCPManagerApi {
 	 * grants the owner's view, or its own view while `open`, the open the call started in, lasts:
 	 * a view closed since, even one opened again under the same id, gets nothing.
 	 */
-	#grantServerTools(name: string, scope: MCPToolScope, open: number | undefined): void {
+	#grantServerTools(name: string, scope: MCPToolScope | undefined, open: number | undefined): void {
 		const scoped = this.#scopedTools.get(name);
 		if (!scoped) return;
-		if (scope !== OWNER_TOOL_SCOPE && (open === undefined || this.#toolScopes.get(scope) !== open)) return;
+		if (scope !== undefined && (open === undefined || this.#toolScopes.get(scope) !== open)) return;
+		const view = scope ?? this.#ownerToolScope;
 		let granted = false;
 		for (const { scopes } of scoped.values()) {
-			if (scopes.has(scope)) continue;
-			scopes.add(scope);
+			if (scopes.has(view)) continue;
+			scopes.add(view);
 			granted = true;
 		}
 		if (!granted) return;
 		this.#toolViewsRevision++;
-		if (scope === OWNER_TOOL_SCOPE) {
+		if (scope === undefined) {
 			this.#notifyOwnerToolsChanged().catch(error => logger.debug("MCP tools-changed handler failed", { error }));
 		} else {
 			this.#emitToolsChanged();
 		}
 	}
 
-	openToolScope(scope: MCPToolScope, seed: MCPToolScope | null = OWNER_TOOL_SCOPE): boolean {
+	openToolScope(scope: MCPToolScope, seed?: MCPToolScope | null): boolean {
 		if (this.#toolScopes.has(scope)) return false;
 		this.#toolScopes.set(scope, this.#nextToolScopeOpen++);
 		if (seed === null) return true;
-		for (const scoped of this.#scopedTools.values()) {
+		const seedView = seed ?? this.#ownerToolScope;
+		for (const [server, scoped] of this.#scopedTools) {
+			if (!this.canAccessServer(server, scope)) continue;
 			for (const { scopes } of scoped.values()) {
-				if (scopes.has(seed)) scopes.add(scope);
+				if (scopes.has(seedView)) scopes.add(scope);
 			}
 		}
 		return true;
+	}
+
+	/** Main-side RPC registration fence: closing and reopening an id starts a new view. */
+	toolScopeGeneration(scope: MCPToolScope): number | undefined {
+		return this.#toolScopes.get(scope);
 	}
 
 	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {
@@ -1393,7 +1422,9 @@ export class MCPManager implements MCPManagerApi {
 		for (const [server, scoped] of this.#scopedTools) {
 			// An entry left with no scope stays: the tool is then seen by no view, where an absent one is seen by all.
 			for (const [tool, { id, scopes }] of scoped) {
-				if (scopes.delete(scope)) grants.push({ server, tool, entry: id, issuer: this.#owner });
+				if (scopes.delete(scope) && this.canAccessServer(server, scope)) {
+					grants.push({ server, tool, entry: id, issuer: this.#owner });
+				}
 			}
 		}
 		if (grants.length > 0) this.#toolViewsRevision++;
@@ -1401,12 +1432,11 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	grantToolScope(scope: MCPToolScope, tools: readonly MCPToolGrant[]): void {
-		// Only the owner's view or one open now takes grants.
-		if (scope !== OWNER_TOOL_SCOPE && !this.#toolScopes.has(scope)) return;
+		if (!this.#toolScopes.has(scope)) return;
 		let granted = false;
 		for (const { server, tool, entry, issuer } of tools) {
 			// Only a grant this manager issued: another manager numbers its entries from zero too.
-			if (issuer !== this.#owner) continue;
+			if (issuer !== this.#owner || !this.canAccessServer(server, scope)) continue;
 			// Only onto the entry the grant was made on: a tool of that name added again since is another's.
 			const mounted = this.#scopedTools.get(server)?.get(tool);
 			if (mounted?.id !== entry || mounted.scopes.has(scope)) continue;
@@ -1497,16 +1527,10 @@ export class MCPManager implements MCPManagerApi {
 			await refreshPromise;
 		}
 
-		// Buffer for late-attaching subscribers when no listener exists yet.
-		if (this.#notificationListeners.size === 0) {
-			this.#pendingNotifications.push({ server: serverName, method, params });
-			if (this.#pendingNotifications.length > NOTIFICATION_BUFFER_CAP) {
-				this.#pendingNotifications.shift();
-			}
-			return;
-		}
-
-		for (const listener of this.#notificationListeners) {
+		let delivered = false;
+		for (const { listener, scope } of this.#notificationListeners) {
+			if (!this.canAccessServer(serverName, scope)) continue;
+			delivered = true;
 			try {
 				listener(serverName, method, params);
 			} catch (error) {
@@ -1517,13 +1541,35 @@ export class MCPManager implements MCPManagerApi {
 				});
 			}
 		}
+		if (!delivered) {
+			this.#pendingNotifications.push({
+				server: serverName,
+				method,
+				params,
+				ownerOnly: !this.#isInheritable(serverName),
+			});
+			if (this.#pendingNotifications.length > NOTIFICATION_BUFFER_CAP) this.#pendingNotifications.shift();
+		}
 	}
 
-	getTools(scope: MCPToolScope = OWNER_TOOL_SCOPE): CustomTool<TSchema, MCPToolDetails>[] {
-		if (this.#scopedTools.size === 0) return this.#tools;
+	canAccessServer(name: string, scope?: MCPToolScope): boolean {
+		return (scope === undefined && !this.childSession) || this.#isInheritable(name);
+	}
+
+	#isInheritable(name: string): boolean {
+		const config = this.#serverConfigs.get(name) ?? this.#mounts.get(name)?.config;
+		return config !== undefined && (config.childInherit === undefined || config.childInherit === true);
+	}
+
+	getTools(scope?: MCPToolScope): CustomTool<TSchema, MCPToolDetails>[] {
+		const child = scope !== undefined || this.childSession;
+		if (!child && this.#scopedTools.size === 0) return this.#tools;
+		const view = scope ?? this.#ownerToolScope;
 		return this.#tools.filter(tool => {
-			const entry = this.#scopedTools.get(tool.mcpServerName ?? "")?.get(tool.mcpToolName ?? "");
-			return entry === undefined || entry.scopes.has(scope);
+			const { mcpServerName: server, mcpToolName: name } = tool;
+			if (child && (!server || !name || !this.canAccessServer(server, scope))) return false;
+			const entry = this.#scopedTools.get(server ?? "")?.get(name ?? "");
+			return entry === undefined || entry.scopes.has(view);
 		});
 	}
 
@@ -1737,9 +1783,11 @@ export class MCPManager implements MCPManagerApi {
 	 * starting a fresh one against the new definition.
 	 */
 	updateServerConfig(name: string, config: MCPServerConfig): Promise<MCPServerConnection | null> | undefined {
+		const previousInheritance = this.#serverConfigs.get(name)?.childInherit;
 		this.#serverConfigs.set(name, config);
 		const connection = this.#connections.get(name);
 		if (connection) connection.config = config;
+		if (previousInheritance !== config.childInherit) this.#emitToolsChanged();
 		return this.#pendingReconnections.get(name);
 	}
 
@@ -1807,8 +1855,11 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Get all connected server names.
 	 */
-	getConnectedServers(): string[] {
-		return Array.from(this.#connections.keys());
+	getConnectedServers(scope?: MCPToolScope): string[] {
+		const names = Array.from(this.#connections.keys());
+		return !this.childSession && scope === undefined
+			? names
+			: names.filter(name => this.canAccessServer(name, scope));
 	}
 
 	/**
@@ -1880,19 +1931,29 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		config: MCPServerConfig | undefined,
 		options: MCPMountOptions = {},
+		scope?: MCPToolScope,
 	): Promise<MCPServerSummary> {
 		const { replace = false, signal } = options;
 		const nameError = validateServerName(name);
 		if (nameError) throw new Error(nameError);
 		signal?.throwIfAborted();
 		const activate = config === undefined;
-		this.#assertMountable(name, activate, replace);
-		const resolved = config ?? (await this.#loadInactiveConfig(name));
+		this.#assertMountable(name, activate, replace, scope);
+		const child = this.childSession || scope !== undefined;
+		// Inactive definitions are not in the manager. Do not let an explicit child mount
+		// shadow a private configured name just because that definition is not connected.
+		const configured =
+			activate || (child && !this.#isKnown(name)) ? await this.#loadInactiveConfig(name) : undefined;
+		const resolved = config ?? configured;
+		if (!resolved) throw new Error(`"${name}" is not a configured MCP server; give a command or URL to mount it`);
+		if (child && (resolved.childInherit === false || configured?.childInherit === false)) {
+			throw new Error(`MCP server "${name}" is not available to child agents`);
+		}
 		const configErrors = validateServerConfig(name, resolved);
 		if (configErrors.length > 0) throw new Error(configErrors.join("; "));
 		signal?.throwIfAborted();
 		// The lookup awaited: a discovery or another mount may have claimed the name since.
-		this.#assertMountable(name, activate, replace);
+		this.#assertMountable(name, activate, replace, scope);
 
 		const mount: MountedServer = { config: resolved };
 		const replacing = this.#mounts.has(name);
@@ -1920,7 +1981,8 @@ export class MCPManager implements MCPManagerApi {
 		return this.#summarize(name);
 	}
 
-	async unmountServer(name: string): Promise<void> {
+	async unmountServer(name: string, scope?: MCPToolScope): Promise<void> {
+		if (!this.canAccessServer(name, scope)) throw new Error(`MCP server "${name}" is not available to child agents`);
 		if (!this.#mounts.has(name)) {
 			throw new Error(
 				this.#isKnown(name)
@@ -1932,7 +1994,8 @@ export class MCPManager implements MCPManagerApi {
 		await this.#ownerToolsRun?.catch(() => {});
 	}
 
-	async restartServer(name: string): Promise<MCPServerSummary> {
+	async restartServer(name: string, scope?: MCPToolScope): Promise<MCPServerSummary> {
+		if (!this.canAccessServer(name, scope)) throw new Error(`MCP server "${name}" is not available to child agents`);
 		if (!this.#isKnown(name)) throw new Error(`Unknown MCP server "${name}"`);
 		// A mount outlives `disconnectAll`, which forgets the config a reconnect reads.
 		const mount = this.#mounts.get(name);
@@ -1947,7 +2010,10 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/** Reject a mount of `name` that would shadow a configured server or, without `replace`, another mount. */
-	#assertMountable(name: string, activate: boolean, replace: boolean): void {
+	#assertMountable(name: string, activate: boolean, replace: boolean, scope?: MCPToolScope): void {
+		if (this.#isKnown(name) && !this.canAccessServer(name, scope)) {
+			throw new Error(`MCP server "${name}" is not available to child agents`);
+		}
 		if (this.#mounts.has(name)) {
 			if (!replace) throw new Error(`"${name}" is already mounted; replace it to swap its config`);
 			return;
@@ -1963,7 +2029,7 @@ export class MCPManager implements MCPManagerApi {
 	 * Config of server `name` as discovery finds it while ignoring that it is inactive (`enabled: false`,
 	 * user `disabledServers`, built-in drop), with the discovery's project-config opt-out. Writes nothing.
 	 */
-	async #loadInactiveConfig(name: string): Promise<MCPServerConfig> {
+	async #loadInactiveConfig(name: string): Promise<MCPServerConfig | undefined> {
 		const options = this.#discoverOptions;
 		const loaded = await this.loadConfigs(this.cwd, {
 			enableProjectConfig: options?.enableProjectConfig,
@@ -1973,9 +2039,7 @@ export class MCPManager implements MCPManagerApi {
 			builtinTransforms: options?.builtinTransforms,
 			activate: name,
 		});
-		const config = loaded.configs[name];
-		if (!config) throw new Error(`"${name}" is not a configured MCP server; give a command or URL to mount it`);
-		return config;
+		return loaded.configs[name];
 	}
 
 	/**
@@ -2653,7 +2717,8 @@ export class MCPManager implements MCPManagerApi {
 	 * listing failed transiently; only the templates are listed again, never the whole catalog,
 	 * and that retry is the connection's pending refresh so concurrent callers share it.
 	 */
-	async ensureServerResources(name: string): Promise<void> {
+	async ensureServerResources(name: string, scope?: MCPToolScope): Promise<void> {
+		if (!this.canAccessServer(name, scope)) return;
 		const connection = this.#connections.get(name);
 		if (!connection || !serverSupportsResources(connection.capabilities)) return;
 		const pending = this.#pendingResourceRefresh.get(name);
@@ -2692,7 +2757,11 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Get resources and templates for a specific server.
 	 */
-	getServerResources(name: string): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined {
+	getServerResources(
+		name: string,
+		scope?: MCPToolScope,
+	): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined {
+		if (!this.canAccessServer(name, scope)) return undefined;
 		const connection = this.#connections.get(name);
 		if (!connection) return undefined;
 		return {
@@ -2708,7 +2777,9 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		uri: string,
 		options?: MCPInputRequestOptions,
+		scope?: MCPToolScope,
 	): Promise<MCPResourceReadResult | undefined> {
+		if (!this.canAccessServer(name, scope)) throw new Error(`MCP server "${name}" is not available to child agents`);
 		const connection = this.#connections.get(name);
 		if (!connection) return undefined;
 		return readResource(connection, uri, options);
@@ -2743,9 +2814,10 @@ export class MCPManager implements MCPManagerApi {
 	 * shifts with late connects and reconnects; sorting keeps the rendered
 	 * "## MCP Server Instructions" section byte-stable so the provider prompt cache survives.
 	 */
-	getServerInstructions(): Map<string, string> {
+	getServerInstructions(scope?: MCPToolScope): Map<string, string> {
 		const instructions: [string, string][] = [];
 		for (const [name, connection] of this.#connections) {
+			if (!this.canAccessServer(name, scope)) continue;
 			if (connection.config.instructions !== false && connection.instructions) {
 				instructions.push([name, connection.instructions]);
 			}

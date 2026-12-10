@@ -1,26 +1,15 @@
 import { describe, expect, it } from "bun:test";
-import { type } from "@oh-my-pi/omptype";
+import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type CustomTool, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-
-const mcpTool: CustomTool = {
-	name: "mcp__fixture_probe",
-	label: "Fixture probe",
-	description: "Probe the fixture server.",
-	parameters: type({ query: "string" }),
-	mcpServerName: "fixture",
-	mcpToolName: "probe",
-	async execute() {
-		return { content: [{ type: "text", text: "fixture" }] };
-	},
-};
 
 describe("/tan prompt-cache tool presentation", () => {
 	for (const toolCommands of [true, false]) {
@@ -30,6 +19,14 @@ describe("/tan prompt-cache tool presentation", () => {
 			const settings = Settings.isolated({ "tools.commands": toolCommands, "marketplace.autoUpdate": "off" });
 			const auth = createInMemoryAuthStorage();
 			auth.keys.setRuntime("openai", "test-key");
+			const mcpManager = new MCPManager(cwd);
+			await mcpManager.mountServer("fixture", {
+				type: "stdio",
+				command: process.execPath,
+				args: [path.join(import.meta.dir, "fixtures/lazy-loader-mcp.ts")],
+			});
+			const [mcpTool] = mcpManager.getTools();
+			if (!mcpTool) throw new Error("missing catalog tool");
 			const base = {
 				cwd,
 				agentDir: cwd,
@@ -41,6 +38,7 @@ describe("/tan prompt-cache tool presentation", () => {
 				slashCommands: [],
 				enableLsp: false,
 				enableMCP: false,
+				mcpManager,
 				disableExtensionDiscovery: true,
 				skipPythonPreflight: true,
 				mcpTools: [mcpTool],
@@ -112,6 +110,7 @@ describe("/tan prompt-cache tool presentation", () => {
 				}
 			} finally {
 				await parent.dispose();
+				await mcpManager.disconnectAll();
 				auth.close();
 			}
 		}, 30_000);

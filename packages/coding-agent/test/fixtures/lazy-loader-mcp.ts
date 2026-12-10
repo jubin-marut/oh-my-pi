@@ -15,6 +15,7 @@
  * request arrives but sent that many milliseconds later, so a refresh can still
  * be in flight with a stale list while a loader runs.
  */
+import { appendFileSync } from "node:fs";
 import * as readline from "node:readline";
 
 export const LOADER_TOOL = "load_extra";
@@ -22,6 +23,8 @@ export const LATE_LOADER_TOOL = "load_extra_late";
 export const UNLOADER_TOOL = "unload_extra";
 export const LOADED_TOOL = "extra_tool";
 export const LIST_DELAY_ENV = "LAZY_LOADER_LIST_DELAY_MS";
+export const CALL_LOG_ENV = "LAZY_LOADER_CALL_LOG";
+export const INIT_LOG_ENV = "LAZY_LOADER_INIT_LOG";
 
 /** Delay between `load_extra_late`'s reply and its change notice; long enough for the reply to settle. */
 const LATE_NOTICE_DELAY_MS = 100;
@@ -38,6 +41,8 @@ const emptySchema = { type: "object", properties: {} };
 function startServer(): void {
 	let loaded = false;
 	const listDelayMs = Number(process.env[LIST_DELAY_ENV] ?? 0);
+	const callLog = process.env[CALL_LOG_ENV];
+	const initLog = process.env[INIT_LOG_ENV];
 	const write = (frame: Record<string, unknown>) => process.stdout.write(`${JSON.stringify(frame)}\n`);
 	const announce = () => write({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
 	const rl = readline.createInterface({ input: process.stdin });
@@ -55,6 +60,7 @@ function startServer(): void {
 		let announceLate = false;
 		switch (msg.method) {
 			case "initialize":
+				if (initLog) appendFileSync(initLog, "initialize\n");
 				result = {
 					protocolVersion: "2025-03-26",
 					serverInfo: { name: "lazy-loader-fixture", version: "1.0.0" },
@@ -76,6 +82,7 @@ function startServer(): void {
 				};
 				break;
 			case "tools/call": {
+				if (callLog) appendFileSync(callLog, `${msg.params?.name}\n`);
 				const name = msg.params?.name;
 				if ((name === LOADER_TOOL || name === LATE_LOADER_TOOL) && !loaded) {
 					loaded = true;

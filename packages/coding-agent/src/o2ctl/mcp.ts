@@ -341,17 +341,21 @@ export async function runMcpCommand(
 ): Promise<ShellCommandResult> {
 	const manager = session.mcpManager;
 	if (!manager) throw new Error("MCP is not available in this session");
+	const scope = session.mcpToolScope;
 	const [action, ...rest] = argv;
 	switch (action) {
 		case "mount": {
 			const mount = parseMount(rest, request);
 			if (typeof mount === "string") return usage(mount);
+			if (scope !== undefined && manager.describeServer(mount.name) && !manager.canAccessServer(mount.name, scope)) {
+				throw new Error(`MCP server "${mount.name}" is not available in this session`);
+			}
 			const summary = await connectWithOAuth(
 				session,
 				manager,
 				mount.name,
 				mount.config,
-				() => manager.mountServer(mount.name, mount.config, { replace: mount.replace, signal }),
+				() => manager.mountServer(mount.name, mount.config, { replace: mount.replace, signal }, scope),
 				signal,
 			);
 			await session.syncMCPTools?.();
@@ -360,7 +364,9 @@ export async function runMcpCommand(
 		case "list":
 		case "ls": {
 			if (rest.length !== 0) return usage(`mcp ${action} takes no arguments`);
-			const servers = manager.listServers();
+			const servers = session.mcpToolScope === undefined
+				? manager.listServers()
+				: manager.listServers().filter(server => manager.canAccessServer(server.name, session.mcpToolScope));
 			return ok(servers.length === 0 ? "No MCP servers\n" : `${servers.map(listRow).join("\n")}\n`);
 		}
 		case "unmount":
@@ -368,13 +374,16 @@ export async function runMcpCommand(
 		case "reconnect": {
 			const [name] = rest;
 			if (!name || rest.length !== 1) return usage(`mcp ${action} takes a server name`);
+			if (scope !== undefined && !manager.canAccessServer(name, scope)) {
+				throw new Error(`MCP server "${name}" is not available in this session`);
+			}
 			if (action === "status") {
 				const detail = manager.describeServer(name);
 				if (!detail) throw new Error(`unknown MCP server "${name}"`);
 				return ok(statusText(detail));
 			}
 			if (action === "unmount") {
-				await manager.unmountServer(name);
+				await manager.unmountServer(name, scope);
 				await session.syncMCPTools?.();
 				return ok(`unmounted ${name}\n`);
 			}
@@ -383,7 +392,7 @@ export async function runMcpCommand(
 				manager,
 				name,
 				undefined,
-				() => manager.restartServer(name),
+				() => manager.restartServer(name, scope),
 				signal,
 			);
 			await session.syncMCPTools?.();

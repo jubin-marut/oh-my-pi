@@ -6,17 +6,18 @@ import type { CustomTool, CustomToolContext } from "../../src/extensibility/cust
 import { bindPreparedExtensions } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
-import { MCPManager } from "../../src/mcp/manager";
+import { MCPManager, type MCPServerSummary } from "../../src/mcp/manager";
+import type { MCPServerConfig } from "../../src/mcp/types";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
 import { setCurrentThreadId } from "../../src/thread/identity";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
-import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import { type RemoteObject, type RpcFrame, RpcLink, type RpcMethod } from "../../src/thread/rpc";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { authService } from "../../src/thread/services/auth";
 import { integrationsThreadService } from "../../src/thread/services/integrations";
-import { RemoteMCPManager } from "../../src/thread/services/mcp-remote";
+import { MCP_MANAGER_KIND, type McpManagerProtocol, RemoteMCPManager } from "../../src/thread/services/mcp-remote";
 import { settingsThreadService } from "../../src/thread/services/settings";
 
 /** Outcome of one tool call made from the worker. */
@@ -45,7 +46,21 @@ export interface IntegrationsProbe {
 	/** Open the MCP view `scope` on main, as a subagent's spawn does, and call `server`'s `toolName` as that view. */
 	mcpCallInView(scope: string, server: string, toolName: string): Promise<ToolCallOutcome>;
 	/** Open the MCP view `scope` on main and nothing more, as a subagent's MCP follower does before its session exists. */
-	mcpOpenView(scope: string): Promise<void>;
+	mcpOpenView(scope: string, seed?: string): Promise<void>;
+	mcpScopeOperations(scope: string, server: string, uri: string, includeClose?: boolean): Promise<Record<string, string>>;
+	mcpCaptureTool(scope: string, toolName: string): Promise<() => Promise<ToolCallOutcome>>;
+	mcpRequestBrowserFilter(enabled: boolean): Promise<string>;
+	mcpMutation(
+		action: "mount" | "unmount" | "restart",
+		name: string,
+		config?: MCPServerConfig,
+		replace?: boolean,
+		scope?: string,
+	): Promise<MCPServerSummary | void>;
+	mcpWatchNotifications(scope: string): Promise<{
+		through(method: string): Promise<Array<{ server: string; method: string; params: unknown }>>;
+		close(): Promise<void>;
+	}>;
 	/**
 	 * Open a session of agent `agentId` here, as a subagent's spawn does: first its MCP view on main (the session's
 	 * id), then the session, which the agents service publishes to main. Returns the session's key and the view's scope.
@@ -127,6 +142,10 @@ function workerContext(registry: ModelRegistry, onAbort: () => void): CustomTool
 /** The sessions `openAgentSession` built, kept for the worker's life: the session directory holds them weakly. */
 const agentSessions: AgentSession[] = [];
 
+// Exercise a removed RPC as an untrusted worker could, without using the typed client method table.
+type BrowserFilterProbeProtocol = McpManagerProtocol & { reconcileBrowserFilter: RpcMethod<[enabled: boolean], void> };
+const rawManagers = new WeakMap<object, RemoteObject<BrowserFilterProbeProtocol>>();
+
 function buildProbe(): IntegrationsProbe {
 	let unwatch: (() => void) | undefined;
 	return {
@@ -143,6 +162,44 @@ function buildProbe(): IntegrationsProbe {
 			const manager = MCPManager.instance();
 			if (!manager) throw new Error("no MCP manager in worker");
 			return scopes.map(scope => manager.getTools(scope).map(tool => tool.mcpToolName ?? ""));
+		},
+		mcpMutation: async (action, name, config, replace, scope) => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			switch (action) {
+				case "mount":
+					return manager.mountServer(name, config, { replace }, scope);
+				case "unmount":
+					return manager.unmountServer(name, scope);
+				case "restart":
+					return manager.restartServer(name, scope);
+			}
+		},
+		mcpWatchNotifications: async scope => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			manager.openToolScope(scope);
+			const frames: Array<{ server: string; method: string; params: unknown }> = [];
+			const waiters = new Map<string, () => void>();
+			const remove = manager.addNotificationListener((server, method, params) => {
+				frames.push({ server, method, params });
+				waiters.get(method)?.();
+			}, scope);
+			return {
+				async through(method) {
+					if (!frames.some(frame => frame.method === method)) {
+						const waiter = Promise.withResolvers<void>();
+						waiters.set(method, waiter.resolve);
+						await waiter.promise;
+						waiters.delete(method);
+					}
+					return frames.slice();
+				},
+				async close() {
+					remove();
+					manager.closeToolScope(scope);
+				},
+			};
 		},
 		mcpCall: async (registry, toolName, args, signal) => {
 			const manager = MCPManager.instance();
@@ -191,10 +248,56 @@ function buildProbe(): IntegrationsProbe {
 			if (!tool) throw new Error(`no proxy for ${server}/${toolName}`);
 			return runTool(tool, {} as CustomToolContext, {}, undefined);
 		},
-		mcpOpenView: async scope => {
+		mcpOpenView: async (scope, seed) => {
 			const manager = MCPManager.instance();
 			if (!manager) throw new Error("no MCP manager in worker");
-			manager.openToolScope(scope);
+			manager.openToolScope(scope, seed);
+		},
+		mcpScopeOperations: async (scope, server, uri, includeClose) => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			const operations: Record<string, () => unknown> = {
+				tools: () => manager.getTools(scope),
+				canAccessServer: () => manager.canAccessServer(server, scope),
+				grantToolScope: () => manager.grantToolScope(scope, []),
+				trackToolCall: () => manager.trackToolCall(scope, "scope-probe")(),
+				connectedServers: () => manager.getConnectedServers(scope),
+				serverResources: () => manager.getServerResources(server, scope),
+				ensureServerResources: () => manager.ensureServerResources(server, scope),
+				readServerResource: () => manager.readServerResource(server, uri, undefined, scope),
+				serverInstructions: () => manager.getServerInstructions(scope),
+			};
+			if (includeClose) operations.closeToolScope = () => manager.closeToolScope(scope);
+			if (includeClose) operations.seed = () => manager.openToolScope(`seed-${scope}`, scope);
+			const result: Record<string, string> = {};
+			for (const [operation, invoke] of Object.entries(operations)) {
+				try {
+					await invoke();
+					result[operation] = "ok";
+				} catch (error) {
+					result[operation] = error instanceof Error ? error.message : String(error);
+				}
+			}
+			return result;
+		},
+		mcpCaptureTool: async (scope, toolName) => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			const tool = manager.getTools(scope).find(candidate => candidate.mcpToolName === toolName);
+			if (!tool) throw new Error(`no tool for ${toolName}`);
+			return () => runTool(tool, {} as CustomToolContext, {}, undefined);
+		},
+		mcpRequestBrowserFilter: async enabled => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			const remote = rawManagers.get(manager);
+			if (!remote) throw new Error("no raw MCP manager handle in fixture");
+			try {
+				await remote.call("reconcileBrowserFilter", enabled);
+				return "ok";
+			} catch (error) {
+				return error instanceof Error ? error.message : String(error);
+			}
 		},
 		openAgentSession: async (agentId, registry) => {
 			const manager = MCPManager.instance();
@@ -265,6 +368,11 @@ port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) =
 	// In `THREAD_SERVICES` order: codecs and exported classes are matched in install order.
 	const services = [settingsThreadService, authService, agentsThreadService, integrationsThreadService];
 	for (const service of services) service.installWorker?.(link);
+	link.importClass<RemoteMCPManager, BrowserFilterProbeProtocol>(MCP_MANAGER_KIND, remote => {
+		const manager = new RemoteMCPManager(remote);
+		rawManagers.set(manager, remote);
+		return manager;
+	});
 	link.handle("ping", nonce => nonce);
 	link.handle("boot", async globals => {
 		for (const service of services) {
