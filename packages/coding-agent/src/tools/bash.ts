@@ -1502,6 +1502,43 @@ function bindWorktreeRewrite(command: string, rewritten: string, programs: Map<s
 	}
 }
 
+/** Resolve only dispatch that the native VM can certify without standard PATH. */
+function approvalDispatchStart(
+	{ argv, unknownWordIndices, globWordIndices }: ApprovalSimpleCommand,
+): number | "query" | "reject" {
+	let start = 0;
+	const uncertain = (index: number) => unknownWordIndices.includes(index) || globWordIndices.includes(index);
+	while (argv[start] === "command" || argv[start] === "builtin") {
+		const builtin = argv[start++] === "builtin";
+		if (builtin) {
+			// vm/command.rs removes at most one -- and only dispatches to an intrinsic.
+			if (argv[start] === "--") ++start;
+			const child = argv[start];
+			if (uncertain(start) || (child !== undefined && !isShellApprovalIntrinsic(child, "bash"))) return "reject";
+			continue;
+		}
+		if (uncertain(start)) return "reject";
+		if (argv[start] === "-v" || argv[start] === "-V") return "query";
+		// vm/command.rs skips any run of -- and -p for command. An approved
+		// launch cannot use -p: standard PATH bypasses the pinned resolution.
+		while (argv[start] === "--") {
+			if (uncertain(++start)) return "reject";
+		}
+		if (argv[start]?.startsWith("-")) return "reject";
+	}
+	return start;
+}
+
+function hasUnboundShellCode(invocation: ApprovalSimpleCommand, start: number): boolean {
+	const { argv, unknownWordIndices, globWordIndices } = invocation;
+	const name = argv[start];
+	return name !== undefined && isShellCommandInterpreter(name) &&
+		(unknownWordIndices.some(index => index > start) || hasReinterpretableExecutionArg(
+			start === 0 ? argv : argv.slice(start),
+			start === 0 ? globWordIndices : globWordIndices.filter(index => index > start).map(index => index - start),
+		));
+}
+
 /**
  * Policy reasons about operands; this independent pass binds actual launch
  * sites, even when the PDP never ran a local semantic callback.
@@ -1523,30 +1560,24 @@ function bindApprovalInvocations(
 	let delegated: Set<string> | undefined;
 	for (const invocation of analysis.invocations) {
 		const { text, argv, unknownWordIndices, globWordIndices, assignNames, literalPath } = invocation;
-		let start = 0;
-		let lookup = true;
+		const dispatch = approvalDispatchStart(invocation);
+		if (dispatch === "reject") return false;
+		if (dispatch === "query" || dispatch === argv.length) continue;
+		let start = dispatch;
 		const unknown = new Set([...unknownWordIndices, ...globWordIndices]);
-		// `command`/`builtin` dispatch in the same VM.
-		while (argv[start] === "command" || argv[start] === "builtin") {
-			const builtin = argv[start] === "builtin";
-			++start;
-			if (start === argv.length) break;
-			if (unknown.has(start)) return false;
-			const flag = argv[start];
-			if (!builtin && (flag === "-v" || flag === "-V")) {
-				lookup = false;
-				break;
-			}
-			if (flag === "--") ++start;
-			else if (flag?.startsWith("-")) return false;
-		}
-		if (!lookup || start === argv.length) continue;
 		let name = argv[start]!;
 		if (!name || name.startsWith("\x1f") || unknown.has(start)) return false;
 		let effectiveArgv = start === 0 ? argv : argv.slice(start);
 		// The executor uses embedded Bash, even if policy was parsed as zsh.
 		// Its intrinsic table includes cd; it never requires a PATH lookup.
 		let internal = toolCommands.has(name) || isShellApprovalIntrinsic(name, "bash");
+		if (
+			name === "timeout" && effectiveArgv.length === 2 && unknown.size === 0 &&
+			(effectiveArgv[1] === "--help" || effectiveArgv[1] === "--version")
+		) {
+			if (!(builtins ??= shellBuiltins(sessionEnv)).includes(name)) return false;
+			continue;
+		}
 		const launcher = name === "timeout"
 			? (approvalTimeoutOperand(effectiveArgv, 0) ?? "reject")
 			: unwrapLauncherIndex(effectiveArgv);
@@ -1586,7 +1617,7 @@ function bindApprovalInvocations(
 		const inlinePython = !internal && classifyInlinePythonExecution(argv, start, invocation);
 		const canBindInlinePython = inlinePython === "direct" && !delegates && unknown.size === 0;
 		if (
-			isShellCommandInterpreter(path.posix.basename(name)) ||
+			isShellCommandInterpreter(name) ||
 			(!internal && (inlinePython ? !canBindInlinePython : hasReinterpretableExecutionArg(effectiveArgv, effectiveGlobs)))
 		) return false;
 
@@ -1915,15 +1946,26 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${reasonMatch}`,
 			};
 		}
-		// Inline Python is always exec-tier, even if a policy would otherwise
-		// allow the script. The mode may allow it only with a native binding.
-		const inlinePython = executionAnalysis.invocations.some(invocation => {
-			const { argv } = invocation;
-			if (argv[0] === "command" && (argv[1] === "-v" || argv[1] === "-V")) return false;
-			const offset = unwrapLauncherIndex(argv);
-			return offset !== "reject" && !toolCommands.has(argv[offset] ?? "") &&
-				classifyInlinePythonExecution(argv, offset, invocation) !== undefined;
-		});
+		let inlinePython = false;
+		let requiresLaunchBinding = false;
+		for (const invocation of executionAnalysis.invocations) {
+			const dispatch = approvalDispatchStart(invocation);
+			if (dispatch === "reject") {
+				requiresLaunchBinding = true;
+				continue;
+			}
+			if (dispatch === "query" || toolCommands.has(invocation.argv[dispatch] ?? "")) continue;
+			const globs = invocation.globWordIndices.length > 0 ? new Set(invocation.globWordIndices) : undefined;
+			const offset = unwrapLauncherIndex(invocation.argv, globs, dispatch);
+			// Inspection can find a wrapper, never certify it. The binder must
+			// prove the native wrapper and its immediate child before fallback.
+			requiresLaunchBinding ||= dispatch !== 0 || offset !== dispatch || hasUnboundShellCode(invocation, dispatch);
+			if (offset === "reject") continue;
+			// Inline Python stays exec-tier; the mode can allow it only with a binding.
+			inlinePython = !toolCommands.has(invocation.argv[offset] ?? "") &&
+				classifyInlinePythonExecution(invocation.argv, offset, invocation) !== undefined;
+			if (inlinePython) break;
+		}
 		if (prompted && (inlinePython || prompted.rule.operandPrompt || semantic.kind !== "allow")) {
 			return {
 				tier: "exec",
@@ -1937,7 +1979,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const bindModeFallback =
 			(decision.kind === "unmatched" && decision.bindExecution) ||
 			(authorityDecision.kind === "unmatched" && authorityDecision.bindExecution);
-		if (guardedProgram || hasPolicyPermit || bindModeFallback || rewrittenAnalysis || shellConfig.prefix || inlinePython) {
+		if (guardedProgram || hasPolicyPermit || bindModeFallback || rewrittenAnalysis || shellConfig.prefix ||
+			inlinePython || requiresLaunchBinding) {
 			const requiresSeparateShell =
 				name !== undefined ||
 				input.pty === true ||

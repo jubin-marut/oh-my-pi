@@ -353,6 +353,107 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
+	it("requires a bound launch for standalone timeout and inline shells even in yolo", async () => {
+		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-launch-fallback-")));
+		try {
+			const env = approvalFixtureEnv(home, "bun", "python3", "fm-durable-python");
+			env.PATH = `${home}/.nix-profile/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
+			const allow = (match: string) => ({ match, approval: "allow" });
+			const rules = ["bun *", "nohup *", "exec *", "sudo *", "bash *", "sh *", "zsh *", "dash *", "python3 *"].map(allow);
+			const normal = createBashTool({ "bash.patterns": rules }, { cwd: home, env });
+			const permissive = createBashTool({ "bash.patterns": [...rules, allow("timeout *")] }, { cwd: home, env });
+			for (const tool of [normal, permissive]) {
+				for (const launch of [
+					"timeout 35 nohup bun --version",
+					"timeout 35 exec -a spoof bun --version",
+					"timeout 35 sudo bun --version",
+					"timeout 35 timeout 5 bun --version",
+					"command -- timeout 35 nohup bun --version",
+					"command -p -- timeout 35 nohup bun --version",
+					'timeout 35 nohup command python3 -c "print(1)"',
+					'nohup env PATH=/tmp python3 -c "print(1)"',
+					'./python3 -c "print(1)"',
+					'bash -c "echo hi"',
+					'sh -c "ls"',
+					"zsh -lc 'echo hi'",
+					"dash -c 'echo hi'",
+					"command -- /bin/sh -c 'echo hi'",
+					"command -p -- sh -c 'echo hi'",
+					`sh "$mode" 'echo hi'`,
+				]) {
+					for (const command of [launch, `cd ${home} && ${launch}`]) {
+						expect(await resolveApproval(tool, { command }, "yolo"), command).toMatchObject({
+							policy: "prompt", source: "tool",
+						});
+					}
+				}
+			}
+			for (const launch of [
+				'python3 -c "print(1)"',
+				`${home}/.nix-profile/bin/fm-durable-python -c "import sys"`,
+				"timeout 35 bun --version",
+			]) {
+				for (const command of [launch, `cd ${home} && ${launch}`]) {
+					expect(await resolveApproval(normal, { command }, "yolo"), command).toMatchObject({
+						policy: "allow", tier: "exec",
+					});
+				}
+			}
+			for (const command of ["timeout --help", "command -v timeout"]) {
+				expect((await resolveApproval(normal, { command }, "yolo")).policy, command).toBe("allow");
+			}
+		} finally {
+			fs.rmSync(home, { recursive: true, force: true });
+		}
+	});
+
+	it("does not use the unbound yolo fallback for rejected prefixes or wrapped shells and timeouts", async () => {
+		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-dispatch-fallback-")));
+		try {
+			const env = approvalFixtureEnv(home, "bun", "python3");
+			env.PATH = `${home}/.nix-profile/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
+			const tool = createBashTool({ "bash.patterns": [] }, { cwd: home, env });
+			for (const command of [
+				'command "$flag" sh -c "echo hi"',
+				'command -x sh -c "echo hi"',
+				'command "$flag" python3 -c "print(1)"',
+				'command "$flag" timeout 35 nohup bun --version',
+				'command -pv sh -c "echo hi"',
+				'command -p -- command -p sh -c "echo hi"',
+				'command -- -- sh -c "echo hi"',
+				'builtin -- "$flag" sh -c "echo hi"',
+				'nohup sh -c "echo hi"',
+				'exec sh -c "echo hi"',
+				'env sh -c "echo hi"',
+				"env timeout 35 nohup bun --version",
+				"nohup timeout 35 sudo bun --version",
+				"nohup timeout 35 nohup bun --version",
+				"nohup timeout 35 bun --version",
+				'exec bash -c "echo hi"',
+				'env FOO=1 sh -c "echo hi"',
+				'nice bash -c "echo hi"',
+				'time sh -c "echo hi"',
+				'stdbuf -o0 bash -c "echo hi"',
+				'env -S "sh -c true"',
+			]) {
+				expect(await resolveApproval(tool, { command }, "yolo"), command).toMatchObject({
+					policy: "prompt", source: "tool",
+				});
+			}
+			for (const command of [
+				"timeout 35 bun --version",
+				"command -- -- timeout 35 bun --version",
+				`env HOME=${home} bun --version`,
+				'python3 -c "print(1)"',
+				"command -v sh",
+			]) {
+				expect((await resolveApproval(tool, { command }, "yolo")).policy, command).toBe("allow");
+			}
+		} finally {
+			fs.rmSync(home, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["env uname -s", "/usr/bin/env uname -s", "xargs uname", "find . -exec uname \\;", "sh -c 'uname -s'"])(
 		"prompts before crossing a second resolution boundary: %s",
 		async command => {
@@ -427,11 +528,13 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 	});
 
-	it("does not auto-approve standard-PATH lookup using a configured-PATH permit", async () => {
+	it("requires explicit approval for standard-PATH dispatch even in yolo", async () => {
 		const command = "command -p printf hello";
 		const guarded = createBashTool({ "bash.patterns": [{ match: "command *", approval: "allow" }] });
 		expect((await resolveApproval(guarded, { command }, "yolo")).policy).toBe("prompt");
-		expect((await resolveApproval(createBashTool(), { command }, "yolo")).policy).toBe("allow");
+		const fallback = createBashTool({ "bash.patterns": [] });
+		expect((await resolveApproval(fallback, { command }, "yolo")).policy).toBe("prompt");
+		expect((await resolveApproval(fallback, { command: "command -- printf hello" }, "yolo")).policy).toBe("allow");
 	});
 
 	it("preserves deny precedence over semantic mutation guards", async () => {

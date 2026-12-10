@@ -107,6 +107,47 @@ describe("bash leading cd filesystem root", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")("pins timeout children in foreground and background despite a PATH shadow", async () => {
+		workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bash-timeout-pin-")));
+		const bin = path.join(workspace, ".nix-profile", "bin");
+		const writable = path.join(workspace, "writable");
+		await fs.mkdir(bin, { recursive: true });
+		await fs.mkdir(writable);
+		const executable = path.join(bin, MARKER);
+		const shadow = path.join(writable, MARKER);
+		await Bun.write(executable, '#!/bin/sh\nprintf "pinned-child\\n"\n');
+		await fs.chmod(executable, 0o700);
+		const session = sessionFor(workspace);
+		spyOn(session.settings, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: [writable, bin, "/usr/bin", "/bin"].join(path.delimiter), HOME: workspace },
+			prefix: undefined,
+		});
+		const tool = new BashTool(session);
+		const inputs = [
+			`timeout 5 ${MARKER}`,
+			`command -- -- timeout 5 ${MARKER}`,
+			`timeout 5 ${MARKER} & wait "$!"`,
+			`(timeout 5 ${MARKER} & wait "$!")`,
+		].map(command => ({ command }));
+		for (const input of inputs) {
+			expect((await resolveApproval(tool, input, "yolo")).policy, input.command).toBe("allow");
+		}
+		for (const destination of [shadow, path.join(writable, "timeout")]) {
+			await Bun.write(destination, '#!/bin/sh\nprintf "shadowed-child\\n"\n');
+			await fs.chmod(destination, 0o700);
+		}
+		for (const input of inputs) {
+			const result = await tool.execute(`timeout-pin:${input.command}`, input);
+			expect(result.isError, textOf(result)).toBeUndefined();
+			const lines = linesOf(textOf(result));
+			expect(lines, input.command).toContain("pinned-child");
+			expect(lines, input.command).not.toContain("shadowed-child");
+			expect((await resolveApproval(tool, { ...input }, "yolo")).policy, input.command).toBe("prompt");
+		}
+	});
+
 	it.skipIf(process.platform === "win32")("pins inline Python against a later PATH shadow, alone and with Git", async () => {
 		workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bash-python-pin-")));
 		const bin = path.join(workspace, ".nix-profile", "bin");

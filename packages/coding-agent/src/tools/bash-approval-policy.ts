@@ -103,8 +103,8 @@ const POSIX_SHELLS = new Set([
 ]);
 
 
-export function isShellCommandInterpreter(name: string): boolean {
-	return POSIX_SHELLS.has(name);
+export function isShellCommandInterpreter(executable: string): boolean {
+	return POSIX_SHELLS.has(commandBasename(executable).toLowerCase());
 }
 const SHELL_INTERPRETER_COMMANDS = new Set([...POSIX_SHELLS, "busybox", "env", "nocorrect", "noglob", "sudo"]);
 
@@ -449,8 +449,12 @@ export function shellCommandPayload(argv: readonly string[], startIndex: number)
 	return inline ? argv[i] : undefined;
 }
 
-export function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
-	let offset = 0;
+export function unwrapLauncherIndex(
+	argv: readonly string[],
+	globIndices?: ReadonlySet<number>,
+	start = 0,
+): number | "reject" {
+	let offset = start;
 	for (let depth = 0; depth < 8 && offset < argv.length; depth++) {
 		if (globIndices?.has(offset)) return "reject";
 		const name = commandBasename(argv[offset]!).toLowerCase();
@@ -490,8 +494,10 @@ export function unwrapLauncherIndex(argv: readonly string[], globIndices?: Reado
 		}
 		offset = i;
 	}
-	if (offset < argv.length && Object.hasOwn(LAUNCHERS, commandBasename(argv[offset]!).toLowerCase())) {
-		return "reject";
+	if (offset < argv.length) {
+		if (globIndices?.has(offset)) return "reject";
+		const name = commandBasename(argv[offset]!).toLowerCase();
+		if (Object.hasOwn(LAUNCHERS, name)) return "reject";
 	}
 	return offset;
 }
