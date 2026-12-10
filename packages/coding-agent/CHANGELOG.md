@@ -9,6 +9,7 @@
 - Inbox can merge a `jubin-marut` pull request without a Bash prompt when the command uses only the exact merge arguments and pins the full head commit.
 - Set `childInherit: false` on an MCP server to keep it available to the owning session but hidden from child agents.
 - Tool approval prompts show a plain-English description before the policy reason and command. Bash descriptions state what the command changes and whether it can be undone; timed-out approvals ask for the same information in Inbox.
+- Bash approval prompts show separate shell invocations and identify the first unbound invocation; Details keeps the original command.
 
 ### Fixed
 

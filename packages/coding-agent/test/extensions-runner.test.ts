@@ -1929,6 +1929,35 @@ describe("ExtensionRunner", () => {
 			expect(emit.mock.calls.filter(([event]) => event.type === "prompt_timeout")).toHaveLength(outcome === "abort" ? 0 : 1);
 		});
 
+		it("delivers Bash invocation structure without values through the active timeout hook", async () => {
+			const settings = Settings.isolated({
+				"tools.approvalMode": "yolo",
+				"tools.approvalTimeout": 0.02,
+				"tools.approvalTimeoutRouteToInbox": true,
+			});
+			vi.spyOn(settings, "getShellConfig").mockReturnValue({
+				shell: "/bin/bash", args: ["-c"], env: { PATH: "/usr/bin:/bin" }, prefix: undefined,
+			});
+			const { runner } = await setup({ "prompt-timeout.ts": ext(`pi.on("prompt_timeout", () => {});`) }, { settings });
+			const emit = vi.spyOn(runner, "emit");
+			const answer = Promise.withResolvers<string>();
+			init(runner, { ui: uiWith(runner, { select: () => answer.promise }) });
+			const bash = new BashTool({ settings } as ToolSession);
+			const execute = vi.spyOn(bash, "execute").mockResolvedValue({ content: [], details: {} });
+			const command = "command true key=a;b;c";
+			await expect(
+				wrap(bash as unknown as AgentTool, runner).execute(
+					"bash-timeout", { command }, undefined, undefined, toolContext(undefined, { settings }),
+				),
+			).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
+			const event = emit.mock.calls.find(([event]) => event.type === "prompt_timeout")?.[0];
+			expect(event).toMatchObject({ kind: "approval", command });
+			if (event?.type !== "prompt_timeout" || event.kind !== "approval") throw new Error("Expected Bash timeout escalation");
+			expect(event.recoveryText).toContain("2. → unbound: 1 word");
+			expect(event.recoveryText).not.toContain("key=a");
+			expect(execute).not.toHaveBeenCalled();
+		});
+
 		it("keeps a timed-out private non-shell approval out of the timeout hook", async () => {
 			const secret = "private-edit-content";
 			const obfuscator = new SecretObfuscator([], "private-timeout-test");

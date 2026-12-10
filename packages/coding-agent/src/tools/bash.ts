@@ -1462,9 +1462,15 @@ interface ApprovedBashRun {
 	readonly shellConfig: ShellConfig;
 	readonly script: BashExecutionScript;
 	readonly clientTerminal: boolean;
+	readonly approvalInvocations?: readonly ApprovalSimpleCommand[];
+	readonly unboundInvocation?: number;
 }
 
-type BashApprovalPlan = Omit<ApprovedBashRun, "tier" | "resolution"> & { resolution?: ShellResolution };
+type BashApprovalPlan = Omit<ApprovedBashRun, "tier" | "resolution" | "approvalInvocations" | "unboundInvocation"> & {
+	resolution?: ShellResolution;
+	approvalInvocations?: readonly ApprovalSimpleCommand[];
+	unboundInvocation?: number;
+};
 
 interface BashSessionLaunch {
 	readonly sessionId: string | undefined;
@@ -1644,7 +1650,7 @@ function hasUnboundShellCode(invocation: ApprovalSimpleCommand, start: number): 
  * Policy reasons about operands; this independent pass binds actual launch
  * sites, even when the PDP never ran a local semantic callback.
  */
-function bindApprovalInvocations(
+export function bindApprovalInvocations(
 	analysis: BashApprovalAnalysis,
 	programs: Map<string, string>,
 	env: Record<string, string>,
@@ -1653,19 +1659,20 @@ function bindApprovalInvocations(
 	canBindDelegation: ((command: string) => boolean) | undefined,
 	sessionEnv: ShellConfig["env"],
 	acceptMissing: (invocation: ApprovalSimpleCommand) => boolean,
-): boolean {
-	if (!analysis.valid || analysis.restrictionIncomplete) return false;
+): number | undefined {
+	// -1 is a command-wide failure; a nonnegative index is the first unbound dispatch.
+	if (!analysis.valid || analysis.restrictionIncomplete) return -1;
 	let builtins: string[] | undefined;
 	let delegated: Set<string> | undefined;
-	for (const invocation of analysis.invocations) {
+	for (const [index, invocation] of analysis.invocations.entries()) {
 		const { text, argv, unknownWordIndices, globWordIndices, assignNames, literalPath } = invocation;
 		const dispatch = approvalDispatchStart(invocation);
-		if (dispatch === "reject") return false;
+		if (dispatch === "reject") return index;
 		if (dispatch === "query" || dispatch === argv.length) continue;
 		let start = dispatch;
 		const unknown = new Set([...unknownWordIndices, ...globWordIndices]);
 		let name = argv[start]!;
-		if (!name || name.startsWith("\x1f") || unknown.has(start)) return false;
+		if (!name || name.startsWith("\x1f") || unknown.has(start)) return index;
 		let effectiveArgv = start === 0 ? argv : argv.slice(start);
 		// The executor uses embedded Bash, even if policy was parsed as zsh.
 		// Its intrinsic table includes cd; it never requires a PATH lookup.
@@ -1674,13 +1681,13 @@ function bindApprovalInvocations(
 			name === "timeout" && effectiveArgv.length === 2 && unknown.size === 0 &&
 			(effectiveArgv[1] === "--help" || effectiveArgv[1] === "--version")
 		) {
-			if (!(builtins ??= shellBuiltins(sessionEnv)).includes(name)) return false;
+			if (!(builtins ??= shellBuiltins(sessionEnv)).includes(name)) return index;
 			continue;
 		}
 		const launcher = name === "timeout"
 			? (approvalTimeoutOperand(effectiveArgv, 0) ?? "reject")
 			: unwrapLauncherIndex(effectiveArgv);
-		if (launcher === "reject") return false;
+		if (launcher === "reject") return index;
 		const delegates = launcher > 0 && (launcher < effectiveArgv.length || unknownWordIndices.some(i => i > start));
 		let envKey: string | undefined;
 		const hasPath = assignNames.includes("PATH");
@@ -1692,25 +1699,25 @@ function bindApprovalInvocations(
 				!canBindDelegation || unknown.size > 0 || hasPath ||
 				assignNames.includes("path") || assignNames.includes("PATHEXT") ||
 				(name !== "timeout" && name !== "env") || programs.has(name) || !canBindDelegation(text)
-			) return false;
-			if (!(builtins ??= shellBuiltins(sessionEnv)).includes(name)) return false;
+			) return index;
+			if (!(builtins ??= shellBuiltins(sessionEnv)).includes(name)) return index;
 			(delegated ??= new Set()).add(name);
 			if (name === "env") {
-				if (!analysis.envOperandBindings) return false;
+				if (!analysis.envOperandBindings) return index;
 				const operand = approvalEnvOperand(argv, start, searchPath);
-				if (!operand) return false;
+				if (!operand) return index;
 				({ index: start, searchPath } = operand);
 				envKey = `\x1fenv:${argv[start]!}`;
 			} else {
 				start += launcher;
 			}
 			name = argv[start]!;
-			if (!name || name.startsWith("\x1f")) return false;
+			if (!name || name.startsWith("\x1f")) return index;
 			effectiveArgv = argv.slice(start);
 			internal = toolCommands.has(name) || isShellApprovalIntrinsic(name, "bash");
 			// Do not delegate to another launcher or an intrinsic such as
 			// eval/source. The env runner cannot certify in-process utilities.
-			if (internal || unwrapLauncherIndex(effectiveArgv) !== 0 || (envKey && builtins.includes(name))) return false;
+			if (internal || unwrapLauncherIndex(effectiveArgv) !== 0 || (envKey && builtins.includes(name))) return index;
 		}
 		const effectiveGlobs = start === 0 ? globWordIndices : globWordIndices.filter(i => i >= start).map(i => i - start);
 		const inlinePython = !internal && classifyInlinePythonExecution(argv, start, invocation);
@@ -1718,37 +1725,37 @@ function bindApprovalInvocations(
 		if (
 			isShellCommandInterpreter(name) ||
 			(!internal && (inlinePython ? !canBindInlinePython : hasReinterpretableExecutionArg(effectiveArgv, effectiveGlobs)))
-		) return false;
+		) return index;
 
 		if (internal) continue;
 		if ((hasPath && literalPath === undefined) || assignNames.includes("path") || assignNames.includes("PATHEXT")) {
-			return false;
+			return index;
 		}
 		const executable = resolveTrustedApprovalExecutable(name, searchPath, lookupCwd, env.HOME);
 		if (!executable) {
 			if (!delegates && !programs.has(name) && acceptMissing(invocation)) continue;
-			return false;
+			return index;
 		}
 		// A Python-looking alias of another trusted executable (such as sh)
 		// is not proof the bound executable is an interpreter we can certify.
-		if (canBindInlinePython && !isPythonApprovalExecutable(executable)) return false;
+		if (canBindInlinePython && !isPythonApprovalExecutable(executable)) return index;
 		// Git's semantic guards see top-level invocations, not operands of
 		// env/timeout. Keep any delegated Git (even an absolute path or alias)
 		// gated rather than certifying it outside that review.
-		if (delegates && (path.posix.basename(name) === "git" || path.posix.basename(executable) === "git")) return false;
+		if (delegates && (path.posix.basename(name) === "git" || path.posix.basename(executable) === "git")) return index;
 		const scopedPath = hasPath && !path.isAbsolute(name) ? literalPath : undefined;
 		// Native dispatch uses this same disjoint key for scoped PATH lookup.
 		const key = envKey ?? (scopedPath === undefined ? name : `\x1fpath:${Buffer.byteLength(scopedPath)}:${scopedPath}${name}`);
 		const semantic = programs.get(name);
 		const bound = bindApprovalProgram(programs, key, executable);
-		if (!bound || (semantic !== undefined && semantic !== bound)) return false;
+		if (!bound || (semantic !== undefined && semantic !== bound)) return index;
 	}
 	// A later invocation must not create a fallback external binding for
 	// a wrapper whose child is certified only under native dispatch.
 	if (delegated) {
-		for (const name of delegated) if (programs.has(name)) return false;
+		for (const name of delegated) if (programs.has(name)) return -1;
 	}
-	return true;
+	return undefined;
 }
 
 /**
@@ -1943,6 +1950,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const executionAnalysis = dialect === "bash" ? analysis! : analyzeBashApproval(command, "bash");
 		if (!Array.isArray(executionAnalysis.invocations) || typeof isShellApprovalIntrinsic !== "function") {
 			return { tier: "exec", override: true, policy: "prompt", reason: "The loaded shell addon cannot certify Bash launches; update the native addon." };
+		}
+		if (executionAnalysis.valid && !executionAnalysis.restrictionIncomplete) {
+			plan.approvalInvocations = executionAnalysis.invocations;
 		}
 		const sessionPrompt = decision.kind === "prompt" ? decision : undefined;
 		const authorityPrompt = authorityDecision.kind === "prompt" ? authorityDecision : undefined;
@@ -2168,14 +2178,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							!findBashApprovalPatternRule(text, standalone, [], authority.rules, authority.allowedEnvVars));
 				};
 				const missing = await findMissing();
-				if (!bindApprovalInvocations(
+				const unbound = bindApprovalInvocations(
 					executionAnalysis, programs, env, lookupCwd, toolCommands, canBindDelegation, shellConfig.env,
 					invocation => {
 						if (!missing?.has(invocation)) return false;
 						missingBinding = missing;
 						return true;
 					},
-				)) {
+				);
+				if (unbound !== undefined) {
+					plan.unboundInvocation = unbound;
 					reason = "The shell could not bind every invocation to a trusted executable";
 				} else if (
 					rewrittenAnalysis &&
@@ -2310,6 +2322,61 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			return "The rule flagged forced file removal in the home folder; deleted files may not be recoverable.";
 		}
 		return undefined;
+	};
+
+	readonly formatApprovalInvocations = (
+		args: unknown,
+		sanitize: (text: string) => string,
+		redactValues: boolean,
+	): { rows: string[]; recoveryRows: string[] } | undefined => {
+		if (typeof args !== "object" || args === null) return undefined;
+		const input = args as Partial<BashToolInput>;
+		const run = this.#approvedRuns.get(input);
+		if (!run || typeof run === "symbol" || !run.approvalInvocations?.length) return undefined;
+		const invocations = run.approvalInvocations;
+		const unbound = run.unboundInvocation;
+		// A complete redactor may recognize a secret only in context, before quoting individual words.
+		const hideValues = redactValues || (input.command !== undefined && sanitize(input.command) !== input.command);
+		// Keep the first unbound dispatch visible even when it falls beyond the normal preview.
+		const limit = 5;
+		const rowLimit = 240;
+		const head = unbound !== undefined && unbound >= limit ? limit - 1 : limit;
+		const rows: string[] = [];
+		const recoveryRows: string[] = [];
+		const append = (i: number): void => {
+			const { argv, unknownWordIndices, globWordIndices, assignNames } = invocations[i]!;
+			const label = `  ${i + 1}. ${i === unbound ? "→ unbound: " : ""}`;
+			const shape = `${label}${argv.length} ${argv.length === 1 ? "word" : "words"}${assignNames.length ? ", environment assignments" : ""}`;
+			// The agent has the original call. Steering carries structural evidence, not possibly secret values.
+			recoveryRows.push(shape);
+			if (hideValues) {
+				rows.push(shape);
+				return;
+			}
+			let line = label;
+			if (assignNames.length) line += "[environment assignments] ";
+			for (let j = 0; j < argv.length; j++) {
+				if (j > 0) line += " ";
+				if (unknownWordIndices.includes(j) || globWordIndices.includes(j)) line += "[shell expansion]";
+				else {
+					const text = sanitize(argv[j]!)
+						.replace(/\p{Bidi_Control}/gu, "")
+						.replace(/[\n\u2028\u2029]/g, "\\n")
+						.replace(/\t/g, "\\t");
+					line += quotePosixArgument(text);
+				}
+				if (line.length > rowLimit) break;
+			}
+			rows.push(truncateForPrompt(line, rowLimit));
+		};
+		for (let i = 0; i < Math.min(head, invocations.length); i++) append(i);
+		if (unbound !== undefined && unbound >= limit) append(unbound);
+		if (invocations.length > limit) {
+			const omission = `  … (${invocations.length - limit} other invocations)`;
+			rows.push(omission);
+			recoveryRows.push(omission);
+		}
+		return { rows, recoveryRows };
 	};
 
 	readonly formatApprovalDetails = (args: unknown): string[] => {
