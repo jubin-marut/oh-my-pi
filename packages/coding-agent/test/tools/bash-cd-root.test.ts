@@ -7,6 +7,7 @@ import * as daemonClients from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { DaemonClient, DaemonOp } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 import { toolSession } from "../helpers/ucodingagen7";
 
@@ -75,6 +76,36 @@ describe("bash leading cd filesystem root", () => {
 		},
 		30_000,
 	);
+
+	it.skipIf(process.platform === "win32")("executes approved timeout and env operands from the new directory", async () => {
+		workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bash-cd-launch-")));
+		const bin = path.join(workspace, ".nix-profile", "bin");
+		const target = path.join(workspace, "target");
+		await fs.mkdir(bin, { recursive: true });
+		await fs.mkdir(target);
+		const executable = path.join(bin, MARKER);
+		await Bun.write(executable, '#!/bin/sh\nprintf "launch-proof:%s:%s\\n" "$PWD" "${HOME-unset}"\n');
+		await fs.chmod(executable, 0o700);
+		const session = sessionFor(workspace);
+		spyOn(session.settings, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`, HOME: workspace },
+			prefix: undefined,
+		});
+		const tool = new BashTool(session);
+		for (const [launch, home] of [
+			[`timeout -s TERM 5 ${MARKER}`, workspace],
+			[`env HOME=${target} ${MARKER}`, target],
+			[`env -i ${executable}`, "unset"],
+		]) {
+			const input = { command: `cd ${target} && ${launch}` };
+			expect((await resolveApproval(tool, input, "yolo")).policy, launch).toBe("allow");
+			const result = await tool.execute(`cd-launch-${launch}`, input);
+			expect(result.isError, launch).toBeUndefined();
+			expect(linesOf(textOf(result)), launch).toContain(`launch-proof:${target}:${home}`);
+		}
+	});
 
 	it.skipIf(process.platform === "win32")("starts a service from a leading cd / in the filesystem root", async () => {
 		workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bash-cd-root-svc-")));

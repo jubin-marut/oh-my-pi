@@ -51,7 +51,7 @@ use bstr::{BString, ByteSlice};
 use omp_builtins::extras::{CommandRunner, CommandStatus, EnvChange, Fd, ShellCommand};
 use tokio_util::sync::CancellationToken;
 
-use super::{Child, ToolConfig, Turn, signal_os};
+use super::{Child, ToolConfig, Turn, approval_env_key, signal_os};
 use crate::{
 	bash::{
 		CallOutcome, IntrinsicId, Lineage, ModeId, Platform, RunId, RunStdio, Script, ShellApi,
@@ -103,6 +103,8 @@ enum Program {
 	Builtin,
 	/// A program at this path: runs through `exec -a`.
 	Path(PathBuf),
+	/// Native `env` may consume an operand-specific binding from its caller.
+	ApprovedEnv,
 	/// A command line: its source runs as it is.
 	Line,
 }
@@ -183,8 +185,14 @@ impl Extra {
 				cwd:    invocation.cwd.clone(),
 				config: turn.config.clone(),
 			};
-			invocation.commands =
-				Some(Box::new(Runner { requests, waker: turn.waker.clone(), lookup, signalled: 0, approved: api.approved_path().is_some() }));
+			invocation.commands = Some(Box::new(Runner {
+				requests,
+				waker: turn.waker.clone(),
+				lookup,
+				signalled: 0,
+				approved: api.approved_path().is_some(),
+				env: call.argv.first().is_some_and(|name| name == "env"),
+			}));
 			let done = crate::extras::spawn(&runtime, invocation);
 			let env_names = call
 				.env
@@ -202,6 +210,15 @@ impl Extra {
 		while let Ok(request) = running.requests.try_recv() {
 			match request {
 				Request::Run { command, program, reply, signalled } => {
+					let program = if matches!(program, Program::ApprovedEnv) {
+						let Some(path) = approved_env_program(api, &command) else {
+							let _ = reply.send(Err(approval_required()));
+							continue;
+						};
+						Program::Path(path)
+					} else {
+						program
+					};
 					let own = signalled.map(|id| {
 						let label = self
 							.spare
@@ -308,6 +325,22 @@ fn signal_tree(turn: &Turn<'_>, label: u32, signal: Signal) {
 	}
 }
 
+fn approved_env_program(api: &ShellApi<'_, '_>, command: &ShellCommand) -> Option<PathBuf> {
+	if command.source().is_some() || command.dir().is_some() {
+		return None;
+	}
+	let name = command.args().first()?;
+	if command.env_changes().iter().any(|change| matches!(change, EnvChange::Remove(var) if var == "PATH"))
+		|| (!std::path::Path::new(name).is_absolute()
+			&& (has_separator(name) || command.env_changes().iter().any(|change| matches!(change, EnvChange::Clear))))
+	{
+		return None;
+	}
+	let key = approval_env_key(name.as_encoded_bytes())?;
+	let path = api.approved_program(key.as_bstr())?;
+	Some(PathBuf::from(path.to_str().ok()?))
+}
+
 /// The script of one command: its environment changes, then the command,
 /// with the argv as the positional parameters (a command line runs verbatim,
 /// with none).
@@ -401,6 +434,7 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 			}
 		},
 		Program::Builtin => source.extend_from_slice(b"command -- \"$@\""),
+		Program::ApprovedEnv => unreachable!("approved env operands are resolved before dispatch"),
 		Program::Path(path) => {
 			let argv0 = command
 				.presented_argv0()
@@ -487,6 +521,7 @@ struct Runner {
 	/// The id of the last command the utility may signal.
 	signalled: u64,
 	approved: bool,
+	env: bool,
 }
 
 impl CommandRunner for Runner {
@@ -494,17 +529,18 @@ impl CommandRunner for Runner {
 		&mut self,
 		mut command: ShellCommand,
 	) -> Pin<Box<dyn Future<Output = io::Result<CommandStatus>> + Send + 'static>> {
-		// `env -0` can inspect the environment, but utility child execution
-		// has no certificate and requires explicit approval of its launch.
-		if self.approved {
-			return Box::pin(async { Err(io::Error::new(io::ErrorKind::PermissionDenied, "utility child launch requires separate approval")) });
+		// Only env has an operand-specific binding. Other utility child launches
+		// (including reinterpreted source) continue to require explicit approval.
+		if self.approved && !self.env {
+			return Box::pin(async { Err(approval_required()) });
 		}
 		let signals = command.take_signals().map(|signals| {
 			self.signalled += 1;
 			(signals, self.signalled, self.requests.clone(), self.waker.clone())
 		});
 		let signalled = signals.as_ref().map(|&(_, id, ..)| id);
-		let response = self.lookup.program(&command).map(|program| {
+		let program = if self.approved { Ok(Program::ApprovedEnv) } else { self.lookup.program(&command) };
+		let response = program.map(|program| {
 			let (reply, response) = flume::bounded(1);
 			let sent = self
 				.requests
@@ -548,6 +584,10 @@ impl CommandRunner for Runner {
 /// the call was abandoned.
 fn cancelled() -> io::Error {
 	io::Error::new(io::ErrorKind::Interrupted, "command cancelled")
+}
+
+fn approval_required() -> io::Error {
+	io::Error::new(io::ErrorKind::PermissionDenied, "utility child launch requires separate approval")
 }
 
 /// What a command name runs, as of the utility's start.

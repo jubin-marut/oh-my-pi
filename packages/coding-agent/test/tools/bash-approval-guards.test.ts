@@ -205,6 +205,82 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
+	it("binds static launches after cd without accepting dynamic or relative lookups", async () => {
+		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-cd-approval-")));
+		try {
+			const env = approvalFixtureEnv(home, "bun", "fm-durable-python", "uv");
+			env.PATH = `${home}/.nix-profile/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
+			const untrusted = path.join(home, "bun");
+			fs.writeFileSync(untrusted, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+			const child = "bun test test/tools/approval.test.ts";
+			const tool = createBashTool({}, { cwd: home, env });
+			const cd = `cd ${home}`;
+			const git = `git -C ${home} status --short --branch 2>&1 || true`;
+			const python = `${home}/.nix-profile/bin/fm-durable-python`;
+			for (const [prefix, launch] of [
+				[cd, child],
+				[git, `${python} --version`],
+				[cd, `timeout 35 ${child}`],
+				[cd, `timeout -s TERM --kill-after=1s 35 ${child}`],
+				[cd, `timeout -vsTERM -k1 --foreground -- 35 ${child}`],
+				[`mkdir -p ${home}/scratch; ${cd}`, `env HOME=${home}/scratch TMPDIR=${home} ${child}`],
+				[cd, `env -i ${home}/.nix-profile/bin/${child}`],
+				[cd, `env PATH=${env.PATH} ${child}`],
+			]) {
+				for (const command of [prefix, launch, `${prefix} && ${launch}`]) {
+					expect((await resolveApproval(tool, { command }, "yolo")).policy, command).toBe("allow");
+					expect((await resolveApproval(tool, { command }, "always-ask")).policy, command).toBe("prompt");
+				}
+			}
+			for (const launch of [`timeout 35 ${child}`, `env HOME=${home} ${child}`]) {
+				for (const approval of ["prompt", "allow"]) {
+					const configured = createBashTool({ "bash.patterns": [{ match: launch, approval }] }, { cwd: home, env });
+					for (const command of [launch, `${cd} && ${launch}`]) {
+						expect((await resolveApproval(configured, { command }, "yolo")).policy, command).toBe("prompt");
+					}
+				}
+			}
+			expect((await resolveApproval(tool, { command: `${git}\n${python} -c "import psycopg; print(psycopg.__version__)"` }, "yolo")).policy).toBe("prompt");
+			expect((await resolveApproval(tool, { command: `${cd} && uv run python -c "import sys; print(sys.version)"` }, "yolo")).policy).toBe("prompt");
+			expect((await resolveApproval(tool, { command: `${git}\n${untrusted} --version` }, "yolo")).policy).toBe("prompt");
+			for (const launch of [
+				"./.nix-profile/bin/bun --version",
+				"timeout 35 ./.nix-profile/bin/bun --version",
+				"timeout 35 sh -c 'printf hello'",
+				'timeout 35 "$program" --version',
+				"timeout 35 eval 'printf hello'",
+				"timeout 35 nohup bun --version",
+				"timeout 35 command -p bun --version",
+				"timeout 35 exec -a spoof bun --version",
+				"timeout 35 time bun --version",
+				"timeout 35 timeout 5 bun --version",
+				"timeout 35 sudo bun --version",
+				`timeout 35 env HOME=${home} bun --version`,
+				"timeout 35 /usr/bin/git branch -D main",
+				`PATH=${home} timeout 35 ${child}`,
+				`env PATH=${home} ${child}`,
+				`env ${untrusted} --version`,
+				'env -S "bun --version"',
+				`env -C ${home} ${child}`,
+				"env git --version",
+				"env /usr/bin/git branch -D main",
+				`env -u PATH ${child}`,
+				`env -i ${child}`,
+				`env PATH="$other" ${child}`,
+				'env "$program" --version',
+				"env b?n --version",
+				"env ./.nix-profile/bin/bun --version",
+			]) {
+				const command = `${cd} && ${launch}`;
+				expect((await resolveApproval(tool, { command }, "yolo")).policy, command).toBe("prompt");
+			}
+			const relativePath = createBashTool({}, { cwd: home, env: { ...env, PATH: `.nix-profile/bin${path.delimiter}${env.PATH}` } });
+			expect((await resolveApproval(relativePath, { command: `${cd} && ${child}` }, "yolo")).policy).toBe("prompt");
+		} finally {
+			fs.rmSync(home, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["env uname -s", "/usr/bin/env uname -s", "xargs uname", "find . -exec uname \\;", "sh -c 'uname -s'"])(
 		"prompts before crossing a second resolution boundary: %s",
 		async command => {
