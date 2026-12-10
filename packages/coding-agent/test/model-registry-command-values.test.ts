@@ -1,12 +1,16 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
-import { invalidateAllCommandConfigs, resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import {
+	invalidateAllCommandConfigs,
+	invalidateCommandConfig,
+	resolveConfigValue,
+} from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -32,6 +36,10 @@ function tokenCommand(tokenFile: string, counterFile?: string): string {
 	}
 	const count = counterFile ? `fs.appendFileSync(${JSON.stringify(counterFile)}, "1");` : "";
 	return `!${nodeScript(`const fs=require("node:fs");${count}const token=fs.readFileSync(${JSON.stringify(tokenFile)}, "utf8").trim();if(token==="FAIL")process.exit(1);process.stdout.write(token);`)}`;
+}
+
+function tokenWithPayload(payload: string): string {
+	return `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(payload).toString("base64url")}.c2lnbmF0dXJl`;
 }
 
 const sse = (chunk: object | string) => `data: ${typeof chunk === "string" ? chunk : JSON.stringify(chunk)}\n\n`;
@@ -296,6 +304,77 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 
 		invalidateAllCommandConfigs();
 		expect(await resolveConfigValue(config)).toBe("rotated");
+	});
+
+	test.each(["", "Bearer "])("refreshes a %sJWT one minute before expiry without a 401", async prefix => {
+		const now = 1_800_000_000_000;
+		const deadline = now + 60_000;
+		const initial = prefix + tokenWithPayload(JSON.stringify({ exp: now / 1000 + 120 }));
+		const fresh = prefix + tokenWithPayload(JSON.stringify({ exp: now / 1000 + 180 }));
+		const tokenFile = file("token.txt", initial);
+		const counterFile = file("counter.txt");
+		const config = tokenCommand(tokenFile, counterFile);
+		setSystemTime(now);
+		try {
+			expect(await resolveConfigValue(config)).toBe(initial);
+			fs.writeFileSync(tokenFile, fresh);
+
+			setSystemTime(deadline - 1);
+			expect(await resolveConfigValue(config)).toBe(initial);
+			expect(runs(counterFile)).toBe("1");
+
+			setSystemTime(deadline);
+			expect(await resolveConfigValue(config)).toBe(fresh);
+			expect(runs(counterFile)).toBe("11");
+
+			// Explicit invalidation must still rotate a JWT that is not due for refresh.
+			fs.writeFileSync(tokenFile, "rotated-on-demand");
+			invalidateCommandConfig(config);
+			expect(await resolveConfigValue(config)).toBe("rotated-on-demand");
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test("JWTs already inside the refresh window are shared only by concurrent callers", async () => {
+		const now = 1_800_000_000_000;
+		const token = tokenWithPayload(JSON.stringify({ exp: now / 1000 + 30 }));
+		const tokenFile = file("token.txt", token);
+		const counterFile = file("counter.txt");
+		const config = tokenCommand(tokenFile, counterFile);
+		setSystemTime(now);
+		try {
+			for (const expectedRuns of ["1", "11"]) {
+				expect(await Promise.all([1, 2, 3].map(() => resolveConfigValue(config)))).toEqual([token, token, token]);
+				expect(runs(counterFile)).toBe(expectedRuns);
+			}
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	test.each([
+		["malformed base64url", tokenWithPayload('{"exp": 1}').replace(/\./, ".!")],
+		["truncated base64url", tokenWithPayload('{"exp": 1}  ').replace(/\.c2lnbmF0dXJl$/, "A.c2lnbmF0dXJl")],
+		["malformed JSON", tokenWithPayload('{"sub":"command-token-private-marker",')],
+		["nonnumeric expiry", tokenWithPayload('{"exp":"1"}')],
+	])("keeps caching command output with %s without logging credentials", async (_label, token) => {
+		const tokenFile = file("token.txt", token);
+		const counterFile = file("counter.txt");
+		const config = tokenCommand(tokenFile, counterFile);
+		const logs: string[] = [];
+		const stopLogging = piUtils.logger.registerLogSink(event => logs.push(JSON.stringify(event)));
+		try {
+			expect(await resolveConfigValue(config)).toBe(token);
+			fs.writeFileSync(tokenFile, "not-cached");
+			expect(await resolveConfigValue(config)).toBe(token);
+			expect(runs(counterFile)).toBe("1");
+			const logged = logs.join("\n");
+			expect(logged).not.toContain(token);
+			expect(logged).not.toContain("command-token-private-marker");
+		} finally {
+			stopLogging();
+		}
 	});
 
 	test("refresh('online') re-runs a command-backed API key only when credentials refresh is requested", async () => {
