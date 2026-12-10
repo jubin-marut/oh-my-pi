@@ -28,6 +28,7 @@ import { SecretObfuscator } from "../../../src/secrets/obfuscator";
 import {
 	APPROVAL_TIMEOUT_STOP_STEER,
 	ToolApprovalTimeoutError,
+	approvalTimeoutInboxSteer,
 	requestApproval,
 	resolveApproval,
 } from "../../../src/tools/approval";
@@ -1131,14 +1132,13 @@ describe("ExtensionUiController tool approval", () => {
 		],
 		// Delegating through env and then binding plain env conflicts across the command.
 		["the whole command", "env /usr/bin/true; env", "2. 'env'", "1. 2 words\n  2. 1 word"],
-	] as const)("routes parsed Bash structure for a binding failure on %s", async (scope, command, row, recovery) => {
+	] as const)("preserves parsed Bash timeout evidence for a binding failure on %s", async (scope, command, row, recovery) => {
 		const h = makeHarness(100);
 		const calls: string[] = [];
 		h.ctx.session.steer = async text => {
 			calls.push(text);
 		};
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
-		cfgToolsApprovalTimeoutRouteToInbox.override(h.ctx.settings, true);
 		const settings = Settings.isolated();
 		const env = { PATH: "/usr/bin:/bin" };
 		spyOn(settings, "getShellConfig").mockReturnValue({
@@ -1178,10 +1178,12 @@ describe("ExtensionUiController tool approval", () => {
 			expect(h.screen()).toContain("Raw command:");
 			expect(h.screen()).toContain(args.command);
 			if (scope === "the whole command") expect(h.screen()).not.toContain("→ unbound:");
-			await expect(pending).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
+			const error = await pending.catch(error => error);
+			expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
+			const recoveryText = approvalTimeoutInboxSteer(error.reason, error.recoveryInvocations);
 			await flushMicrotasks();
-			expect(calls).toHaveLength(1);
-			expect(calls[0]).toBe([
+			expect(calls).toEqual([APPROVAL_TIMEOUT_STOP_STEER]);
+			expect(recoveryText).toBe([
 				"Not approved in time. Do not work around it. Send Inbox one durable ask in the order below.",
 				"Agent's description: One plain-English sentence stating what the action does, what it changes, and whether and how it can be undone (say if unknown). Use the call's approval_summary if present; otherwise explain what is known, or say “No explanation provided by the agent.”",
 				"Reason: The shell could not bind every invocation to a trusted executable",
@@ -1189,12 +1191,12 @@ describe("ExtensionUiController tool approval", () => {
 				"Parsed command structure (values withheld; use the original call to fill in safe details):",
 				`  ${recovery}`,
 			].join("\n"));
-			expect(calls[0]).not.toContain("SECRET_APPROVAL_ARGS_BASH_9583");
+			expect(recoveryText).not.toContain("SECRET_APPROVAL_ARGS_BASH_9583");
 			if (scope === "the whole command") {
-				expect(calls[0]).not.toContain("/usr/bin/true");
-				expect(calls[0]).not.toMatch(/\benv\b/);
+				expect(recoveryText).not.toContain("/usr/bin/true");
+				expect(recoveryText).not.toMatch(/\benv\b/);
 			}
-			expect(calls[0]).not.toContain(args.command);
+			expect(recoveryText).not.toContain(args.command);
 		} finally {
 			h.term.dispose();
 		}
