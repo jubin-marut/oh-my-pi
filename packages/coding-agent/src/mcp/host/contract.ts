@@ -212,6 +212,8 @@ export const OmpMeta = {
 	stale: "omp/stale",
 	/** A published tool bound to a stdio child must not be dispatched on its successor. */
 	childPid: "omp/child-pid",
+	/** Live tool catalog provenance; echo it on calls to opt into strict, no-start child fencing. */
+	childGeneration: "omp/child-generation",
 	/** Require an exact, exclusive lease on this tunnel; never start a child for the call. */
 	ownToolLease: "omp/own-tool-lease",
 } as const;
@@ -268,6 +270,10 @@ export interface McpUpstreamStatus {
 	state: "idle" | "starting" | "running" | "failed";
 	/** Main process of a running subprocess upstream. */
 	pid?: number;
+	/** Identity of this child generation even if the OS later reuses the PID. */
+	generation?: string;
+	/** A previous child of this unit stopped; cached tools cannot authorize the next call. */
+	replacement?: true;
 	/** Sessions attached to the unit, this one included. */
 	links: number;
 	exit?: McpUpstreamExit;

@@ -155,6 +155,8 @@ interface Listen {
 /** A started upstream and how it ended. */
 interface PeerRecord {
 	peer: McpPeer;
+	generation?: string;
+	replacement: boolean;
 	/** The endpoint closed it on purpose; its exit is not a failure. */
 	expected: boolean;
 	/**
@@ -163,6 +165,13 @@ interface PeerRecord {
 	 */
 	sessionBearing: boolean;
 	exit?: McpUpstreamExit;
+}
+
+interface UpstreamRequest {
+	signal: AbortSignal;
+	onProgress?: (progress: Record<string, unknown>) => void;
+	fence?: { pid: number; generation?: string };
+	ownedPeer?: PeerRecord;
 }
 
 /** One upstream fetch shared by every link that asked for the same cacheable result. */
@@ -496,7 +505,7 @@ export class McpEndpoint implements ModuleUnit {
 
 	#state: McpUpstreamStatus["state"] = "idle";
 	#current: PeerRecord | undefined;
-	#lastChildPid: number | undefined;
+	#seenStdioChild = false;
 	#starting: Promise<PeerRecord> | undefined;
 	#startAbort: AbortController | undefined;
 	/** Requests waiting for the start in progress. */
@@ -654,11 +663,17 @@ export class McpEndpoint implements ModuleUnit {
 		this.#publish();
 	}
 
+	get #requiresLiveToolCatalog(): boolean {
+		return this.#seenStdioChild && (!this.#current || this.#current.replacement);
+	}
+
 	#publish(): void {
 		const status: McpUpstreamStatus = {
 			era: this.era,
 			state: this.#state,
 			pid: this.#current?.peer.pid,
+			generation: this.#current?.generation,
+			replacement: this.#requiresLiveToolCatalog ? true : undefined,
 			links: this.#links.size,
 			exit: this.#state === "failed" ? this.#lastExit : undefined,
 		};
@@ -775,17 +790,18 @@ export class McpEndpoint implements ModuleUnit {
 				: undefined;
 		let response: unknown;
 		try {
-			const childPid = meta[OmpMeta.childPid];
-			const result = await this.#answer(
-				link,
-				method,
-				forwarded,
-				meta[OmpMeta.cache],
-				controller.signal,
+			const pid = meta[OmpMeta.childPid];
+			const generation = meta[OmpMeta.childGeneration];
+			const fence =
+				method === "tools/call" && typeof pid === "number"
+					? { pid, generation: typeof generation === "string" ? generation : undefined }
+					: undefined;
+			const result = await this.#answer(link, method, forwarded, meta[OmpMeta.cache], {
+				signal: controller.signal,
 				onProgress,
-				method === "tools/call" && typeof childPid === "number" ? childPid : undefined,
+				fence,
 				ownedPeer,
-			);
+			});
 			response = { jsonrpc: "2.0", id, result };
 		} catch (error) {
 			response = errorResponse(id, this.#encode(error));
@@ -801,10 +817,7 @@ export class McpEndpoint implements ModuleUnit {
 		method: string,
 		params: Record<string, unknown>,
 		hint: unknown,
-		signal: AbortSignal,
-		onProgress: ((progress: Record<string, unknown>) => void) | undefined,
-		expectedPid?: number,
-		ownedPeer?: PeerRecord,
+		options: UpstreamRequest,
 	): Promise<Record<string, unknown>> {
 		// The store is bypassed for results that are not cacheable, for stateful units,
 		// for MRTR retries, and on request.
@@ -813,13 +826,16 @@ export class McpEndpoint implements ModuleUnit {
 			this.#spec.stateful ||
 			params.inputResponses !== undefined ||
 			params.requestState !== undefined ||
+			// A sibling legacy unit can refill the shared store at any time. Once
+			// this unit replaces its child, only that child's catalog can bind it.
+			(method === TOOLS_LIST_METHOD && this.#requiresLiveToolCatalog) ||
 			hint === MCP_NO_STORE
 		) {
 			this.#served = link;
 			try {
-				return await this.#call(method, params, { signal, onProgress, expectedPid, ownedPeer });
+				return await this.#call(method, params, options);
 			} catch (error) {
-				if (!ownedPeer) this.#noteUnknownTool(method, error);
+				if (!options.ownedPeer) this.#noteUnknownTool(method, error);
 				throw error;
 			}
 		}
@@ -836,7 +852,7 @@ export class McpEndpoint implements ModuleUnit {
 			return { ...entry.result, _meta: { ...stored, [OmpMeta.stale]: true } };
 		}
 		this.#served = link;
-		return await this.#join(this.#flight(method, params, key, !mayAskUser(params)), signal, onProgress);
+		return await this.#join(this.#flight(method, params, key, !mayAskUser(params)), options.signal, options.onProgress);
 	}
 
 	/** A `tools/call` rejected as invalid while a tools list is stored suggests the list is out of date. */
@@ -856,37 +872,53 @@ export class McpEndpoint implements ModuleUnit {
 	async #call(
 		method: string,
 		params: Record<string, unknown>,
-		options: {
-			signal: AbortSignal;
-			onProgress?: (progress: Record<string, unknown>) => void;
-			expectedPid?: number;
-			ownedPeer?: PeerRecord;
-		},
+		options: UpstreamRequest,
 	): Promise<Record<string, unknown>> {
 		this.#inflight++;
 		this.#armIdle();
 		let record: PeerRecord | undefined;
 		try {
-			// A guarded dispatch reaches the checked peer without starting or awaiting another child.
-			const { expectedPid, ownedPeer, signal } = options;
-			record = ownedPeer ?? (expectedPid === undefined ? await this.#awaitPeer(signal) : this.#current);
+			const { fence, ownedPeer, signal } = options;
 			signal.throwIfAborted();
-			if (
-				!record ||
-				(expectedPid !== undefined && (record !== this.#current || record.peer.pid !== expectedPid))
-			) {
-				throw new MCPTransportError({
-					transport: this.#transport,
-					stage: "connect",
-					failure: "closed",
-					message: "MCP stdio child changed before tool dispatch; retry with the new catalog",
-					retryable: false,
-				});
+			if (fence) {
+				const candidate = ownedPeer ?? this.#current;
+				if (
+					!candidate ||
+					candidate !== this.#current ||
+					candidate.peer.pid !== fence.pid ||
+					(fence.generation !== undefined && candidate.generation !== fence.generation)
+				) {
+					// Old v2 clients send only a PID and need this request to wake the
+					// server. Start it for future calls, but never dispatch this one.
+					if (!candidate && fence.generation === undefined) await this.#awaitPeer(signal);
+					throw new MCPTransportError({
+						transport: this.#transport,
+						stage: "connect",
+						failure: "closed",
+						message: "MCP stdio child changed before tool dispatch; retry with the new catalog",
+						retryable: false,
+					});
+				}
+				record = candidate;
+			} else {
+				record = ownedPeer ?? (await this.#awaitPeer(signal));
+				signal.throwIfAborted();
 			}
 			if (!isCacheableMethod(method)) record.sessionBearing = true;
 			const result = await record.peer.request(method, params, options);
-			if (options.expectedPid !== undefined && record !== this.#current) {
-				throw new Error("MCP stdio child changed before tool completion; retry with the new catalog");
+			const catalogGeneration = method === TOOLS_LIST_METHOD ? record.generation : undefined;
+			if ((fence || catalogGeneration !== undefined) && record !== this.#current) {
+				throw new MCPTransportError({
+					transport: this.#transport,
+					stage: "receive",
+					failure: "closed",
+					message: "MCP stdio child changed before replying; retry with the new catalog",
+					retryable: false,
+				});
+			}
+			if (catalogGeneration !== undefined) {
+				const meta = isRecord(result._meta) ? result._meta : undefined;
+				return { ...result, _meta: { ...meta, [OmpMeta.childGeneration]: catalogGeneration } };
 			}
 			return result;
 		} catch (error) {
@@ -1252,14 +1284,20 @@ export class McpEndpoint implements ModuleUnit {
 	}
 
 	#adopt(peer: McpPeer): PeerRecord {
-		if (peer.pid !== undefined) {
-			if (this.#lastChildPid !== undefined && this.#lastChildPid !== peer.pid) {
-				// Neither shared store entries nor outstanding list flights describe the new process.
-				this.#invalidate([DISCOVER_METHOD, ...LIST_METHODS, RESOURCE_READ_METHOD]);
-			}
-			this.#lastChildPid = peer.pid;
+		const stdio = peer.pid !== undefined;
+		const replacement = stdio && this.#seenStdioChild;
+		if (replacement) {
+			// A sibling can have repopulated the cache since the old child died.
+			this.#invalidate([DISCOVER_METHOD, ...LIST_METHODS, RESOURCE_READ_METHOD]);
 		}
-		const record: PeerRecord = { peer, expected: false, sessionBearing: false };
+		if (stdio) this.#seenStdioChild = true;
+		const record: PeerRecord = {
+			peer,
+			generation: stdio ? Bun.randomUUIDv7() : undefined,
+			replacement,
+			expected: false,
+			sessionBearing: false,
+		};
 		this.#current = record;
 		this.#lastExit = undefined;
 		void peer.closed.then(exit => this.#closed(record, exit));
@@ -1275,7 +1313,6 @@ export class McpEndpoint implements ModuleUnit {
 		this.#current = undefined;
 		this.#listChanges = undefined;
 		if (record.peer.pid !== undefined) {
-			this.#lastChildPid = undefined;
 			this.#invalidate([DISCOVER_METHOD, ...LIST_METHODS, RESOURCE_READ_METHOD]);
 		}
 		this.#abortHostWork("upstream exited");

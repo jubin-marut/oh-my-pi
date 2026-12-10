@@ -241,6 +241,44 @@ describe("McpEndpoint upstream lifecycle", () => {
 		expect(upstreams.peers).toHaveLength(2);
 	});
 
+	it("rejects a stale PID without waiting on a running replacement's exit", async () => {
+		vi.useFakeTimers();
+		scriptCrashAndSlow();
+		const generationOf = (status: Message) => {
+			if (!isRecord(status.params) || typeof status.params.generation !== "string") {
+				throw new Error("Expected a running stdio generation");
+			}
+			return status.params.generation;
+		};
+		const link = attachLink(unit());
+		hostError(await link.call(1, "tools/call", { name: "crash" }));
+		const deadPid = upstreams.last.pid;
+		const deadGeneration = generationOf(await link.status({ state: "running", pid: deadPid }));
+		const strict = {
+			[OmpMeta.childPid]: deadPid,
+			[OmpMeta.childGeneration]: deadGeneration,
+		};
+		expect(hostError(await link.call(2, "tools/call", { name: "alpha" }, strict)).decoded.stage).toBe("connect");
+		expect(upstreams.startAttempts).toBe(1);
+		const catalog = await link.call(3, "tools/list");
+		const replacement = upstreams.last;
+		expect(replacement.pid).not.toBe(deadPid);
+		const currentGeneration = generationOf(await link.status({ state: "running", pid: replacement.pid }));
+		expect(catalog).toMatchObject({ result: { _meta: { [OmpMeta.childGeneration]: currentGeneration } } });
+		expect(currentGeneration).not.toBe(deadGeneration);
+
+		// PID-only old client, and a generation-aware client whose PID was reused.
+		link.request(4, "tools/call", { name: "alpha" }, { [OmpMeta.childPid]: deadPid });
+		link.request(5, "tools/call", { name: "alpha" }, { ...strict, [OmpMeta.childPid]: replacement.pid });
+		await settle();
+		for (const id of [4, 5]) {
+			const response = link.messages.find(message => message.id === id);
+			if (!response) throw new Error("A child mismatch must reply without advancing the clock");
+			expect(hostError(response).decoded).toMatchObject({ stage: "connect", retryable: false });
+		}
+		expect(replacement.count("tools/call")).toBe(0);
+	});
+
 	it("refuses to start after five crashes until omp/restart clears the guard", async () => {
 		scriptCrashAndSlow();
 		const link = attachLink(unit());

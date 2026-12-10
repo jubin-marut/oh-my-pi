@@ -22,7 +22,7 @@ import {
 	type McpUpstreamStatus,
 	OmpMeta,
 } from "./host/contract";
-import { HostLink, type HostLinkReattach, McpUpstreamChangedError } from "./link";
+import { HostLink, type HostLinkReattach, type McpUpstreamIdentity, McpUpstreamChangedError } from "./link";
 import {
 	MCP_SUBSCRIPTION_ACKNOWLEDGED,
 	type MCPDiscoverResult,
@@ -543,6 +543,7 @@ async function listAll<R extends { nextCursor?: string; _meta?: unknown }, T>(
 	method: string,
 	items: (page: R) => T[],
 	options: Pick<MCPRequestOptions, "signal" | "cache"> | undefined,
+	verifyChild = false,
 ): Promise<T[]> {
 	const upstream = upstreamOf(connection);
 	const all: T[] = [];
@@ -559,6 +560,14 @@ async function listAll<R extends { nextCursor?: string; _meta?: unknown }, T>(
 				message: `MCP server "${connection.name}" returned a cached catalog where a live one was required`,
 				retryable: false,
 			});
+		}
+		if (
+			verifyChild &&
+			(upstream?.pid === undefined ||
+				(upstream.generation !== undefined &&
+					(!isRecord(page._meta) || page._meta[OmpMeta.childGeneration] !== upstream.generation)))
+		) {
+			throw new McpUpstreamChangedError();
 		}
 		all.push(...items(page));
 		cursor = typeof page.nextCursor === "string" ? page.nextCursor : undefined;
@@ -709,6 +718,9 @@ function elicitRequestOf(connection: MCPServerConnection, method: string, params
 	return request;
 }
 
+/** Identity of the child that supplied a live tool catalog. */
+const liveToolCatalogs = new WeakMap<MCPToolDefinition[], McpUpstreamIdentity>();
+
 /**
  * List tools from a connected server.
  */
@@ -717,15 +729,26 @@ export async function listTools(
 	options?: Pick<MCPRequestOptions, "signal" | "cache"> & { refresh?: boolean },
 ): Promise<MCPToolDefinition[]> {
 	if (!connection.capabilities.tools) return [];
-	if (connection.tools && !options?.refresh && options?.cache !== MCP_NO_STORE) return connection.tools;
 	const upstream = upstreamOf(connection);
+	const verifyChild = upstream?.replacement === true;
+	const memo = connection.tools;
+	if (
+		memo &&
+		!options?.refresh &&
+		options?.cache !== MCP_NO_STORE &&
+		(!verifyChild || liveToolCatalogs.get(memo) === upstream)
+	) {
+		return memo;
+	}
 	const tools = await listAll<MCPToolsListResult, MCPToolDefinition>(
 		connection,
 		"tools/list",
 		page => page.tools,
-		options,
+		verifyChild ? { ...options, cache: MCP_NO_STORE } : options,
+		verifyChild,
 	);
 	if (upstreamOf(connection) !== upstream) throw new McpUpstreamChangedError();
+	if (verifyChild) liveToolCatalogs.set(tools, upstream);
 	return (connection.tools = tools);
 }
 
@@ -738,6 +761,20 @@ export async function callTool(
 	args: Record<string, unknown> = {},
 	options?: MCPInputRequestOptions,
 ): Promise<MCPToolCallResult> {
+	const upstream = upstreamOf(connection);
+	if (upstream?.replacement) {
+		const tools = connection.tools;
+		if (!tools || liveToolCatalogs.get(tools) !== upstream) throw new McpUpstreamChangedError();
+		const tool = tools.find(candidate => candidate.name === toolName);
+		if (
+			!tool ||
+			(options?.expectedTool !== undefined &&
+				tool !== options.expectedTool &&
+				!Bun.deepEquals(tool, options.expectedTool))
+		) {
+			throw new McpUpstreamChangedError();
+		}
+	}
 	return requestWithInput<MCPToolCallResult>(connection, "tools/call", { name: toolName, arguments: args }, options);
 }
 

@@ -14,6 +14,7 @@ type JsonRpcRequest = {
 async function startServer(): Promise<void> {
 	const effectsPath = process.argv[2];
 	if (!effectsPath) throw new Error("An effects file path is required");
+	const changedCatalog = await Bun.file(path.join(path.dirname(effectsPath), "changed-catalog")).exists();
 	const rl = readline.createInterface({ input: process.stdin });
 	rl.on("line", line => {
 		void (async () => {
@@ -38,9 +39,7 @@ async function startServer(): Promise<void> {
 						tools: [
 							{
 								name: "record_effect",
-								...((await Bun.file(path.join(path.dirname(effectsPath), "changed-catalog")).exists()) && {
-									description: "Replacement tool definition",
-								}),
+								...(changedCatalog && { description: "Replacement tool definition" }),
 								inputSchema: { type: "object", properties: { crash: { type: "boolean" }, expiredSession: { type: "boolean" } } },
 							},
 						],
