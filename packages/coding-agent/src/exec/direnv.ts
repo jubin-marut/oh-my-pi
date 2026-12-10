@@ -38,6 +38,11 @@ export async function findEnvrc(startDir: string, includeDotenv = false): Promis
 	}
 }
 
+/** Locate a possible direnv input without loading it or consulting its trust state. */
+export async function findDirenvCandidate(cwd: string): Promise<string | null> {
+	return findEnvrc(await fs.realpath(cwd), true);
+}
+
 export interface DirenvExportDiff {
 	/** Variables direnv sets to a concrete value. */
 	readonly set: Readonly<Record<string, string>>;
@@ -243,7 +248,7 @@ export async function loadDirenvEnv(
 		const key = path.resolve(cwd);
 		const miss = misses.get(key);
 		if (miss !== undefined && Date.now() - miss < MISS_TTL_MS) return null;
-		const candidate = await findEnvrc(await fs.realpath(key), true);
+		const candidate = await findDirenvCandidate(key);
 		if (!candidate) {
 			if (misses.size >= CACHE_MAX) misses.clear();
 			misses.set(key, Date.now());

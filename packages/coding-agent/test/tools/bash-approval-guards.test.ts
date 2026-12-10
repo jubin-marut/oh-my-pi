@@ -114,6 +114,18 @@ it("keeps Windows alias and drive PATH lookups inconclusive", async () => {
 	}
 });
 
+it.each(["command omp69_missing_operand", "builtin omp69_missing_operand", "command -v printf; command omp69_missing_operand"])(
+	"retains the launch prompt without linting the dispatch prefix in %s",
+	async command => {
+		const bash = createBashTool({ "bash.direnv": "off" }, { shell: "/bin/sh", env: { PATH: "/usr/bin:/bin" } });
+		for (const mode of ["yolo", "always-ask"] as const) {
+			const decision = await resolveApproval(bash, { command }, mode);
+			expect(decision.policy).toBe("prompt");
+			expect(decision.reason ?? "").not.toContain("is not a command");
+		}
+	},
+);
+
 describe("unknown Bash command heads at the approval gate", () => {
 	it.skipIf(process.platform === "win32").each(["always-ask", "yolo"] as const)("reports missing heads to the model in %s mode", async mode => {
 		const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-missing-command-")));

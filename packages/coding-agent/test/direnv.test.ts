@@ -1,11 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { applyDirenvPreflight, executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { applyDirenvPreflight, executeBash, releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { clearDirenvCachesForTests, findEnvrc, loadDirenvEnv } from "@oh-my-pi/pi-coding-agent/exec/direnv";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ExtensionRunner } from "../src/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
+import type { BashToolDetails } from "../src/tools/details/bash";
 
 const savedEnv = new Map<string, string | undefined>();
 const tmpDirs: TempDir[] = [];
@@ -83,6 +89,91 @@ it("keeps the approval PATH and HOME after loading an allowed environment", asyn
 	});
 	expect(output.exitCode).toBe(0);
 	expect(output.output.trim()).toBe(`/usr/bin:/bin:${home}:loaded`);
+});
+
+it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
+	"keeps the %s Bash decision for a direnv-only command in cold and warm shells",
+	async mode => {
+		const root = tmp();
+		const project = path.join(root, "project");
+		const bin = path.join(root, "generated-bin");
+		const marker = path.join(root, "direnv-ran");
+		const cwd = path.join(tmp(), "project-link");
+		const command = "omp69_direnv_only";
+		await fs.mkdir(project);
+		await fs.mkdir(bin);
+		await fs.symlink(project, cwd);
+		await fs.writeFile(path.join(bin, command), "#!/bin/sh\nprintf 'direnv executable\\n'\n", { mode: 0o700 });
+		await allowedEnvrc(root, `export PATH="${bin}:$PATH"\nprintf loaded > "${marker}"\n`);
+
+		const makeTool = (directory: string, direnv: "auto" | "off", sessionKey: string) => {
+			const settings = Settings.isolated({
+				"bash.direnv": direnv, "bash.autoBackground.enabled": false, "bashInterceptor.enabled": false,
+				"tools.approvalMode": mode,
+			});
+			spyOn(settings, "getShellConfig").mockReturnValue({
+				shell: "/bin/sh", args: ["-c"], env: { PATH: "/usr/bin:/bin" }, prefix: undefined,
+			});
+			const tool = new BashTool({
+				settings, cwd: directory, getSessionFile: () => null, getSessionId: () => sessionKey,
+			} as unknown as ConstructorParameters<typeof BashTool>[0]);
+			return { tool, settings };
+		};
+		try {
+			const { tool, settings } = makeTool(cwd, "auto", cwd);
+			const prompts: string[] = [];
+			const runner = {
+				cwd, sessionSettings: settings, sessionId: cwd,
+				hasHandlers: () => false,
+				consumeToolCallEmitted: () => false,
+				hasSessionApproval: () => false,
+				hasUI: () => true,
+				getUIContext: () => ({
+					approve: async ({ full }: { full: string }) => {
+						prompts.push(full);
+						return "once" as const;
+					},
+				}),
+				runScoped: <T>(fn: () => T): T => fn(),
+			} as unknown as ExtensionRunner;
+			const wrapped = new ExtensionToolWrapper<typeof tool.parameters, BashToolDetails>(tool, runner);
+			for (const phase of ["cold", "warm"]) {
+				const input = { command };
+				const decision = await resolveApproval(tool, input, mode);
+				expect(decision.policy, phase).toBe(mode === "yolo" ? "allow" : "prompt");
+				expect(decision.reason ?? "", phase).not.toContain("is not a command");
+				if (phase === "cold") expect(await Bun.file(marker).exists()).toBe(false);
+				prompts.length = 0;
+				const result = await wrapped.execute(`direnv-${phase}`, input);
+				expect(prompts, phase).toHaveLength(mode === "yolo" ? 0 : 1);
+				expect(prompts.join("\n"), phase).not.toContain("is not a command");
+				expect(result.isError, phase).not.toBe(true);
+				expect(result.content, phase).toContainEqual({ type: "text", text: "direnv executable\n" });
+			}
+			expect(await Bun.file(marker).text()).toBe("loaded");
+
+			for (const [directory, direnv] of [[cwd, "off"], [tmp(), "off"], [tmp(), "auto"]] as const) {
+				const { tool } = makeTool(directory, direnv, `${cwd}:no-direnv`);
+				expect(await resolveApproval(tool, { command }, mode), `${direnv} in ${directory}`).toMatchObject({
+					policy: "deny",
+					reason: expect.stringContaining(`\`${command}\` is not a command`),
+				});
+			}
+		} finally {
+			releaseShellSessions(cwd);
+		}
+	},
+);
+
+it("keeps a dotenv candidate inconclusive without loading or trusting it", async () => {
+	const cwd = tmp();
+	await Bun.write(path.join(cwd, ".env"), "PATH=/not-on-base-path\n");
+	const settings = Settings.isolated({ "bash.direnv": "auto" });
+	spyOn(settings, "getShellConfig").mockReturnValue({
+		shell: "/bin/sh", args: ["-c"], env: { PATH: "/usr/bin:/bin" }, prefix: undefined,
+	});
+	const tool = new BashTool({ settings, cwd } as ConstructorParameters<typeof BashTool>[0]);
+	expect((await resolveApproval(tool, { command: "omp69_dotenv_only" }, "yolo")).policy).toBe("allow");
 });
 
 it("findEnvrc walks up to the nearest .envrc, or returns null", async () => {

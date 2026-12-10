@@ -74,6 +74,7 @@ import {
 	sessionShellEnv,
 	shellApprovalEnv,
 } from "../exec/bash-executor";
+import { findDirenvCandidate } from "../exec/direnv";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -1594,7 +1595,8 @@ function findMissingApprovalHeads(
 	if (!analysis.valid || analysis.restrictionIncomplete || analysis.resolutionStateChange) return missing;
 	for (const invocation of analysis.invocations) {
 		const start = approvalDispatchStart(invocation);
-		if (typeof start !== "number") continue;
+		// Native command/builtin prefixes change lookup and can erase operands.
+		if (start !== 0) return new Map();
 		const { argv, unknownWordIndices, globWordIndices, assignNames } = invocation;
 		const head = argv[start];
 		if (!head || head.startsWith("\x1f") || unknownWordIndices.includes(start) || globWordIndices.includes(start)) continue;
@@ -1783,6 +1785,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			shellApprovalEnv(config.env),
 			cfgWorktreeClone.get(this.session.settings),
 			cfgBashGitGuard.get(this.session.settings),
+			cfgBashDirenv.get(this.session.settings),
 		]);
 	}
 
@@ -2031,12 +2034,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const findMissing = () => missingHeads ??= (async () => {
 			if (requiresSeparateShell || (ctx && Object.hasOwn(ctx, "acpApprovedArgs")) || !dialect || !env.PATH ||
 				resolutionStateChange || repairedAnalysis?.resolutionStateChange) return new Map();
-			const patchCommand = extractLeadingCdTarget(script.command)?.rest ?? script.command;
+			const leadingCd = extractLeadingCdTarget(script.command);
+			const patchCommand = leadingCd?.rest ?? script.command;
 			const candidates = findMissingApprovalHeads(
 				executionAnalysis, env, dialect, toolCommands, this.#o2ctlNamespaces() !== undefined,
 				this.#applyPatchDispatch(patchCommand) !== undefined,
 			);
 			if (candidates.size === 0) return candidates;
+			if (cfgBashDirenv.get(this.session.settings) !== "off") {
+				// Execution can hoist a leading cd. Don't probe that caller-chosen
+				// directory or guess its environment from the session's cwd.
+				if (leadingCd || !path.isAbsolute(plan.cwd) || await findDirenvCandidate(plan.cwd).catch(() => true)) {
+					return undefined;
+				}
+			}
 			const defined = await inspectShellCommandDefinitions([...new Set(candidates.values())], env.PATH, shellConfig, {
 				sessionKey: this.session.getSessionId?.() ?? undefined,
 				minimize: !nativeShapingOff(this.session),
@@ -3005,6 +3016,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						env: options.sessionEnv,
 						approvedResolution: options.approvedResolution,
 						approvedShellConfig: options.approvedShellConfig,
+						direnvSetting: cfgBashDirenv.get(this.session.settings),
 						minimize: !nativeShapingOff(this.session),
 						// A call that starts in the foreground runs in the session's
 						// persistent shell, like the direct path, so its variables,
@@ -4055,6 +4067,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					env: sessionEnv,
 					approvedResolution,
 					approvedShellConfig: approval.shellConfig,
+					direnvSetting: cfgBashDirenv.get(this.session.settings),
 					sessionKey: sessionId,
 					minimize: !nativeShapingOff(this.session),
 					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,

@@ -104,6 +104,8 @@ export interface BashExecutorOptions {
 	approvedResolution?: ShellResolution;
 	/** The shell configuration captured with the approved launch, not a second settings lookup. */
 	approvedShellConfig?: ShellConfig;
+	/** Session-level direnv mode, when the caller has session settings. */
+	direnvSetting?: DirenvPreflightOptions["direnvSetting"];
 	/** Run through the configured user shell instead of the embedded shell parsing directly. */
 	useUserShell?: boolean;
 	/** Run supported user shells (zsh/fish) on a headless PTY; requires `useUserShell`. */
@@ -885,7 +887,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			signal: options?.signal,
 			timeoutMs: cfgBashDirenvLoadTimeoutMs.get(settings),
 			callerTimeoutMs: options?.timeout,
-			direnvSetting: virtualCwd ? "off" : cfgBashDirenv.get(settings),
+			direnvSetting: virtualCwd ? "off" : options?.direnvSetting ?? cfgBashDirenv.get(settings),
 			commandPrefix: options?.approvedResolution === undefined ? prefix : undefined,
 			approvedResolution: options?.approvedResolution !== undefined,
 		}),
