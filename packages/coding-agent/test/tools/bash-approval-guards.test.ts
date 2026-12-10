@@ -1458,55 +1458,21 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 	});
 
-	describe("Inbox exact pinned merge and PR mutation refusal floor", () => {
+	describe("Inbox PR mutation refusal floor", () => {
 		const repo = "jubin-marut/tooling";
 		const sha = "a1".repeat(20);
 		const pinned = `gh pr merge 15 --repo ${repo} --merge --match-head-commit ${sha}`;
 		const quoted = `'gh' 'pr' "merge" '15' "--repo" "${repo}" '--merge' "--match-head-commit" '${sha}'`;
-		const rejected = [
-			pinned.replace(repo, "Marut-AI/platform"),
-			pinned.replace(repo, "unrelated/tooling"),
-			pinned.replace(repo, "jubin-marut/."),
-			pinned.replace(repo, "jubin-marut/.."),
-			pinned.replace(repo, `'${repo} space'`),
-			pinned.replace(repo, "jubin-marut/a/b"),
-			pinned.replace(" 15 ", " 0 "),
-			pinned.replace(" 15 ", " 015 "),
-			pinned.replace(" 15 ", " 1.5 "),
-			pinned.replace(" 15 ", " -15 "),
-			pinned.replace(sha, sha.slice(0, 39)),
-			pinned.replace(sha, sha.toUpperCase()),
-			pinned.replace(" --merge ", " --squash "),
-			pinned.replace(" --merge ", " --rebase "),
-			`${pinned} --admin`,
-			`${pinned} --auto`,
-			`${pinned} --delete-branch`,
-			`${pinned} --body details`,
-			pinned.replace("--repo ", "-R "),
-			pinned.replace("--repo ", "--repo="),
-			`${pinned} --repo ${repo}`,
-			`gh pr merge 15 --merge --repo ${repo} --match-head-commit ${sha}`,
-			`true && ${pinned}`,
-			`false || ${pinned}`,
-			`true; ${pinned}`,
-			`${pinned};`,
-			`${pinned} | cat`,
-			`${pinned} &`,
-			`${pinned}\n`,
-			`true\n${pinned}`,
-			pinned.replace("gh pr", "gh \\\npr"),
-			`(${pinned})`,
-			`${pinned} >/tmp/merge.log`,
-			`${pinned} <<'EOF'\nbody\nEOF`,
-			`GH_REPO=Marut-AI/platform ${pinned}`,
-			`env ${pinned}`,
-			`command ${pinned}`,
-			pinned.replace(sha, '$(printf %s "$sha")'),
-			pinned.replace(sha, "<(printf %s a)"),
-			pinned.replace(" 15 ", " $((10 + 5)) "),
-			pinned.replace(repo, "jubin-marut/{tooling,other}"),
-			pinned.replace(repo, "jubin-marut/*"),
-			...pinned.split(" ").map((_, index, argv) => argv.with(index, '"$arg"').join(" ")),
+		const protectedRepo = "jubin-marut/oh-my-pi";
+		const protectedHead = "5d20f7ea83b61d06a149e8c01d8851fb0dbada29";
+		const protectedMerge = `gh pr merge 55 --repo ${protectedRepo} --merge --match-head-commit ${protectedHead}`;
+		const mergeCommands = [
+			protectedMerge,
+			protectedMerge.replace(` --match-head-commit ${protectedHead}`, ""),
+			protectedMerge.replace(protectedRepo, "Marut-AI/platform"),
+			protectedMerge.replace(protectedHead, protectedHead.slice(1)),
+			pinned,
+			quoted,
 		];
 		async function withTrustedGh(run: (home: string, bin: string) => Promise<void>) {
 			const home = fs.mkdtempSync(path.join(os.tmpdir(), "omp-gh-"));
@@ -1548,72 +1514,66 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			},
 		});
 
-		async function assertExactMergeBoundary(evaluator: BashApprovalPdpEvaluator) {
-			await withTrustedGh(async (_home, bin) => {
-				await withRole("inbox", async () => {
-					for (const command of [pinned, quoted]) {
-						expect([command, (await evaluateBashApprovalViaPdp(inputFor(command, "prompt", bin), evaluator)).kind])
-							.toEqual([command, "allow"]);
-					}
-					for (const command of rejected) {
-						expect([command, (await evaluateBashApprovalViaPdp(inputFor(command, "prompt", bin), evaluator)).kind])
-							.toEqual([command, "prompt"]);
-					}
-				});
-				for (const role of ["firstmate", undefined]) {
+		async function assertMergePrompts(evaluator: BashApprovalPdpEvaluator) {
+			await withTrustedGh(async (home, bin) => {
+				for (const role of [undefined, "inbox"]) {
 					await withRole(role, async () => {
-						expect((await evaluateBashApprovalViaPdp(inputFor(pinned, "prompt", bin), evaluator)).kind).toBe("prompt");
+						for (const cwd of [path.join(home, "roles", "inbox"), home]) {
+							for (const command of mergeCommands) {
+								const input = { ...inputFor(command, "prompt", bin), cwd };
+								expect([command, (await evaluateBashApprovalViaPdp(input, evaluator)).kind])
+									.toEqual([command, "prompt"]);
+							}
+						}
 					});
 				}
 			});
 		}
 
-		it("only admits the exact pinned merge with local policy", async () => {
-			await assertExactMergeBoundary(localSemanticBashPdpEvaluator);
+		it("prompts for protected and other raw merges with local policy", async () => {
+			await assertMergePrompts(localSemanticBashPdpEvaluator);
 		});
 
-		it("requires a launcher-provided Inbox role, not a project dotenv role", async () => {
+		it("prompts for protected PR #55 regardless of launch role or cwd", async () => {
 			await withTrustedGh(async (home, bin) => {
-				const cwd = path.join(home, "project");
-				fs.mkdirSync(cwd);
-				fs.writeFileSync(path.join(cwd, ".env"), "OMP_ROLE=inbox\n");
+				const inbox = path.join(home, "roles", "inbox");
+				const other = path.join(home, "project");
+				for (const cwd of [inbox, other]) fs.mkdirSync(cwd, { recursive: true });
 				const probe = `
 					import { analyzeBashApproval } from ${JSON.stringify(import.meta.resolve("@oh-my-pi/pi-natives"))};
-					import { evaluateBashApprovalViaPdp, localSemanticBashPdpEvaluator } from
+					import { buildBashAuthzenRequest, evaluateBashApprovalViaPdp, localSemanticBashPdpEvaluator } from
 						${JSON.stringify(import.meta.resolve("../../src/tools/bash-approval-pdp-adapter"))};
-					const command = ${JSON.stringify(pinned)};
-					const result = await evaluateBashApprovalViaPdp({
+					const command = ${JSON.stringify(protectedMerge)};
+					const input = {
 						command, analysis: analyzeBashApproval(command, "bash"), cwd: process.cwd(),
 						searchPath: process.env.PATH, allowedEnvVars: [], extensionRoot: process.cwd(),
 						baseKind: "prompt", basePromptMatch: "gh pr merge*", matchesPattern: () => false,
-					}, localSemanticBashPdpEvaluator);
-					console.log(process.env.OMP_ROLE, result.kind);
+					};
+					const result = await evaluateBashApprovalViaPdp(input, localSemanticBashPdpEvaluator);
+					console.log(buildBashAuthzenRequest(input).subject.type, result.kind);
 				`;
-				const cases = [
-					[undefined, true, "inbox prompt"],
-					["firstmate", true, "firstmate prompt"],
-					["inbox", true, "inbox allow"],
-					["inbox", false, process.platform === "linux" ? "inbox allow" : "inbox prompt"],
-				] as const;
-				for (const [role, disableDotenv, expected] of cases) {
-					const args = disableDotenv ? ["--no-env-file"] : [];
-					const run = Bun.spawnSync([process.execPath, ...args, "--eval", probe], {
-						cwd,
-						env: { HOME: home, PATH: bin, OMP_ROLE: role },
-						stderr: "pipe",
-					});
-					expect(run.exitCode, run.stderr.toString()).toBe(0);
-					expect(run.stdout.toString().trim()).toBe(expected);
+				for (const cwd of [inbox, other]) {
+					for (const role of [undefined, "inbox"]) {
+						const run = Bun.spawnSync([process.execPath, "--no-env-file", "--eval", probe], {
+							cwd,
+							env: { HOME: home, PATH: bin, OMP_ROLE: role },
+							stderr: "pipe",
+						});
+						expect(run.exitCode, run.stderr.toString()).toBe(0);
+						const [subject, verdict] = run.stdout.toString().trim().split(" ");
+						expect(subject === "durable_role").toBe(role === "inbox");
+						expect(verdict).toBe("prompt");
+					}
 				}
 			});
 		});
 
-		it("only bypasses the generic prompt when gh is trusted", async () => {
+		it("keeps the operator merge prompt and deny with a trusted gh", async () => {
 			await withRole("inbox", () => withTrustedGh(async (home, bin) => {
 				const env = { PATH: bin, HOME: home };
 				for (const [match, approval, expected] of [
-					["gh pr merge*", "prompt", "allow"],
-					["gh pr merge *", "allow", "allow"],
+					["gh pr merge*", "prompt", "prompt"],
+					["gh pr merge *", "allow", "prompt"],
 					[`gh pr merge * --repo ${repo} *`, "prompt", "prompt"],
 					["gh pr merge*", "deny", "deny"],
 				]) {
@@ -1704,8 +1664,8 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		describe.skipIf(!cedarDir || !binPath || !socketPath)("real Work Cedar policy", () => {
 			const makeEvaluator = () => createDurablePdpEvaluator({ binPath: binPath!, cedarDir: cedarDir!, socketPath });
 
-			it("only admits the exact pinned merge with the Work Cedar policy", async () => {
-				await assertExactMergeBoundary(makeEvaluator());
+			it("prompts for protected and other raw merges with the Work Cedar policy", async () => {
+				await assertMergePrompts(makeEvaluator());
 			});
 
 			it("overrides deliberately permissive Cedar fixture verdicts for all Inbox PR units", async () => {
