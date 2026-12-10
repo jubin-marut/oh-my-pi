@@ -285,6 +285,8 @@ export interface MCPManagerApi {
 	 * connect, and tools a server adds while no call to it runs, every session sees.
 	 */
 	getTools(scope?: MCPToolScope): CustomTool<TSchema, MCPToolDetails>[];
+	/** Whether a named server is available in this session's view. Unknown servers are not inherited. */
+	canAccessServer(name: string, scope?: MCPToolScope): boolean;
 	/**
 	 * Open the view of the session `scope` names. A view opened for the first
 	 * time starts from `seed`'s (default: the owner's; `null`: none), so a child
@@ -321,11 +323,14 @@ export interface MCPManagerApi {
 	/** Subscribe to every server notification frame; returns an unsubscribe fn. */
 	addNotificationListener(listener: (serverName: string, method: string, params: unknown) => void): () => void;
 	/** Names of currently connected servers. */
-	getConnectedServers(): string[];
+	getConnectedServers(scope?: MCPToolScope): string[];
 	/** Cached resources/templates of one server. */
-	getServerResources(name: string): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined;
+	getServerResources(
+		name: string,
+		scope?: MCPToolScope,
+	): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined;
 	/** Wait until one server's resource catalog is loaded. */
-	ensureServerResources(name: string): Promise<void>;
+	ensureServerResources(name: string, scope?: MCPToolScope): Promise<void>;
 	/** Wait for in-flight connection attempts. */
 	waitForPendingConnections(): Promise<void>;
 	/** Read one resource from a server. */
@@ -333,9 +338,10 @@ export interface MCPManagerApi {
 		name: string,
 		uri: string,
 		options?: MCPInputRequestOptions,
+		scope?: MCPToolScope,
 	): Promise<MCPResourceReadResult | undefined>;
 	/** Server-provided instructions by server name. */
-	getServerInstructions(): Map<string, string>;
+	getServerInstructions(scope?: MCPToolScope): Map<string, string>;
 	/** Apply the browser-MCP filter after the built-in browser capability toggled. */
 	reconcileBrowserFilter(enabled: boolean): Promise<void>;
 	/** Connect `config` as server `name` for this process; `undefined` activates a configured but inactive server. Resolves once its tools are published and the owning session refreshed. */
@@ -575,6 +581,8 @@ export class MCPManager implements MCPManagerApi {
 		private idleMs: number = MCP_DEFAULT_IDLE_MS,
 		/** Where this manager's servers are hosted; the process-wide host when absent. Tests script their own. */
 		private hostAccess?: McpHostAccess,
+		/** A child without a shared manager may discover only inheritable servers. */
+		private childSession = false,
 	) {}
 
 	/**
@@ -942,7 +950,7 @@ export class MCPManager implements MCPManagerApi {
 
 	/** Load configs and remember which servers built-in transforms dropped. */
 	async #discoverConfigs(options: LoadMCPConfigsOptions): Promise<LoadMCPConfigsResult> {
-		const loaded = await this.loadConfigs(this.cwd, options);
+		const loaded = await this.loadConfigs(this.cwd, { ...options, childSession: this.childSession });
 		this.#builtinDrops.clear();
 		const dropped = loaded.dropped ?? {};
 		for (const name in dropped) {
@@ -1088,6 +1096,7 @@ export class MCPManager implements MCPManagerApi {
 		const connectionTasks: ConnectionTask[] = [];
 
 		for (const [name, config] of Object.entries(configs)) {
+			if (this.childSession && config.childInherit === false) continue;
 			this.#startupServers.add(name);
 			// Connecting a server by name (`/mcp enable`) ends its built-in drop.
 			this.#builtinDrops.delete(name);
@@ -1338,6 +1347,9 @@ export class MCPManager implements MCPManagerApi {
 	#observeToolCall(name: string): MCPToolCallObserver {
 		return toolCallId => {
 			const scope = this.#toolCallScopes.get(toolCallId) ?? OWNER_TOOL_SCOPE;
+			if (!this.canAccessServer(name, scope)) {
+				throw new Error(`MCP server "${name}" is not available to child agents`);
+			}
 			const open = this.#toolScopes.get(scope);
 			this.#inFlightToolCalls.set(name, (this.#inFlightToolCalls.get(name) ?? 0) + 1);
 			return async () => {
@@ -1379,7 +1391,8 @@ export class MCPManager implements MCPManagerApi {
 		if (this.#toolScopes.has(scope)) return false;
 		this.#toolScopes.set(scope, this.#nextToolScopeOpen++);
 		if (seed === null) return true;
-		for (const scoped of this.#scopedTools.values()) {
+		for (const [server, scoped] of this.#scopedTools) {
+			if (!this.canAccessServer(server, scope)) continue;
 			for (const { scopes } of scoped.values()) {
 				if (scopes.has(seed)) scopes.add(scope);
 			}
@@ -1393,7 +1406,9 @@ export class MCPManager implements MCPManagerApi {
 		for (const [server, scoped] of this.#scopedTools) {
 			// An entry left with no scope stays: the tool is then seen by no view, where an absent one is seen by all.
 			for (const [tool, { id, scopes }] of scoped) {
-				if (scopes.delete(scope)) grants.push({ server, tool, entry: id, issuer: this.#owner });
+				if (scopes.delete(scope) && this.canAccessServer(server, scope)) {
+					grants.push({ server, tool, entry: id, issuer: this.#owner });
+				}
 			}
 		}
 		if (grants.length > 0) this.#toolViewsRevision++;
@@ -1406,7 +1421,7 @@ export class MCPManager implements MCPManagerApi {
 		let granted = false;
 		for (const { server, tool, entry, issuer } of tools) {
 			// Only a grant this manager issued: another manager numbers its entries from zero too.
-			if (issuer !== this.#owner) continue;
+			if (issuer !== this.#owner || !this.canAccessServer(server, scope)) continue;
 			// Only onto the entry the grant was made on: a tool of that name added again since is another's.
 			const mounted = this.#scopedTools.get(server)?.get(tool);
 			if (mounted?.id !== entry || mounted.scopes.has(scope)) continue;
@@ -1519,10 +1534,19 @@ export class MCPManager implements MCPManagerApi {
 		}
 	}
 
+	canAccessServer(name: string, scope: MCPToolScope = OWNER_TOOL_SCOPE): boolean {
+		if (scope === OWNER_TOOL_SCOPE && !this.childSession) return true;
+		const config = this.#serverConfigs.get(name) ?? this.#mounts.get(name)?.config;
+		return config !== undefined && config.childInherit !== false;
+	}
+
 	getTools(scope: MCPToolScope = OWNER_TOOL_SCOPE): CustomTool<TSchema, MCPToolDetails>[] {
-		if (this.#scopedTools.size === 0) return this.#tools;
+		const child = scope !== OWNER_TOOL_SCOPE || this.childSession;
+		if (!child && this.#scopedTools.size === 0) return this.#tools;
 		return this.#tools.filter(tool => {
-			const entry = this.#scopedTools.get(tool.mcpServerName ?? "")?.get(tool.mcpToolName ?? "");
+			const { mcpServerName: server, mcpToolName: name } = tool;
+			if (child && (!server || !name || !this.canAccessServer(server, scope))) return false;
+			const entry = this.#scopedTools.get(server ?? "")?.get(name ?? "");
 			return entry === undefined || entry.scopes.has(scope);
 		});
 	}
@@ -1737,9 +1761,11 @@ export class MCPManager implements MCPManagerApi {
 	 * starting a fresh one against the new definition.
 	 */
 	updateServerConfig(name: string, config: MCPServerConfig): Promise<MCPServerConnection | null> | undefined {
+		const previousInheritance = this.#serverConfigs.get(name)?.childInherit;
 		this.#serverConfigs.set(name, config);
 		const connection = this.#connections.get(name);
 		if (connection) connection.config = config;
+		if (previousInheritance !== config.childInherit) this.#emitToolsChanged();
 		return this.#pendingReconnections.get(name);
 	}
 
@@ -1807,8 +1833,11 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Get all connected server names.
 	 */
-	getConnectedServers(): string[] {
-		return Array.from(this.#connections.keys());
+	getConnectedServers(scope?: MCPToolScope): string[] {
+		const names = Array.from(this.#connections.keys());
+		return !this.childSession && (scope === undefined || scope === OWNER_TOOL_SCOPE)
+			? names
+			: names.filter(name => this.canAccessServer(name, scope));
 	}
 
 	/**
@@ -1888,6 +1917,9 @@ export class MCPManager implements MCPManagerApi {
 		const activate = config === undefined;
 		this.#assertMountable(name, activate, replace);
 		const resolved = config ?? (await this.#loadInactiveConfig(name));
+		if (this.childSession && resolved.childInherit === false) {
+			throw new Error(`MCP server "${name}" is not available to child agents`);
+		}
 		const configErrors = validateServerConfig(name, resolved);
 		if (configErrors.length > 0) throw new Error(configErrors.join("; "));
 		signal?.throwIfAborted();
@@ -2653,7 +2685,8 @@ export class MCPManager implements MCPManagerApi {
 	 * listing failed transiently; only the templates are listed again, never the whole catalog,
 	 * and that retry is the connection's pending refresh so concurrent callers share it.
 	 */
-	async ensureServerResources(name: string): Promise<void> {
+	async ensureServerResources(name: string, scope?: MCPToolScope): Promise<void> {
+		if (!this.canAccessServer(name, scope)) return;
 		const connection = this.#connections.get(name);
 		if (!connection || !serverSupportsResources(connection.capabilities)) return;
 		const pending = this.#pendingResourceRefresh.get(name);
@@ -2692,7 +2725,11 @@ export class MCPManager implements MCPManagerApi {
 	/**
 	 * Get resources and templates for a specific server.
 	 */
-	getServerResources(name: string): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined {
+	getServerResources(
+		name: string,
+		scope?: MCPToolScope,
+	): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined {
+		if (!this.canAccessServer(name, scope)) return undefined;
 		const connection = this.#connections.get(name);
 		if (!connection) return undefined;
 		return {
@@ -2708,7 +2745,9 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		uri: string,
 		options?: MCPInputRequestOptions,
+		scope?: MCPToolScope,
 	): Promise<MCPResourceReadResult | undefined> {
+		if (!this.canAccessServer(name, scope)) throw new Error(`MCP server "${name}" is not available to child agents`);
 		const connection = this.#connections.get(name);
 		if (!connection) return undefined;
 		return readResource(connection, uri, options);
@@ -2743,9 +2782,10 @@ export class MCPManager implements MCPManagerApi {
 	 * shifts with late connects and reconnects; sorting keeps the rendered
 	 * "## MCP Server Instructions" section byte-stable so the provider prompt cache survives.
 	 */
-	getServerInstructions(): Map<string, string> {
+	getServerInstructions(scope?: MCPToolScope): Map<string, string> {
 		const instructions: [string, string][] = [];
 		for (const [name, connection] of this.#connections) {
+			if (!this.canAccessServer(name, scope)) continue;
 			if (connection.config.instructions !== false && connection.instructions) {
 				instructions.push([name, connection.instructions]);
 			}

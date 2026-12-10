@@ -7,6 +7,7 @@
 - Main-session extensions can call opted-in tools on their own exclusively held MCP stdio child when allowed by agent tool policy, without prompting or reconnecting.
 - Enable `ask.timeoutRouteToInbox` to leave timed-out forms unanswered and have the agent route the decision to Inbox instead of submitting defaults.
 - Inbox can merge a `jubin-marut` pull request without a Bash prompt when the command uses only the exact merge arguments and pins the full head commit.
+- Set `childInherit: false` on an MCP server to keep it available to the owning session but hidden from child agents.
 
 ### Fixed
 

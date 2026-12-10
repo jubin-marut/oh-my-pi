@@ -360,7 +360,9 @@ export async function runMcpCommand(
 		case "list":
 		case "ls": {
 			if (rest.length !== 0) return usage(`mcp ${action} takes no arguments`);
-			const servers = manager.listServers();
+			const servers = session.mcpToolScope === undefined
+				? manager.listServers()
+				: manager.listServers().filter(server => manager.canAccessServer(server.name, session.mcpToolScope));
 			return ok(servers.length === 0 ? "No MCP servers\n" : `${servers.map(listRow).join("\n")}\n`);
 		}
 		case "unmount":
@@ -368,6 +370,9 @@ export async function runMcpCommand(
 		case "reconnect": {
 			const [name] = rest;
 			if (!name || rest.length !== 1) return usage(`mcp ${action} takes a server name`);
+			if (session.mcpToolScope && !manager.canAccessServer(name, session.mcpToolScope)) {
+				throw new Error(`MCP server "${name}" is not available in this session`);
+			}
 			if (action === "status") {
 				const detail = manager.describeServer(name);
 				if (!detail) throw new Error(`unknown MCP server "${name}"`);

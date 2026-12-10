@@ -26,7 +26,14 @@ import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import { type McpManagerProtocol, RemoteMCPManager } from "@oh-my-pi/pi-coding-agent/thread/services/mcp-remote";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import { __resetDirsFromEnvForTests, removeSyncWithRetries, removeWithRetries } from "@oh-my-pi/pi-utils";
-import { LATE_LOADER_TOOL, LIST_DELAY_ENV, LOADED_TOOL, LOADER_TOOL, UNLOADER_TOOL } from "./fixtures/lazy-loader-mcp";
+import {
+	CALL_LOG_ENV,
+	LATE_LOADER_TOOL,
+	LIST_DELAY_ENV,
+	LOADED_TOOL,
+	LOADER_TOOL,
+	UNLOADER_TOOL,
+} from "./fixtures/lazy-loader-mcp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "lazy-loader-mcp.ts");
@@ -415,6 +422,7 @@ const AGENT_ID = "Scoped";
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
 const LOAD_TASK = `omp-test-scripted-load-${SCRIPT_ID}`;
+const DENIED_TASK = `omp-test-scripted-denial-${SCRIPT_ID}`;
 
 const AGENT: AgentDefinition = {
 	name: "task",
@@ -454,6 +462,7 @@ interface ChatRequest {
 class ScriptedModelServer {
 	readonly #server: Bun.Server<undefined>;
 	readonly runTurnTools: string[][] = [];
+	readonly toolReplies: string[] = [];
 
 	constructor() {
 		this.#server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => this.#fetch(request) });
@@ -490,9 +499,11 @@ class ScriptedModelServer {
 			this.runTurnTools.push((body.tools ?? []).map(tool => tool.function?.name ?? ""));
 			const lastUser = messages.findLast(message => message.role === "user");
 			if (messages.at(-1)?.role === "tool") {
+				this.toolReplies.push(messageText(messages.at(-1)?.content));
 				delta = { role: "assistant", content: "done" };
-			} else if (messageText(lastUser?.content).includes(LOAD_TASK)) {
-				const name = createMCPToolName("alpha", LOADER_TOOL);
+			} else if ([LOAD_TASK, DENIED_TASK].some(task => messageText(lastUser?.content).includes(task))) {
+				const target = messageText(lastUser?.content).includes(DENIED_TASK) ? "privatecatalog" : "alpha";
+				const name = createMCPToolName(target, LOADER_TOOL);
 				delta = {
 					role: "assistant",
 					tool_calls: [{ index: 0, id: "call_load", type: "function", function: { name, arguments: "{}" } }],
@@ -519,6 +530,7 @@ describe("a parked subagent's MCP tool view", () => {
 	let manager: MCPManager;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
+	let privateCallLog: string;
 
 	beforeEach(async () => {
 		root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-mcp-scope-record-"));
@@ -564,7 +576,20 @@ describe("a parked subagent's MCP tool view", () => {
 		const mcp = new MCPManager(cwd);
 		manager = mcp;
 		releases.push(() => mcp.disconnectAll());
-		await manager.connectServers({ alpha: fixtureServer("alpha"), beta: fixtureServer("beta") }, {}, undefined, 0);
+		privateCallLog = path.join(root, "private-calls");
+		await manager.connectServers(
+			{
+				alpha: fixtureServer("alpha"),
+				beta: { ...fixtureServer("beta"), childInherit: true },
+				privatecatalog: {
+					...fixtureServer("privatecatalog", { [CALL_LOG_ENV]: privateCallLog }),
+					childInherit: false,
+				},
+			},
+			{},
+			undefined,
+			0,
+		);
 	}, 60_000);
 
 	afterEach(() => releaseAll(releases), 60_000);
@@ -586,6 +611,15 @@ describe("a parked subagent's MCP tool view", () => {
 				});
 			}
 			releases.push(() => AgentLifecycleManager.global().dispose());
+			const privateTool = createMCPToolName("privatecatalog", LOADER_TOOL);
+			expect(manager.getTools().map(tool => tool.name)).toContain(privateTool);
+			const ownerResult = await findTool(manager.getTools(), LOADER_TOOL, "privatecatalog").execute!(
+				"owner",
+				{},
+				undefined,
+				ctx,
+			);
+			expect(ownerResult.content).toEqual([{ type: "text", text: "ok" }]);
 
 			// The subagent's call loads alpha's extra tool into its own view.
 			const result = await runSubprocess({
@@ -617,6 +651,14 @@ describe("a parked subagent's MCP tool view", () => {
 			});
 			expect(result.error).toBeUndefined();
 			expect(result.output).toBe("done");
+			expect(server.runTurnTools[0]).toContain(createMCPToolName("alpha", LOADER_TOOL));
+			expect(server.runTurnTools[0]).toContain(createMCPToolName("beta", LOADER_TOOL));
+			expect(server.runTurnTools[0]).not.toContain(privateTool);
+			const denied = await runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: DENIED_TASK });
+			expect(denied.error).toBeUndefined();
+			expect(denied.output).toBe("done");
+			expect(server.toolReplies.at(-1)).toMatch(/unknown|not (?:found|available)/i);
+			expect(await Bun.file(privateCallLog).text()).toBe(`${LOADER_TOOL}\n`);
 			// A worker-homed session reaches main as its mirror: the worker's follower spoke through mcp-remote.
 			expect(AgentRegistry.global().get(AGENT_ID)?.session instanceof RemoteAgentSession).toBe(
 				placement === "a worker",
@@ -635,10 +677,13 @@ describe("a parked subagent's MCP tool view", () => {
 			expect(serverToolNames(manager.getTools())).toContain(`beta:${LOADED_TOOL}`);
 
 			// Revived for a follow-up, it offers its model exactly the tools its view had at the park.
-			const followUp = await runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: "again" });
+			const followUp = await runSubagentFollowUpTurn({ id: AGENT_ID, agent: AGENT, message: DENIED_TASK });
 			expect(followUp.error).toBeUndefined();
-			expect(followUp.output).toBe("pong");
+			expect(followUp.output).toBe("done");
+			expect(server.toolReplies.at(-1)).toMatch(/unknown|not (?:found|available)/i);
+			expect(await Bun.file(privateCallLog).text()).toBe(`${LOADER_TOOL}\n`);
 			const revivedTools = server.runTurnTools.at(-1);
+			expect(revivedTools).not.toContain(privateTool);
 			expect(revivedTools).toContain(createMCPToolName("alpha", LOADED_TOOL));
 			expect(revivedTools).not.toContain(createMCPToolName("beta", LOADED_TOOL));
 		},

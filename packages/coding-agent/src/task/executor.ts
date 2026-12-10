@@ -1161,7 +1161,9 @@ export function createMCPProxyTools(mcpManager: MCPManagerApi, scope: MCPToolSco
 					.find(t => t.mcpServerName === serverName && t.mcpToolName === mcpToolName);
 				if (!source?.execute) {
 					return {
-						content: [{ type: "text" as const, text: `MCP error: tool ${mcpToolName} no longer available` }],
+						content: [
+							{ type: "text" as const, text: `MCP error: tool ${mcpToolName} is not available in this child session` },
+						],
 						details: { serverName, mcpToolName, isError: true },
 					};
 				}

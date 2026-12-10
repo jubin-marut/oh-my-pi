@@ -42,6 +42,7 @@ export interface McpToolsReply {
 export type McpManagerProtocol = {
 	/** One scope's tools as plain cross-thread views (data + `execute` running on main), unless `knownVersion` is current. */
 	tools: RpcMethod<[knownVersion: number, scope: MCPToolScope | undefined], McpToolsReply>;
+	canAccessServer: RpcMethod<[name: string, scope: MCPToolScope | undefined], boolean>;
 	openToolScope: RpcMethod<[scope: MCPToolScope, seed: MCPToolScope | null | undefined], boolean>;
 	closeToolScope: RpcMethod<[scope: MCPToolScope], MCPToolGrant[]>;
 	grantToolScope: RpcMethod<[scope: MCPToolScope, tools: readonly MCPToolGrant[]], void>;
@@ -50,18 +51,18 @@ export type McpManagerProtocol = {
 	/** Subscribe; the returned unsubscribe is synchronous for the worker. */
 	onToolsChanged: RpcMethod<[listener: () => void], () => void>;
 	onNotification: RpcMethod<[listener: McpNotificationListener], () => void>;
-	connectedServers: RpcMethod<[], string[]>;
+	connectedServers: RpcMethod<[scope?: MCPToolScope], string[]>;
 	serverResources: RpcMethod<
-		[name: string],
+		[name: string, scope?: MCPToolScope],
 		{ resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined
 	>;
-	ensureServerResources: RpcMethod<[name: string], void>;
+	ensureServerResources: RpcMethod<[name: string, scope?: MCPToolScope], void>;
 	waitForPendingConnections: RpcMethod<[], void>;
 	readServerResource: RpcMethod<
-		[name: string, uri: string, options: MCPInputRequestOptions | undefined],
+		[name: string, uri: string, options: MCPInputRequestOptions | undefined, scope?: MCPToolScope],
 		MCPResourceReadResult | undefined
 	>;
-	serverInstructions: RpcMethod<[], Map<string, string>>;
+	serverInstructions: RpcMethod<[scope: MCPToolScope | undefined], Map<string, string>>;
 	reconcileBrowserFilter: RpcMethod<[enabled: boolean], void>;
 	mountServer: RpcMethod<
 		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined],
@@ -76,6 +77,7 @@ export type McpManagerProtocol = {
 /** Worker-side proxy of one main-thread `MCPManager`. */
 export class RemoteMCPManager
 	extends remoteClass<McpManagerProtocol>()({
+		canAccessServer: "callSync",
 		openToolScope: "callSync",
 		grantToolScope: "callSync",
 		trackToolCall: "callSync",

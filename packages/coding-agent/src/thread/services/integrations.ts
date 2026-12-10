@@ -370,21 +370,44 @@ function settleQuietly(result: unknown): void {
 	}
 }
 
+/** A worker may borrow the manager, never its owner's privileges. */
+function workerMcpScope(scope?: MCPToolScope): MCPToolScope {
+	return !scope || scope === "owner" ? "worker" : scope;
+}
+
 /** `scope`'s tools as worker views, omitted when `knownVersion` is still current. */
 function toolsReply(manager: MCPManager, knownVersion: number, scope: MCPToolScope | undefined): McpToolsReply {
 	const version = manager.toolViewsRevision;
 	if (version === knownVersion) return { version };
-	return { version, tools: manager.getTools(scope).map(tool => toWorkerCustomTool(tool)) };
+	const view = workerMcpScope(scope);
+	const tools = manager.getTools(view).map((tool): typeof tool => ({
+		...toWorkerCustomTool(tool),
+		async execute(toolCallId, params, onUpdate, ctx, signal) {
+			const server = tool.mcpServerName;
+			if (!server || !tool.mcpToolName || !manager.canAccessServer(server, view)) {
+				throw new Error(`MCP tool "${tool.name}" is not available to child agents`);
+			}
+			const invocationId = `${toolCallId}:${crypto.randomUUID()}`;
+			const release = manager.trackToolCall(view, invocationId);
+			try {
+				return await tool.execute(invocationId, params, onUpdate, ctx, signal);
+			} finally {
+				release();
+			}
+		},
+	}));
+	return { version, tools };
 }
 
 function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpManagerProtocol> {
 	return {
 		tools: toolsReply,
+		canAccessServer: (manager, name, scope) => manager.canAccessServer(name, workerMcpScope(scope)),
 		openToolScope: (manager, scope, seed) => state.openToolScope(manager, scope, seed),
 		closeToolScope: (manager, scope) => state.closeToolScope(manager, scope),
 		grantToolScope: (manager, scope, tools) => manager.grantToolScope(scope, tools),
 		trackToolCall: (manager, scope, toolCallId) =>
-			trackWorkerSubscription(state.subscriptions, manager.trackToolCall(scope, toolCallId)),
+			trackWorkerSubscription(state.subscriptions, manager.trackToolCall(workerMcpScope(scope), toolCallId)),
 		onToolsChanged: (manager, listener) =>
 			trackWorkerSubscription(
 				state.subscriptions,
@@ -393,22 +416,26 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 		onNotification: (manager, listener) =>
 			trackWorkerSubscription(
 				state.subscriptions,
-				manager.addNotificationListener((serverName, method, params) =>
-					settleQuietly(listener(serverName, method, params)),
-				),
+				manager.addNotificationListener((serverName, method, params) => {
+					if (manager.canAccessServer(serverName, workerMcpScope())) {
+						settleQuietly(listener(serverName, method, params));
+					}
+				}),
 			),
-		connectedServers: manager => manager.getConnectedServers(),
-		serverResources: (manager, name) => manager.getServerResources(name),
-		ensureServerResources: (manager, name) => manager.ensureServerResources(name),
+		connectedServers: (manager, scope) => manager.getConnectedServers(workerMcpScope(scope)),
+		serverResources: (manager, name, scope) => manager.getServerResources(name, workerMcpScope(scope)),
+		ensureServerResources: (manager, name, scope) => manager.ensureServerResources(name, workerMcpScope(scope)),
 		waitForPendingConnections: manager => manager.waitForPendingConnections(),
-		readServerResource: (manager, name, uri, options) => manager.readServerResource(name, uri, options),
-		serverInstructions: manager => manager.getServerInstructions(),
+		readServerResource: (manager, name, uri, options, scope) =>
+			manager.readServerResource(name, uri, options, workerMcpScope(scope)),
+		serverInstructions: (manager, scope) => manager.getServerInstructions(workerMcpScope(scope)),
 		reconcileBrowserFilter: (manager, enabled) => manager.reconcileBrowserFilter(enabled),
 		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options),
 		unmountServer: (manager, name) => manager.unmountServer(name),
 		restartServer: (manager, name) => manager.restartServer(name),
-		listServers: manager => manager.listServers(),
-		describeServer: (manager, name) => manager.describeServer(name),
+		listServers: manager => manager.listServers().filter(server => manager.canAccessServer(server.name, workerMcpScope())),
+		describeServer: (manager, name) =>
+			manager.canAccessServer(name, workerMcpScope()) ? manager.describeServer(name) : undefined,
 	};
 }
 

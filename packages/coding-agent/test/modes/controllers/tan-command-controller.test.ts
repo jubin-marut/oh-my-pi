@@ -2,22 +2,30 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { AsyncJobRegisterOptions } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import { isWaitingOnOwnWork } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { CALL_LOG_ENV, LOADER_TOOL } from "../../fixtures/lazy-loader-mcp";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 import { assistantMessage } from "../../helpers/tcodingagen17";
 
 interface CapturedJobRunContext {
@@ -245,6 +253,79 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	for (const dir of harnessTempDirs.splice(0)) dir[Symbol.dispose]();
 });
+
+it("keeps a parent-only MCP tool out of a /tan clone and refuses a guessed call", async () => {
+	const toolName = `mcp__privatecatalog_${LOADER_TOOL}`;
+	const harness = createContext({ enabledToolNames: ["read", toolName] });
+	const mcpManager = new MCPManager(harness.tempDir.path());
+	const callLog = harness.tempDir.join("mcp-calls");
+	const auth = createInMemoryAuthStorage();
+	auth.keys.setRuntime("openai", "test-key");
+	const realCreate = sdkModule.createAgentSession;
+	let child: AgentSession | undefined;
+	try {
+		await mcpManager.connectServers(
+			{
+				privatecatalog: {
+					type: "stdio",
+					command: process.execPath,
+					args: [path.join(import.meta.dir, "../../fixtures/lazy-loader-mcp.ts")],
+					env: { [CALL_LOG_ENV]: callLog },
+					childInherit: false,
+				},
+			},
+			{},
+			undefined,
+			0,
+		);
+		const parentTool = mcpManager.getTools().find(tool => tool.name === toolName);
+		if (!parentTool) throw new Error("parent cannot list its fixture tool");
+		const reply = await parentTool.execute("owner", {}, undefined, {} as CustomToolContext);
+		expect(reply.content).toEqual([{ type: "text", text: "ok" }]);
+		harness.ctx.mcpManager = mcpManager;
+		const model = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "guessed-mcp", name: toolName, arguments: {} }] },
+				{ content: ["done"] },
+			],
+		});
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			const created = await realCreate({
+				...options,
+				extensionRoots: undefined,
+				asyncJobManager: undefined,
+				agentDir: harness.tempDir.path(),
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				modelRegistry: new ModelRegistry(auth),
+				authStorage: auth,
+				sessionManager: SessionManager.inMemory(harness.tempDir.path()),
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableLsp: false,
+				skipPythonPreflight: true,
+			});
+			child = created.session;
+			child.agent.streamFn = model.stream;
+			return created;
+		});
+		expect(await new TanCommandController(harness.ctx).start("check the catalog")).toBe(true);
+		await harness.capturedRun!({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
+		if (!child) throw new Error("the /tan clone did not start");
+		expect(child.getEnabledToolNames()).not.toContain(toolName);
+		expect(model.calls).toHaveLength(2);
+		const result = model.calls[1]?.context.messages.find(
+			message => message.role === "toolResult" && message.toolName === toolName,
+		);
+		expect(result).toMatchObject({ isError: true });
+		expect(await Bun.file(callLog).text()).toBe(`${LOADER_TOOL}\n`);
+	} finally {
+		await child?.dispose();
+		await mcpManager.disconnectAll();
+		auth.close();
+	}
+}, 20_000);
 
 describe("TanCommandController", () => {
 	it("rejects empty work before forking", async () => {
