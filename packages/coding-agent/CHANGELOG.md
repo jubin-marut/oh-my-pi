@@ -30,6 +30,7 @@
 - Bash checks each literal path in `rm -f` as if it were passed to plain `rm` when `-f` is the sole flag. Existing denies and prompts for protected paths still apply.
 - Bash can approve cleanup of registered, unlocked review worktrees and deletion of numeric local PR refs with `--no-deref`. Forced removal still prompts for local changes, untracked or ignored files, or a Git operation in progress.
 - Bash no longer blocks quoted arguments or heredoc text just because they mention a critical command.
+- Bash no longer mistakes a repository path expansion or explicit GET for a GitHub API write, and generic field prompts no longer interrupt literal, read-only `gh api graphql` queries.
 - Space mutes or unmutes `/live` again after an approval or another prompt closes.
 - Composer Esc returns to an open `ask` without stopping the turn. Every ask has a keyboard-selectable Cancel action, independent of the Alt+X shortcut.
 - Handoff compaction reuses the preceding turn's prompt, tools, and reasoning settings so the handoff can read the same provider prompt cache.

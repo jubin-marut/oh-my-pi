@@ -12,6 +12,7 @@ import {
 	type SemanticBashGuardInput,
 	type SemanticBashGuardResult,
 } from "./bash-approval-guards";
+import type { GithubApiReadProof } from "./bash-approval-github-guard";
 
 export interface AuthzenSubject {
 	type: "durable_role" | "omp_session";
@@ -34,6 +35,7 @@ export interface AuthzenAction {
 		baseKind: SemanticBashGuardInput["baseKind"] | "unproven_pipeline";
 		basePromptMatch?: string;
 		baseAllowMatch?: string;
+		githubApiRead?: GithubApiReadProof;
 	};
 }
 
@@ -89,6 +91,7 @@ export function buildBashAuthzenRequest(input: SemanticBashGuardInput): AuthzenR
 				baseKind: input.baseKind,
 				basePromptMatch: input.basePromptMatch,
 				baseAllowMatch: input.baseAllowMatch,
+				githubApiRead: input.analysis?.single && input.githubApiReads?.get(input.analysis.single.text),
 			},
 		},
 		context: {
@@ -421,6 +424,7 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 						command: unit.text,
 						cwd: unit.directory.directory,
 						argv: unit.unknown.length === 0 ? unit.argv : undefined,
+						githubApiRead: runtime.githubApiReads?.get(unit.text),
 					},
 				},
 			}, signal);

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
-import { githubMutationApproval } from "./bash-approval-github-guard";
+import { type GithubApiReadProof, githubMutationApproval } from "./bash-approval-github-guard";
 import type { BashCliPolicies } from "../exec/settings";
 import { evaluateBashCliPolicies } from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
@@ -43,6 +43,7 @@ export interface SemanticBashGuardInput {
 	baseKind: "deny" | "prompt" | "allow" | "unmatched";
 	basePromptMatch?: string;
 	baseAllowMatch?: string;
+	githubApiReads?: ReadonlyMap<string, GithubApiReadProof>;
 	matchesPattern: (text: string, pattern: string) => boolean;
 	/** Remove only broad push prompts accounted for by these proven shell units. */
 	reviewFeaturePushPrompts?: (provenPushes: readonly string[], setupCd: string | undefined) => SemanticBashGuardResult;
@@ -741,6 +742,7 @@ function isWorktreeHeadReachable(git: GitApprovalCommand, head: string, branch?:
 interface CommandUnit {
 	text: string;
 	argv: readonly string[];
+	rawWords?: readonly string[];
 	assignNames: readonly string[];
 	unknown: readonly number[];
 	strictlyLiteral: boolean;
@@ -997,7 +999,19 @@ function simpleCommandUnit(
 		argv = resolvedArgv;
 		unknown = remainingUnknown;
 	}
-	return { text, argv, assignNames: simple.assignNames, unknown, strictlyLiteral: unknown.length === 0, directory };
+	return {
+		text,
+		argv,
+		rawWords: unknown.length ? approvalRawArgv(simple) : undefined,
+		assignNames: simple.assignNames,
+		unknown,
+		strictlyLiteral: unknown.length === 0,
+		directory,
+	};
+}
+
+function approvalRawArgv(simple: ApprovalSimpleCommand): readonly string[] {
+	return simple.assignNames.length === 0 ? simple.rawWords : simple.rawWords.slice(simple.assignNames.length);
 }
 
 function appendOutputFilterUnits(
@@ -1290,6 +1304,7 @@ export function extractCommandUnits(
 		units.push({
 			text: simple.text,
 			argv: simple.argv,
+			rawWords: approvalRawArgv(simple),
 			assignNames: simple.assignNames,
 			unknown: detectUnknownArgvIndices(simple),
 			strictlyLiteral: simple.strictlyLiteral && !analysis.hasControlChars,
@@ -1391,6 +1406,7 @@ export function extractCommandUnits(
 					units.push({
 						text: redirected.text,
 						argv: redirected.argv,
+						rawWords: unknown.length ? approvalRawArgv(redirected) : undefined,
 						assignNames: redirected.assignNames,
 						unknown,
 						strictlyLiteral: false,
@@ -1637,6 +1653,7 @@ export function extractCommandUnits(
 		const unit: CommandUnit = {
 			text: seg.text,
 			argv,
+			rawWords: unknown.length ? cmdWords.map(word => word.raw) : undefined,
 			assignNames,
 			unknown,
 			strictlyLiteral: unknown.length === 0,
@@ -1814,7 +1831,9 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			}
 		}
 
-		const ghReason = githubMutationApproval(argv, unknown, false, resolution?.onGuardedProgram);
+		const ghReason = input.githubApiReads?.has(unit.text)
+			? undefined
+			: githubMutationApproval(argv, unknown, false, resolution?.onGuardedProgram, unit.rawWords);
 		const isExplicitPrMergeAllow =
 			input.baseKind === "allow" &&
 			/\bpr merge\b/u.test(input.baseAllowMatch ?? "") &&

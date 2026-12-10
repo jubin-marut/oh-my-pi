@@ -125,7 +125,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		["gh pr view 1 --json title", "allow"],
 		["gh api graphql -f query='query { viewer { login } }'", "allow"],
 		["gh api graphql -f query='{ repository(owner: \"org\", name: \"repo\") { name } }'", "allow"],
-		["gh api graphql -X POST -f query='query { viewer { login } }'", "allow"],
+		["gh api graphql -X POST -f query='query { viewer { login } }'", "prompt"],
 		["gh api graphql -f query='mutation { addComment(input: {}) { clientMutationId } }'", "prompt"],
 		["gh api graphql -f query='query { a } mutation { b }'", "prompt"],
 		["gh api graphql -F query=@query.graphql", "prompt"],
@@ -152,6 +152,129 @@ describe("v19.4.1 semantic bash approval guards", () => {
 	] as const)("classifies %s -> %s", async (command, policy) => {
 		const bash = createBashTool({ "bash.patterns": allowAll });
 		expect((await resolveApproval(bash, { command }, "yolo")).policy).toBe(policy);
+	});
+
+	describe("GitHub API read-only proofs under mutation prompt rules", () => {
+		const genericPrompts = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"].flatMap(flag =>
+			[`gh api ${flag}*`, `gh api * ${flag}*`].map(match => ({ match, approval: "prompt" })),
+		);
+		const query = "gh api graphql -f query='query { viewer { login } }' --jq '.data'";
+
+		it.each([
+			["gh api repos/example/example", "allow"],
+			['gh api "repos/example/example?ref=pilot&per_page=10" --jq .name', "allow"],
+			["gh api repos/example/example?ref=pilot --jq .name", "allow"],
+			['gh api "repos/example/example/contents/$FILE?ref=pilot" --jq .content', "allow"],
+			['gh pr view 1; gh api "repos/example/example/contents/${FILE}?ref=pilot" --jq .content; gh api "repos/example/example/commits?sha=pilot&per_page=10" --jq .', "allow"],
+			["gh api -X GET repos/example/example", "allow"],
+			["gh api repos/example/example --method GET", "allow"],
+			["gh api repos/example/example -XGET", "allow"],
+			['gh api "repos/example/example/$FILE?ref=pilot" --method=GET', "allow"],
+			[query, "allow"],
+			[`gh issue view 1; ${query}`, "allow"],
+			["gh api graphql -F 'query={ viewer { login } }'", "allow"],
+			["gh api graphql --field='query={ viewer { login } }'", "allow"],
+			["gh api --raw-field 'query={ viewer { login } }' graphql", "allow"],
+			["gh api graphql --raw-field='query={ viewer { login } }' -fquery='query Test { viewer { login } }'", "allow"],
+			["gh api graphql -f 'query=\n # subscription mutation\n query mutation { field(text: \"mutation\") { subscription } }'", "allow"],
+			["gh api graphql -f 'query=query { field(text: \"\"\"subscription\nmutation\"\"\") { ...Bits } } fragment Bits on User { login }'", "allow"],
+			["gh api repos/example/example -f x=1", "prompt"],
+			["gh api repos/example/example -F x=1", "prompt"],
+			["gh api repos/example/example --field x=1", "prompt"],
+			["gh api repos/example/example --raw-field=x=1", "prompt"],
+			["gh api repos/example/example --input file", "prompt"],
+			["gh api repos/example/example -X POST", "prompt"],
+			["gh api repos/example/example -X PATCH", "prompt"],
+			["gh api repos/example/example -X PUT", "prompt"],
+			["gh api repos/example/example -X DELETE", "prompt"],
+			["gh api repos/example/example --method post", "prompt"],
+			["gh api repos/example/example -XPOST", "prompt"],
+			["gh api repos/example/example --method=POST", "prompt"],
+			['gh api "repos/example/example/$FILE?ref=pilot" --method POST', "prompt"],
+			['gh api "repos/example/example/$FILE?ref=pilot" -f x=1', "prompt"],
+			['gh api "$ENDPOINT" --jq .name', "prompt"],
+			["gh api repos/example/example/$FILE --jq .name", "prompt"],
+			["gh pr view 1; gh api repos/example/example -f x=1", "prompt"],
+			["gh api graphql -f query='mutation { example }'", "prompt"],
+			["gh api graphql -f 'query=query Test { example } mutation Change { example }'", "prompt"],
+			["gh api graphql -f 'query=query Test { example } # comment\rmutation Change { example }'", "prompt"],
+			["gh api graphql -f 'query=subscription { example }'", "prompt"],
+			[`${query} -f 'query=mutation { example }'`, "prompt"],
+			[`${query} -f 'variables={}'`, "prompt"],
+			[`${query} -X GET`, "prompt"],
+			[`${query} --method=POST`, "prompt"],
+			[`${query} --input file`, "prompt"],
+			[`${query} --unknown`, "prompt"],
+			["gh api graphql -F query=@fixture.graphql", "prompt"],
+			["gh api graphql -F 'query={ field(text:\"{repo}\") }'", "prompt"],
+			['gh api graphql -f query="$DOCUMENT"', "prompt"],
+			["gh api graphql -f 'query=fragment Bits on User { login } query { viewer { ...Bits } }'", "prompt"],
+			[`${query}; gh api repos/example/example -f x=1`, "prompt"],
+		] as const)("%s → %s", async (command, policy) => {
+			const bash = createBashTool({ "bash.patterns": [...genericPrompts, ...allowAll] });
+			expect((await resolveApproval(bash, { command }, "yolo")).policy).toBe(policy);
+		});
+
+		it.each([
+			["gh api graphql *", "prompt", query],
+			["gh api graphql *", "deny", query],
+			["gh api * -f*", "deny", query],
+			["gh issue view *", "prompt", `gh issue view 1; ${query}`],
+			["gh api * --jq*", "prompt", query],
+			["gh api *-X GET*", "prompt", "gh api -X GET repos/example/example"],
+		] as const)("retains %s (%s) after a generic prompt", async (match, approval, command) => {
+			const bash = createBashTool({ "bash.patterns": [...genericPrompts, ...allowAll, { match, approval }] });
+			expect((await resolveApproval(bash, { command }, "yolo")).policy).toBe(approval);
+		});
+
+		it("keeps the generic prompt if the named executable is untrusted", async () => {
+			const bash = createBashTool({ "bash.patterns": genericPrompts }, { env: { PATH: "/usr/bin:/bin" } });
+			expect(await resolveApproval(bash, { command: query }, "yolo")).toMatchObject({
+				policy: "prompt",
+				reason: "Prompt required by bash pattern: gh api * -f*",
+			});
+		});
+
+		it("does not classify another trusted executable invoked under the name gh", async () => {
+			const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-gh-proof-")));
+			try {
+				const env = approvalFixtureEnv(home);
+				fs.symlinkSync("/bin/sh", path.join(home, ".nix-profile", "bin", "gh"));
+				const bash = createBashTool({ "bash.patterns": genericPrompts }, { env });
+				expect((await resolveApproval(bash, { command: query }, "yolo")).policy).toBe("prompt");
+			} finally {
+				fs.rmSync(home, { recursive: true, force: true });
+			}
+		});
+
+		it("sends the trusted fact to the PDP without overriding its prompt", async () => {
+			const existing = bashPdp.evaluateBashApprovalViaPdp;
+			const remote = spyOn(bashPdp, "evaluateBashApprovalViaPdp").mockImplementation(input =>
+				existing(input, request => {
+					expect(request.action.properties.githubApiRead).toBe("graphql-query");
+					return {
+						decision: false,
+						context: {
+							disposition: "prompt",
+							reason_codes: ["test-required-prompt"],
+							obligations: ["require_user_approval"],
+							catalog_digest: "sha256:test",
+							input_digest: "sha256:test",
+							reason: "PDP requires approval",
+						},
+					};
+				}),
+			);
+			try {
+				const bash = createBashTool({ "bash.patterns": [...genericPrompts, ...allowAll] });
+				expect(await resolveApproval(bash, { command: query }, "yolo")).toMatchObject({
+					policy: "prompt",
+					reason: "Prompt required by bash pattern: PDP requires approval",
+				});
+			} finally {
+				remote.mockRestore();
+			}
+		});
 	});
 
 	it.each([
