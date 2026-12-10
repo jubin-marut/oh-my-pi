@@ -92,6 +92,29 @@ it("keeps the approval PATH and HOME after loading an allowed environment", asyn
 	expect(output.output.trim()).toBe(`/usr/bin:/bin:${home}:loaded`);
 });
 
+it("loads the same approved direnv exports with or without Temporal", async () => {
+	const cwd = tmp();
+	await allowedEnvrc(cwd, "printf x >> runs\nexport DIRENV_MARK=loaded\n");
+	const script = `import { loadDirenvEnv } from "@oh-my-pi/pi-coding-agent/exec/direnv";
+		const dir = Bun.argv[1];
+		const first = await loadDirenvEnv(dir);
+		const second = await loadDirenvEnv(dir);
+		console.log(JSON.stringify([typeof Temporal, first?.set.DIRENV_MARK, second?.set.DIRENV_MARK]));`;
+	for (const [useTemporal, kind, runs] of [["1", "object", "x"], ["0", "undefined", "xxx"]] as const) {
+		const child = Bun.spawn([process.execPath, "-e", script, cwd], {
+			cwd: import.meta.dir,
+			env: { ...Bun.env, BUN_JSC_useTemporal: useTemporal },
+			stdout: "pipe",
+			stderr: "pipe",
+			signal: AbortSignal.timeout(3_000),
+		});
+		const [status, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+		expect(status, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual([kind, "loaded", "loaded"]);
+		expect(await text(cwd, "runs")).toBe(runs);
+	}
+}, 10_000);
+
 it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
 	"keeps the %s Bash decision for a direnv-only command in cold and warm shells",
 	async mode => {
@@ -173,6 +196,7 @@ it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
 			await daemon.dispose();
 		}
 	},
+	30_000,
 );
 
 it("keeps a dotenv candidate inconclusive without loading or trusting it", async () => {

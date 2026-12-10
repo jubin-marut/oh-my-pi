@@ -310,21 +310,27 @@ export class TestDaemon {
 
 	async dispose(): Promise<void> {
 		await Promise.all([...this.#conns].map(conn => conn.close()));
-		if (this.running) {
+		const proc = this.#proc;
+		if (proc && this.running) {
 			try {
 				const conn = await this.connect();
-				const { units } = await conn.request({ op: "list" });
-				for (const unit of units) {
-					if (unit.state === "exited" || unit.state === "failed") continue;
-					await conn.request({ op: "stop", unit: unit.id, timeoutMs: 1_000 }).catch(() => undefined);
+				// Closing rejects all in-flight requests, so a stalled daemon can't delay SIGKILL.
+				const timer = setTimeout(() => void conn.close(), 5_000);
+				try {
+					const { units } = await conn.request({ op: "list" });
+					for (const unit of units) {
+						if (unit.state === "exited" || unit.state === "failed") continue;
+						await conn.request({ op: "stop", unit: unit.id, timeoutMs: 1_000 }).catch(() => undefined);
+					}
+					await conn.request({ op: "shutdown" });
+				} finally {
+					clearTimeout(timer);
+					await conn.close();
 				}
-				await conn.request({ op: "shutdown" }).catch(() => undefined);
-				await conn.close();
+				await Promise.race([proc.exited, Bun.sleep(5_000)]);
 			} catch {
 				// Unreachable: killed below.
 			}
-			const proc = this.#proc!;
-			await Promise.race([proc.exited, Bun.sleep(5_000)]);
 			if (this.running) {
 				proc.kill("SIGKILL");
 				await proc.exited;

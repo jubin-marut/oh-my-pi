@@ -97,7 +97,7 @@ describe("bash gate for tool-command lines", () => {
 
 	it.skipIf(process.platform === "win32")("reports an unmounted, missing executable to the model", async () => {
 		using cwd = TempDir.createSync("@pi-unmounted-command-");
-		const session = mountedBashSession({}, cwd.path());
+		const session = mountedBashSession({ "bash.direnv": "off" }, cwd.path());
 		// Use a fixed POSIX PATH and a shell without a startup snapshot so absence is provable on a cold call.
 		vi.spyOn(session.settings, "getShellConfig").mockReturnValue({
 			shell: "/bin/sh",
