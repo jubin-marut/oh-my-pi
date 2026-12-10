@@ -1650,7 +1650,7 @@ function hasUnboundShellCode(invocation: ApprovalSimpleCommand, start: number): 
  * Policy reasons about operands; this independent pass binds actual launch
  * sites, even when the PDP never ran a local semantic callback.
  */
-function bindApprovalInvocations(
+export function bindApprovalInvocations(
 	analysis: BashApprovalAnalysis,
 	programs: Map<string, string>,
 	env: Record<string, string>,

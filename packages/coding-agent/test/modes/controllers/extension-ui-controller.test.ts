@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
@@ -32,7 +33,7 @@ import {
 } from "../../../src/tools/approval";
 import type { ToolSession } from "../../../src/tools";
 import { AskTool } from "../../../src/tools/ask";
-import { BashTool } from "../../../src/tools/bash";
+import { BashTool, bindApprovalInvocations } from "../../../src/tools/bash";
 import * as executableTrust from "../../../src/tools/bash-executable-trust";
 import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../../src/tools/settings";
 import { expandKeyLabel } from "../../../src/ui/keys/hints";
@@ -1139,26 +1140,31 @@ describe("ExtensionUiController tool approval", () => {
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
 		cfgToolsApprovalTimeoutRouteToInbox.override(h.ctx.settings, true);
 		const settings = Settings.isolated();
+		const env = { PATH: "/usr/bin:/bin" };
 		spyOn(settings, "getShellConfig").mockReturnValue({
 			shell: "/bin/bash",
 			args: ["-c"],
-			env: { PATH: "/usr/bin:/bin" },
+			env,
 			prefix: undefined,
 		});
 		const bash = new BashTool({ settings } as ToolSession);
-		// Force both lookups to succeed. After the delegated child and the plain env both
-		// bind, the binder's final wrapper-conflict check is the only possible failure (-1).
-		const lookup = scope === "the whole command"
-			? spyOn(executableTrust, "resolveTrustedApprovalExecutable").mockImplementation(name =>
-					name === "env" ? "/usr/bin/env" : name === "/usr/bin/true" ? name : undefined,
-				)
-			: undefined;
+		spyOn(executableTrust, "resolveTrustedApprovalExecutable").mockImplementation(name =>
+			name === "env" ? "/usr/bin/env" : name === "/usr/bin/true" ? name : undefined,
+		);
+		const unbound = bindApprovalInvocations(
+			analyzeBashApproval(command, "bash"),
+			new Map(),
+			env,
+			process.cwd(),
+			new Set(),
+			() => true,
+			env,
+		);
+		expect(unbound).toBe(scope === "the whole command" ? -1 : 1);
 		const args = { command };
 		const { policy, reason } = await resolveApproval(bash, args, "yolo");
 		expect(policy).toBe("prompt");
 		expect(reason).toBe("The shell could not bind every invocation to a trusted executable");
-		// Earlier semantic checks can look up env too; the binder runs last.
-		if (lookup) expect(lookup.mock.calls.slice(-2).map(([name]) => name)).toEqual(["/usr/bin/true", "env"]);
 		try {
 			const pending = requestApproval(
 				{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
