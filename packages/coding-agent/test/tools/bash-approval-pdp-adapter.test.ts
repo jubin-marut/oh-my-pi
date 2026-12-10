@@ -1,9 +1,11 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
+import { logger } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "../../src/extensibility/extensions/wrapper";
@@ -89,6 +91,87 @@ describe("bash-approval-pdp-adapter (AuthZEN 1.0 seam)", () => {
 	});
 });
 
+async function withTempHome(run: (home: string) => Promise<void>): Promise<void> {
+	const home = await fs.mkdtemp("/tmp/omp-pdp-");
+	const homedir = spyOn(os, "homedir").mockReturnValue(home);
+	try {
+		await run(home);
+	} finally {
+		homedir.mockRestore();
+		await fs.rm(home, { recursive: true, force: true });
+	}
+}
+
+it("keeps local guard evaluation for an unselected role", async () => {
+	await withTempHome(async home => {
+		const local = process.env.OMP_USE_LOCAL_PDP;
+		const durable = process.env.OMP_USE_DURABLE_PDP;
+		delete process.env.OMP_USE_LOCAL_PDP;
+		delete process.env.OMP_USE_DURABLE_PDP;
+		const info = spyOn(logger, "info").mockImplementation(() => {});
+		try {
+			expect(await evaluateBashApprovalViaPdp(makeInput({ cwd: home }))).toEqual({ kind: "none" });
+			expect(info).toHaveBeenCalledWith("Bash approval decision", expect.objectContaining({
+				pdpSelected: false,
+				cedarDisposition: undefined,
+				reasonCodes: ["no_semantic_override"],
+				fuzzyConsulted: false,
+				finalKind: "none",
+			}));
+		} finally {
+			info.mockRestore();
+			if (local !== undefined) process.env.OMP_USE_LOCAL_PDP = local;
+			if (durable !== undefined) process.env.OMP_USE_DURABLE_PDP = durable;
+		}
+	});
+});
+
+async function writeSlowPdp(home: string, responseDelay: number): Promise<string> {
+	const binPath = path.join(home, "fixture-pdp.mjs");
+	await fs.writeFile(binPath, `#!${process.execPath}
+import { renameSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+
+const socketPath = process.argv[process.argv.indexOf("--socket") + 1];
+if (!socketPath.startsWith(${JSON.stringify(home + "/")})) throw new Error("Fixture socket escaped its temporary home");
+let requests = 0;
+const server = createServer(socket => {
+	let line = "";
+	socket.setEncoding("utf8");
+	socket.on("data", chunk => {
+		line += chunk;
+		if (!line.endsWith("\\n")) return;
+		requests++;
+		const req = JSON.parse(line);
+		setTimeout(() => {
+			if (socket.destroyed) return;
+			socket.end(JSON.stringify({
+				decision: true,
+				context: {
+					disposition: "allow", reason_codes: ["fixture"], obligations: [],
+					catalog_digest: "${digest}", input_digest: "${digest}",
+					request_id: req.context.request_id,
+					pdp_socket_protocol: 1, pdp_generation: "${"a".repeat(32)}", pdp_revision: 1,
+				},
+			}) + "\\n");
+		}, ${responseDelay});
+	});
+});
+// Real time is necessary here: the separate process must bind after the client deadline.
+await Bun.sleep(150);
+process.umask(0o177);
+server.listen(socketPath, () => {
+	setTimeout(() => server.close(), 250);
+});
+server.on("close", () => {
+	const marker = ${JSON.stringify(path.join(home, "finished"))};
+	writeFileSync(marker + ".tmp", String(requests));
+	renameSync(marker + ".tmp", marker);
+});
+`, { mode: 0o700 });
+	return binPath;
+}
+
 type SocketReply = (request: AuthzenRequest, socket: Socket) => void;
 
 async function listen(socketPath: string, reply: SocketReply): Promise<() => Promise<void>> {
@@ -141,6 +224,99 @@ describe.skipIf(process.platform === "win32")("durable PDP socket", () => {
 			await fs.rm(directory, { recursive: true, force: true });
 		}
 	}
+
+	it.each([
+		{ scenario: "returns the first answer after startup", timeoutMs: undefined, responseDelay: 0, kind: "allow", requests: "1" },
+		{ scenario: "does not query after startup times out", timeoutMs: 75, responseDelay: 0, kind: "prompt", requests: "0" },
+		{ scenario: "prompts when the cold query itself times out", timeoutMs: undefined, responseDelay: 180, kind: "prompt", requests: "1" },
+	])("$scenario", async ({ timeoutMs, responseDelay, kind, requests }) => {
+		await withTempHome(async home => {
+			const serverDir = path.join(home, ".local/state/durable/pdp");
+			const binPath = await writeSlowPdp(home, responseDelay);
+			const evaluator = createDurablePdpEvaluator({ binPath, cedarDir: home, timeoutMs });
+			const result = await evaluateBashApprovalViaPdp(makeInput(), evaluator);
+			expect(result).toEqual(kind === "allow" ? { kind: "allow" } : unavailable);
+			const info = await fs.lstat(serverDir);
+			expect(info.mode & 0o7777).toBe(0o700);
+			expect(info.uid).toBe(process.getuid?.() ?? -1);
+			const marker = path.join(home, "finished");
+			const finished = Bun.file(marker);
+			const deadline = performance.now() + 1_500;
+			while (!(await finished.exists()) && performance.now() < deadline) await Bun.sleep(15);
+			expect(await fs.readFile(marker, "utf8")).toBe(requests);
+		});
+	});
+
+	it("prompts with a specific error and leaves an existing 0755 socket directory untouched", async () => {
+		await withTempHome(async home => {
+			const directory = path.join(home, ".local/state/durable/pdp");
+			await fs.mkdir(directory, { mode: 0o755, recursive: true });
+			await fs.chmod(directory, 0o755);
+			const original = await fs.lstat(directory);
+			const socketPath = path.join(directory, "pdp.sock");
+			const stop = await listen(socketPath, (request, socket) => respond(socket, request));
+			const warn = spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				const evaluator = createDurablePdpEvaluator({ binPath: process.execPath, cedarDir: home, socketPath });
+				expect(await evaluateBashApprovalViaPdp(makeInput(), evaluator)).toEqual({
+					kind: "prompt", reason: "PDP socket dir not private: 0755",
+				});
+				expect(warn).toHaveBeenCalledWith("PDP socket dir not private: 0755");
+				const current = await fs.lstat(directory);
+				expect(current.mode & 0o7777).toBe(0o755);
+				expect(current.ino).toBe(original.ino);
+			} finally {
+				warn.mockRestore();
+				await stop();
+			}
+		});
+	});
+
+	it("logs the redacted decision path and never consults fuzzy on a Cedar deny", async () => {
+		await withSocket(async (directory, socketPath) => {
+			const evaluator = createDurablePdpEvaluator({ binPath: process.execPath, cedarDir: directory, socketPath });
+			const command = "printf 'private-approval-input'";
+			const stop = await listen(socketPath, (request, socket) => {
+				const deny = request.action.properties.baseKind === "deny";
+				respond(socket, request, deny ? "deny" : "prompt", {
+					reason_codes: ["no_matching_allow", command],
+					reason: `Cedar detail: ${command}`,
+				});
+			});
+			const info = spyOn(logger, "info").mockImplementation(() => {});
+			let consultations = 0;
+			const fuzzy = () => {
+				consultations++;
+				return { verdict: "prompt" as const, confidence: 1, reason: command, bubbleToInbox: false };
+			};
+			try {
+				for (const baseKind of ["unmatched", "deny"] as const) {
+					const result = await evaluateBashApprovalViaPdp(makeInput({ command, baseKind }), evaluator, fuzzy);
+					expect(result.kind).toBe(baseKind === "deny" ? "deny" : "prompt");
+				}
+				expect(consultations).toBe(1);
+				expect(info).toHaveBeenCalledTimes(2);
+				for (const [i, [message, fields]] of info.mock.calls.entries()) {
+					const deny = i === 1;
+					expect(message).toBe("Bash approval decision");
+					expect(fields).toMatchObject({
+						requestIdHash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/u),
+						pdpSelected: true,
+						cedarDisposition: deny ? "deny" : "prompt",
+						reasonCodes: ["no_matching_allow", "[redacted]"],
+						fuzzyConsulted: !deny,
+						fuzzyVerdict: deny ? undefined : "prompt",
+						finalKind: deny ? "deny" : "prompt",
+						elapsedMs: expect.any(Number),
+					});
+				}
+				expect(JSON.stringify(info.mock.calls)).not.toContain("private-approval-input");
+			} finally {
+				info.mockRestore();
+				await stop();
+			}
+		});
+	});
 
 	it("prompts when missing or restarting, never reuses a previous allow, then accepts a live deny", async () => {
 		await withSocket(async (directory, socketPath) => {

@@ -3,6 +3,8 @@ import * as fs from "node:fs/promises";
 import { createConnection } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { isEnoent, isFsError, logger } from "@oh-my-pi/pi-utils";
 import { getLaunchEnvValue } from "@oh-my-pi/pi-utils/env";
 import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
 import { isExactPinnedGithubMerge, MUTATION_REASON } from "./bash-approval-github-guard";
@@ -194,13 +196,33 @@ export async function evaluateBashApprovalViaPdp(
 	evaluator?: BashApprovalPdpEvaluator,
 	fuzzyClassifier?: FuzzyBashClassifier,
 ): Promise<SemanticBashGuardResult> {
+	const started = performance.now();
 	const request = buildBashAuthzenRequest(input);
 	const evaluate = evaluator ?? await resolveDefaultBashPdpEvaluator(input.cwd);
 	const response = await evaluate(request, input);
 	const { disposition, reason_codes, reason } = response.context;
+	const pdpSelected = evaluate !== localSemanticBashPdpEvaluator;
+	const requestId = "request_id" in response.context && typeof response.context.request_id === "string"
+		? response.context.request_id
+		: crypto.randomUUID();
+	let fuzzyVerdict: FuzzyClassificationResult["verdict"] | undefined;
+	const finish = (result: SemanticBashGuardResult): SemanticBashGuardResult => {
+		logger.info("Bash approval decision", {
+			requestIdHash: canonicalDigest(requestId),
+			pdpSelected,
+			cedarDisposition: pdpSelected ? disposition : undefined,
+			// Cedar supplies policy IDs or fixed codes. Suppress free-form data at the logging boundary.
+			reasonCodes: reason_codes.map(code => (/^[a-zA-Z0-9][a-zA-Z0-9_:-]{0,95}$/u.test(code) ? code : "[redacted]")),
+			fuzzyConsulted: fuzzyVerdict !== undefined,
+			fuzzyVerdict,
+			finalKind: result.kind,
+			elapsedMs: performance.now() - started,
+		});
+		return result;
+	};
 
 	if (disposition === "deny") {
-		return { kind: "deny", reason: reason ?? "Denied by PDP policy" };
+		return finish({ kind: "deny", reason: reason ?? "Denied by PDP policy" });
 	}
 	// Only the exact, trusted Inbox merge may supersede the PR mutation floor.
 	// Keep other PDP prompts (including an unavailable PDP) and narrower operator rules.
@@ -221,9 +243,9 @@ export async function evaluateBashApprovalViaPdp(
 			isExactPinnedGithubMerge(input.analysis) &&
 			resolveTrustedApprovalExecutable("gh", input.searchPath, input.cwd)
 		) {
-			return { kind: "allow" };
+			return finish({ kind: "allow" });
 		}
-		return { kind: "prompt", reason: "Inbox pull request mutations require approval" };
+		return finish({ kind: "prompt", reason: "Inbox pull request mutations require approval" });
 	}
 	if (disposition === "prompt") {
 		if (
@@ -234,21 +256,22 @@ export async function evaluateBashApprovalViaPdp(
 			const role =
 				request.subject.type === "durable_role" ? request.subject.id : input.cwd ? path.basename(input.cwd) : "omp";
 			const fuzzy = fuzzyClassifier({ command: input.command, cwd: input.cwd, role, cedarReason: reason });
+			fuzzyVerdict = fuzzy.verdict;
 			if (fuzzy.verdict === "allow") {
-				return { kind: "allow" };
+				return finish({ kind: "allow" });
 			}
-			return { kind: "prompt", reason: `${reason ?? "Approval required"} (MAI-Pro: ${fuzzy.reason})` };
+			return finish({ kind: "prompt", reason: `${reason ?? "Approval required"} (MAI-Pro: ${fuzzy.reason})` });
 		}
-		return { kind: "prompt", reason: reason ?? "Approval required by PDP policy" };
+		return finish({ kind: "prompt", reason: reason ?? "Approval required by PDP policy" });
 	}
 	if (response.decision && disposition === "allow") {
-		return { kind: "allow" };
+		return finish({ kind: "allow" });
 	}
 	if (disposition === "unknown" && reason_codes.includes("no_semantic_override")) {
-		return { kind: "none" };
+		return finish({ kind: "none" });
 	}
 	// Fail-closed on unexpected UNKNOWN / non-allow responses from an external PDP.
-	return { kind: "prompt", reason: reason ?? "PDP returned unknown disposition" };
+	return finish({ kind: "prompt", reason: reason ?? "PDP returned unknown disposition" });
 }
 
 export interface DurablePdpClientOptions {
@@ -260,6 +283,8 @@ export interface DurablePdpClientOptions {
 }
 
 const SERVER_TIMEOUT_MS = 75;
+const SERVER_STARTUP_TIMEOUT_MS = 1_500;
+const SOCKET_READY_POLL_MS = 15;
 const START_RETRY_MS = 5_000;
 const SOCKET_PROTOCOL = 1;
 const RESPONSE_LIMIT = 65_536;
@@ -318,17 +343,18 @@ function parsePdpResponse(line: Buffer, requestId: string): SocketResponse | und
 	return undefined;
 }
 
-function startPdpServer(socketPath: string, binPath: string, cedarArgs: string[]): void {
+function startPdpServer(socketPath: string, binPath: string, cedarArgs: string[]): boolean {
 	const now = performance.now();
-	if (now - (serverStartAttempts.get(socketPath) ?? -Infinity) < START_RETRY_MS) return;
-	serverStartAttempts.set(socketPath, now);
+	if (now - (serverStartAttempts.get(socketPath) ?? -Infinity) < START_RETRY_MS) return true;
 	try {
 		Bun.spawn([binPath, "serve", "--socket", socketPath, ...cedarArgs], {
 			detached: true,
 			stdio: ["ignore", "ignore", "ignore"],
 		}).unref();
+		serverStartAttempts.set(socketPath, now);
+		return true;
 	} catch {
-		// Missing or older servers leave this call at the approval prompt.
+		return false;
 	}
 }
 
@@ -336,24 +362,29 @@ function queryPdpSocket(
 	socketPath: string,
 	payload: string,
 	signal: AbortSignal,
-	start: () => void,
-): Promise<Buffer | undefined> {
-	const { promise, resolve } = Promise.withResolvers<Buffer | undefined>();
+	onConnected: () => boolean,
+): Promise<Buffer | "not-listening" | undefined> {
+	const { promise, resolve } = Promise.withResolvers<Buffer | "not-listening" | undefined>();
 	const socket = createConnection(socketPath);
 	const chunks: Buffer[] = [];
+	let connected = false;
 	let bytes = 0;
-	const finish = (line?: Buffer) => {
+	const finish = (line?: Buffer | "not-listening") => {
 		signal.removeEventListener("abort", abort);
 		socket.destroy();
 		resolve(line);
 	};
 	const abort = () => finish();
 	signal.addEventListener("abort", abort, { once: true });
-	socket.once("connect", () => socket.write(payload));
+	socket.once("connect", () => {
+		connected = true;
+		if (onConnected()) socket.write(payload);
+		else finish();
+	});
 	socket.once("close", abort);
 	socket.once("error", (error: NodeJS.ErrnoException) => {
-		if (!signal.aborted && (error.code === "ECONNREFUSED" || error.code === "ENOENT")) start();
-		finish();
+		// Retry only the connection handshake, never a command that may have gone to the PDP.
+		finish(!connected && (error.code === "ECONNREFUSED" || error.code === "ENOENT") ? "not-listening" : undefined);
 	});
 	socket.on("data", (chunk: Buffer) => {
 		bytes += chunk.length;
@@ -372,7 +403,7 @@ function queryPdpSocket(
 	return promise;
 }
 
-/** One deadline for the entire command. An unavailable server can warm up for a future call. */
+/** A cold start can use extra time; every command still has one shared query budget. */
 export function createDurablePdpEvaluator(options: DurablePdpClientOptions): BashApprovalPdpEvaluator {
 	const binPath = options.binPath;
 	const cedarDir = path.resolve(options.cedarDir);
@@ -383,32 +414,13 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 	const socketPath = options.socketPath ?? path.join(os.homedir(), ".local/state/durable/pdp", `${key.slice(7, 23)}.sock`);
 	const socketDir = path.dirname(socketPath);
 	const timeout = options.timeoutMs ?? SERVER_TIMEOUT_MS;
-	const start = () => startPdpServer(socketPath, binPath, cedarArgs);
+	const startupTimeout = options.timeoutMs ?? SERVER_STARTUP_TIMEOUT_MS;
 
-	const evaluateRequest = async (request: AuthzenRequest, signal: AbortSignal): Promise<SocketResponse | undefined> => {
-		if (!process.getuid || (process.platform !== "darwin" && process.platform !== "linux")) return undefined;
-		const uid = process.getuid();
-		try {
-			const parent = await fs.lstat(socketDir);
-			if (signal.aborted) return undefined;
-			if (!parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077) !== 0) return undefined;
-			const socket = await fs.lstat(socketPath);
-			if (!socket.isSocket() || socket.uid !== uid || (socket.mode & 0o777) !== 0o600 || signal.aborted) {
-				return undefined;
-			}
-			const requestId = crypto.randomUUID();
-			const payload = JSON.stringify({ ...request, context: { ...request.context, request_id: requestId } }) + "\n";
-			const line = await queryPdpSocket(socketPath, payload, signal, start);
-			if (!line || signal.aborted) return undefined;
-			const response = parsePdpResponse(line, requestId);
-			if (response) serverStartAttempts.delete(socketPath);
-			return response;
-		} catch (error) {
-			if (!signal.aborted && (error as NodeJS.ErrnoException).code === "ENOENT") start();
-			return undefined;
-		}
-	};
-	const evaluateUnits = async (request: AuthzenRequest, runtime: SemanticBashGuardInput, signal: AbortSignal) => {
+	const evaluateUnits = async (
+		request: AuthzenRequest,
+		runtime: SemanticBashGuardInput,
+		evaluateRequest: (request: AuthzenRequest) => Promise<SocketResponse | undefined>,
+	) => {
 		const { units } = extractCommandUnits(
 			runtime.command,
 			runtime.analysis,
@@ -423,11 +435,11 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 				? "unproven_pipeline"
 				: request.action.properties.baseKind;
 		if (units.length <= 1) {
-			if (baseKind === request.action.properties.baseKind) return evaluateRequest(request, signal);
+			if (baseKind === request.action.properties.baseKind) return evaluateRequest(request);
 			return evaluateRequest({
 				...request,
 				action: { ...request.action, properties: { ...request.action.properties, baseKind } },
-			}, signal);
+			});
 		}
 		let strictest: SocketResponse | undefined;
 		const rank = (response: SocketResponse): number =>
@@ -445,7 +457,7 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 						argv: unit.unknown.length === 0 ? unit.argv : undefined,
 					},
 				},
-			}, signal);
+			});
 			if (!response) return undefined;
 			if (
 				strictest &&
@@ -461,17 +473,89 @@ export function createDurablePdpEvaluator(options: DurablePdpClientOptions): Bas
 		return strictest;
 	};
 	return async (request, runtime) => {
-		const deadline = performance.now() + timeout;
+		const started = performance.now();
+		let deadline = started + timeout;
+		let timer: Timer | undefined;
 		const controller = new AbortController();
+		const { signal } = controller;
 		const expired = Promise.withResolvers<undefined>();
-		const timer = setTimeout(() => {
-			controller.abort();
-			expired.resolve(undefined);
-		}, timeout);
+		const scheduleDeadline = (next: number) => {
+			clearTimeout(timer);
+			deadline = next;
+			timer = setTimeout(() => {
+				controller.abort();
+				expired.resolve(undefined);
+			}, Math.ceil(deadline - performance.now()));
+		};
+		const active = () => !signal.aborted && performance.now() < deadline;
+		let coldStart = false;
+		let queried = false;
+		const onConnected = () => {
+			if (!active()) return false;
+			if (coldStart && !queried) scheduleDeadline(Math.min(deadline, performance.now() + timeout));
+			queried = true;
+			return true;
+		};
+		const evaluate = async (): Promise<AuthzenResponse | undefined> => {
+			let parent = await fs.lstat(socketDir).catch(error => {
+				if (!isEnoent(error)) throw error;
+				return undefined;
+			});
+			if (!active()) return undefined;
+			if (!parent) {
+				// Recursive mkdir applies the mode at creation and never changes an existing directory.
+				await fs.mkdir(socketDir, { recursive: true, mode: 0o700 });
+				parent = await fs.lstat(socketDir);
+			}
+			if (!active()) return undefined;
+			const mode = parent.mode & 0o7777;
+			if (!parent.isDirectory() || parent.uid !== uid || mode !== 0o700) {
+				const detail = !parent.isDirectory() ? " (not a directory)" : parent.uid !== uid ? " (wrong owner)" : "";
+				const reason = `PDP socket dir not private: ${mode.toString(8).padStart(4, "0")}${detail}`;
+				logger.warn(reason);
+				return pdpFailure(JSON.stringify(request), "pdp_socket_dir_not_private", reason);
+			}
+			return evaluateUnits(request, runtime, async unit => {
+				const requestId = crypto.randomUUID();
+				const payload = JSON.stringify({ ...unit, context: { ...unit.context, request_id: requestId } }) + "\n";
+				while (active()) {
+					const socket = await fs.lstat(socketPath).catch(error => {
+						if (!isEnoent(error)) throw error;
+						return undefined;
+					});
+					if (!active()) return undefined;
+					if (socket) {
+						if (!socket.isSocket() || socket.uid !== uid || (socket.mode & 0o777) !== 0o600) return undefined;
+						// The server warms Cedar before listening; connecting is its readiness handshake.
+						const line = await queryPdpSocket(socketPath, payload, signal, onConnected);
+						if (line !== "not-listening") {
+							const response = line && active() ? parsePdpResponse(line, requestId) : undefined;
+							if (response) serverStartAttempts.delete(socketPath);
+							return response;
+						}
+					}
+					if (queried || !active()) return undefined;
+					if (!coldStart) {
+						if (!startPdpServer(socketPath, binPath, cedarArgs)) return undefined;
+						coldStart = true;
+						scheduleDeadline(started + startupTimeout);
+					}
+					await sleep(SOCKET_READY_POLL_MS, undefined, { signal });
+				}
+				return undefined;
+			});
+		};
+		const uid = process.getuid?.();
+		const unavailable = () =>
+			pdpFailure(JSON.stringify(request), "pdp_unavailable", "Cedar PDP unavailable or timed out; approval required");
+		if (uid === undefined || (process.platform !== "darwin" && process.platform !== "linux")) return unavailable();
+		scheduleDeadline(deadline);
 		try {
-			const response = await Promise.race([evaluateUnits(request, runtime, controller.signal), expired.promise]);
-			if (response && performance.now() < deadline) return response;
-			return pdpFailure(JSON.stringify(request), "pdp_unavailable", "Cedar PDP unavailable or timed out; approval required");
+			const response = await Promise.race([evaluate(), expired.promise]);
+			return response && active() ? response : unavailable();
+		} catch (error) {
+			if (signal.aborted || isFsError(error)) return unavailable();
+			throw error;
 		} finally {
 			clearTimeout(timer);
 		}
