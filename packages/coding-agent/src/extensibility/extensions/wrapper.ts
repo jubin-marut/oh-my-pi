@@ -630,6 +630,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						reason,
 						intent: context?.toolCall?.intent,
 						sanitizeText: secrets?.sanitizeText ?? this.runner.approvalTextSanitizer,
+						...(privateApproval ? { privatePolicyArgs: resolvedArgs } : {}),
 						appendix: safetyAppendix,
 						sessionSubject: offerGrants ? sessionScope?.subject : undefined,
 						grants: offerGrants && cacheTargets,
@@ -671,7 +672,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						toolName,
 						cwd: this.runner.cwd ?? process.cwd(),
 						question: clean(formatApprovalPrompt(this.tool, observableArgs, reason)),
-						recoveryText: approvalTimeoutInboxSteer(err.reason),
+						recoveryText: approvalTimeoutInboxSteer(err.reason, err.recoveryInvocations),
 						...(intent ? { intent: clean(intent) } : {}),
 						...(typeof command === "string" && clean(command) === command ? { command } : {}),
 					});

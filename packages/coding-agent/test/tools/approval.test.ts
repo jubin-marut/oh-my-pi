@@ -1388,7 +1388,7 @@ describe("approval explanations", () => {
 		const prompt = formatApprovalPrompt(bash, args, reason);
 		expect(prompt).toContain("The rule flagged a Git push, which can change remote branches or tags; undoing it may require another push.");
 		expect(prompt).toContain(`Reason: ${reason}`);
-		expect(prompt).toContain(`Command: ${args.command}`);
+		expect(prompt).toContain(`Raw command:\n${args.command}`);
 	});
 
 	it.each([
@@ -1401,6 +1401,62 @@ describe("approval explanations", () => {
 		const withSummary = await resolveApproval(bash, { command, approval_summary: "Read only; no changes; nothing to undo." }, mode);
 		expect(without.policy).toBe(policy);
 		expect(withSummary).toEqual(without);
+	});
+
+	it("shows separate invocations and the binding failure for an unquoted semicolon tail", async () => {
+		const bash = createBashTool(patterns(["*", "allow"]));
+		const args = { command: "command true --set-metadata key=a;b;c" };
+		const decision = await resolveApproval(bash, args, "yolo");
+		expect(decision).toMatchObject({
+			policy: "prompt",
+			reason: "The shell could not bind every invocation to a trusted executable",
+		});
+		const { ui, prompts } = recordingUi();
+		await requestApproval(ui, bash, args, { reason: decision.reason });
+		expect(prompts[0]!.compact.split("\n").slice(-4)).toEqual([
+			"Parsed invocations:",
+			"  1. 'command' 'true' '--set-metadata' 'key=a'",
+			"  2. → unbound: 'b'",
+			"  3. 'c'",
+		]);
+		expect(prompts[0]!.full).toEndWith(`Raw command:\n${args.command}`);
+		expect(await resolveApproval(bash, args, "yolo")).toEqual(decision);
+
+		const quoted = { command: "command true --set-metadata 'key=a;b;c'" };
+		const quotedDecision = await resolveApproval(bash, quoted, "always-ask");
+		await requestApproval(ui, bash, quoted, { reason: quotedDecision.reason });
+		expect(prompts[1]!.compact.split("\n").slice(-2)).toEqual([
+			"Parsed invocations:",
+			"  1. 'command' 'true' '--set-metadata' 'key=a;b;c'",
+		]);
+		expect(await resolveApproval(bash, quoted, "always-ask")).toEqual(quotedDecision);
+	});
+
+	it("bounds a multiline preview without dropping a late unbound invocation", async () => {
+		const bash = createBashTool();
+		const args = { command: [`command true 'line one\nline two ${"x".repeat(500)}'`, ...Array(9).fill("true"), "b"].join("\n") };
+		const decision = await resolveApproval(bash, args, "yolo");
+		const { ui, prompts } = recordingUi();
+		await requestApproval(ui, bash, args, { reason: decision.reason });
+		const preview = prompts[0]!.compact.split("Parsed invocations:\n")[1]!.split("\n");
+		expect(preview).toHaveLength(6);
+		expect(preview[0]).toContain("'line one\\nline two ");
+		expect(preview[0]!.length).toBeLessThan(270);
+		expect(preview[4]).toBe("  11. → unbound: 'b'");
+		expect(preview[5]).toContain("6 other invocations");
+		expect(prompts[0]!.full).toEndWith(`Raw command:\n${args.command}`);
+	});
+
+	it("does not copy resolved private argument values into either approval view", async () => {
+		const bash = createBashTool();
+		const hidden = { command: "command true secret-value;b;c" };
+		const observable = { command: "command true [redacted];b;c" };
+		const { reason } = await resolveApproval(bash, hidden, "yolo");
+		const { ui, prompts } = recordingUi();
+		await requestApproval(ui, bash, observable, { reason, privatePolicyArgs: hidden });
+		expect(prompts[0]!.compact).toContain("2. → unbound: 1 word");
+		expect(prompts[0]!.full).toContain(observable.command);
+		expect(prompts[0]!.full).not.toContain("secret-value");
 	});
 
 	it("preserves paragraphs without inserting hard wraps in prompt strings", async () => {

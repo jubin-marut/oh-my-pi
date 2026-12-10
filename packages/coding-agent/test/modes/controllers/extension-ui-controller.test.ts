@@ -28,9 +28,11 @@ import {
 	APPROVAL_TIMEOUT_STOP_STEER,
 	ToolApprovalTimeoutError,
 	requestApproval,
+	resolveApproval,
 } from "../../../src/tools/approval";
 import type { ToolSession } from "../../../src/tools";
 import { AskTool } from "../../../src/tools/ask";
+import { BashTool } from "../../../src/tools/bash";
 import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../../src/tools/settings";
 import { expandKeyLabel } from "../../../src/ui/keys/hints";
 import { initTheme } from "../../../src/ui/theme/service";
@@ -1116,6 +1118,41 @@ describe("ExtensionUiController tool approval", () => {
 		expect(steer.mock.calls[0]![0]).not.toContain(secret);
 		expect(steer.mock.calls[0]![0]).not.toContain(prompt.full);
 		expect(steer.mock.calls[0]![0]).not.toContain("rm -rf build");
+	});
+
+	it("routes parsed Bash structure and the unbound row without copying invocation values", async () => {
+		const h = makeHarness(100);
+		const calls: string[] = [];
+		h.ctx.session.steer = async text => {
+			calls.push(text);
+		};
+		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
+		cfgToolsApprovalTimeoutRouteToInbox.override(h.ctx.settings, true);
+		const settings = Settings.isolated();
+		spyOn(settings, "getShellConfig").mockReturnValue({ shell: "/bin/bash", args: ["-c"], env: {}, prefix: undefined });
+		const bash = new BashTool({ settings } as ToolSession);
+		const secret = "SECRET_APPROVAL_ARGS_BASH_9583";
+		const args = { command: `command true ${secret};b;c` };
+		const { reason } = await resolveApproval(bash, args, "yolo");
+		try {
+			const pending = requestApproval(
+				{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
+				bash,
+				args,
+				{ reason },
+			);
+			expect(h.screen()).toContain("2. → unbound: 'b'");
+			h.press("ctrl+o");
+			expect(h.screen()).toContain("Raw command:");
+			await expect(pending).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
+			await flushMicrotasks();
+			expect(calls).toHaveLength(1);
+			expect(calls[0]).toContain("1. 3 words\n  2. → unbound: 1 word\n  3. 1 word");
+			expect(calls[0]).not.toContain(secret);
+			expect(calls[0]).not.toContain(args.command);
+		} finally {
+			h.term.dispose();
+		}
 	});
 
 	it("emits at most one timeout recovery steer per episode; agent steers do not reset it, genuine human input does", async () => {
