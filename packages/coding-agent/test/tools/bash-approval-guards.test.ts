@@ -182,6 +182,52 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
+	const pathArgumentSetup =
+		"C=/tmp/work; git -C $C status --porcelain=v1 | head -n 3; " +
+		"yq -i '.enabled = true' $C/chart/values.yaml; git -C $C diff --stat; mkdir -p $C/logs";
+	const curlWithHeaderFile =
+		'H=$(mktemp); curl -sS -D "$H" -o /dev/null -X POST http://127.0.0.1:12345/rpc';
+	const postgresSetup =
+		'set -e\npgdir=$(mktemp -d)\ninitdb -D "$pgdir/db"\npg_ctl -D "$pgdir/db" start';
+
+	it.each([
+		["literal assignment with a variable argument", "X=1; echo $X", "exec"],
+		["quoted path argument", 'D=/tmp/x; ls "$D"', "exec"],
+		["paths used only as arguments", pathArgumentSetup, false],
+		["path used as a command name", `${pathArgumentSetup}; $C/run.sh`, true],
+		["quoted command name", 'X=/bin/ls; "$X"', true],
+		["substitution assigned to a header filename", curlWithHeaderFile, "exec"],
+		["function added to the curl script", `${curlWithHeaderFile}\nrequest() { curl "$@"; }`, true],
+		["substitution assigned to a database directory", postgresSetup, false],
+		["exit trap added to the database script", `${postgresSetup}\ntrap 'pg_ctl -D "$pgdir/db" stop' EXIT`, true],
+		["persistent PATH assignment", "PATH=/tmp:$PATH; git status", true],
+		["exported PATH assignment", 'export PATH="/tmp:$PATH"; git status', true],
+		["exported HOME assignment", "export HOME=/tmp", true],
+		["declared HOME assignment", "declare HOME=/tmp", true],
+		["loop writes PATH", "for PATH in /tmp; do :; done", true],
+		["sourced file", "source x", true],
+	] as const)("distinguishes resolution changes from data operands: %s", async (_case, command, needsFloor) => {
+		const floor = "Changing shell command resolution or sourcing another script requires approval";
+		for (const dialect of ["bash", "zsh"] as const) {
+			const native = analyzeBashApproval(command, dialect);
+			expect(native.valid).toBe(true);
+			expect(native.resolutionStateChange).toBe(needsFloor === true);
+			const bash = createBashTool(
+				{ "bash.patterns": [] },
+				{ shell: `/bin/${dialect}`, env: { PATH: "/usr/bin:/bin" } },
+			);
+			const decision = await bash.approval({ command });
+			if (needsFloor === true) {
+				expect(decision).toMatchObject({ policy: "prompt", reason: floor });
+			} else if (needsFloor === "exec") {
+				expect(decision).toBe("exec");
+			} else {
+				// Other policies (such as binding yq) may still require approval.
+				expect(typeof decision === "string" ? undefined : decision.reason).not.toBe(floor);
+			}
+		}
+	});
+
 	it("prompts when a literal pattern names an executable absent from the trusted view", async () => {
 		const bash = createBashTool({
 			"bash.patterns": [{ match: "omp-nonexistent-test-program get", approval: "allow" }],
