@@ -17,7 +17,7 @@
 - Bash commands require approval before piping into a stage that cannot be proven safe; trusted read-only filters still work without an extra prompt.
 - In auto-approve mode, Bash no longer adds an extra prompt after `cd` when embedded `timeout` or `env` launches a trusted executable with literal arguments and no rule requires approval.
 - Inline Python in Bash uses the same approval mode alone or in a longer script, and prompts if its Python executable cannot be pinned to a trusted path.
-- Bash asks for approval before running inline shell code or a `timeout` command whose child cannot be bound, even in auto-approve mode.
+- Bash auto-approve still asks before running inline shell code, using standard `PATH` via `command -p`, or running a launcher whose child cannot be pinned. An approved child stays pinned when `timeout` runs in the background.
 - Proven-safe Git feature pushes no longer prompt just because their output is piped into a read-only filter, including in semicolon-separated commands.
 - Proven-safe Git feature pushes no longer prompt just because tests or repository scripts run first in the same worktree.
 - Proven-safe Git feature pushes no longer prompt just for combining stdout and stderr or discarding stderr, including after a leading `cd <worktree> &&`.

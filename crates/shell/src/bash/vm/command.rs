@@ -1927,6 +1927,12 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				},
 			};
 			let detached = vp.lineage.detached;
+			// Approval can pin the child of embedded timeout without approving
+			// an outer PATH binary. Keep that wrapper in the VM for jobs too.
+			let approved_embedded_timeout = !std_path
+				&& name.as_slice() == b"timeout"
+				&& vp.program_bindings.is_some()
+				&& vp.approved_program(BStr::new(name)).is_none();
 			let ExecState { argv, arrayref, exec_as, .. } = st(vp);
 			match resolved {
 				Resolved::Intrinsic(IntrinsicId::Command)
@@ -1999,6 +2005,7 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				Resolved::Tool(_) | Resolved::Native(_)
 					if simple_job
 						&& exec_as.is_none()
+						&& !approved_embedded_timeout
 						&& via != Via::Builtin
 						&& cx
 							.host

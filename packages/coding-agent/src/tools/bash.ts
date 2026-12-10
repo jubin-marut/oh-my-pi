@@ -1502,50 +1502,41 @@ function bindWorktreeRewrite(command: string, rewritten: string, programs: Map<s
 	}
 }
 
-/** Resolve the same-VM command/builtin prefix, not an external launcher. */
+/** Resolve only dispatch that the native VM can certify without standard PATH. */
 function approvalDispatchStart(
 	{ argv, unknownWordIndices, globWordIndices }: ApprovalSimpleCommand,
-	includeStandardPath = false,
 ): number | "query" | "reject" {
 	let start = 0;
+	const uncertain = (index: number) => unknownWordIndices.includes(index) || globWordIndices.includes(index);
 	while (argv[start] === "command" || argv[start] === "builtin") {
-		const builtin = argv[start] === "builtin";
-		++start;
-		while (true) {
-			if (unknownWordIndices.includes(start) || globWordIndices.includes(start)) return "reject";
-			const flag = argv[start];
-			if (!builtin && (flag === "-v" || flag === "-V")) return "query";
-			if (!builtin && includeStandardPath && flag === "-p") {
-				++start;
-				continue;
-			}
-			if (flag === "--") ++start;
-			else if (flag?.startsWith("-")) return "reject";
-			break;
+		const builtin = argv[start++] === "builtin";
+		if (builtin) {
+			// vm/command.rs removes at most one -- and only dispatches to an intrinsic.
+			if (argv[start] === "--") ++start;
+			const child = argv[start];
+			if (uncertain(start) || (child !== undefined && !isShellApprovalIntrinsic(child, "bash"))) return "reject";
+			continue;
 		}
+		if (uncertain(start)) return "reject";
+		if (argv[start] === "-v" || argv[start] === "-V") return "query";
+		// vm/command.rs skips any run of -- and -p for command. An approved
+		// launch cannot use -p: standard PATH bypasses the pinned resolution.
+		while (argv[start] === "--") {
+			if (uncertain(++start)) return "reject";
+		}
+		if (argv[start]?.startsWith("-")) return "reject";
 	}
 	return start;
 }
 
-function isTimeoutLauncher(executable: string): boolean {
-	return /^g?timeout(?:\.exe)?$/iu.test(path.win32.basename(executable));
-}
-
-/** Launches that need a certificate even when the approval mode allows exec. */
-function needsBashLaunchBinding(invocation: ApprovalSimpleCommand, start: number): boolean {
+function hasUnboundShellCode(invocation: ApprovalSimpleCommand, start: number): boolean {
 	const { argv, unknownWordIndices, globWordIndices } = invocation;
-	const name = argv[start] ?? "";
-	if (isTimeoutLauncher(name)) {
-		// A timeout launch consumes a duration and a child. One expanded
-		// word could supply both, so absence of literal operands isn't proof.
-		return argv.length > start + 2 || unknownWordIndices.some(index => index > start) ||
-			globWordIndices.some(index => index > start);
-	}
-	if (!isShellCommandInterpreter(name)) return false;
-	return unknownWordIndices.some(index => index > start) || hasReinterpretableExecutionArg(
-		start === 0 ? argv : argv.slice(start),
-		start === 0 ? globWordIndices : globWordIndices.filter(index => index > start).map(index => index - start),
-	);
+	const name = argv[start];
+	return name !== undefined && isShellCommandInterpreter(name) &&
+		(unknownWordIndices.some(index => index > start) || hasReinterpretableExecutionArg(
+			start === 0 ? argv : argv.slice(start),
+			start === 0 ? globWordIndices : globWordIndices.filter(index => index > start).map(index => index - start),
+		));
 }
 
 /**
@@ -1580,6 +1571,13 @@ function bindApprovalInvocations(
 		// The executor uses embedded Bash, even if policy was parsed as zsh.
 		// Its intrinsic table includes cd; it never requires a PATH lookup.
 		let internal = toolCommands.has(name) || isShellApprovalIntrinsic(name, "bash");
+		if (
+			name === "timeout" && effectiveArgv.length === 2 && unknown.size === 0 &&
+			(effectiveArgv[1] === "--help" || effectiveArgv[1] === "--version")
+		) {
+			if (!(builtins ??= shellBuiltins(sessionEnv)).includes(name)) return false;
+			continue;
+		}
 		const launcher = name === "timeout"
 			? (approvalTimeoutOperand(effectiveArgv, 0) ?? "reject")
 			: unwrapLauncherIndex(effectiveArgv);
@@ -1951,21 +1949,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let inlinePython = false;
 		let requiresLaunchBinding = false;
 		for (const invocation of executionAnalysis.invocations) {
-			const dispatch = approvalDispatchStart(invocation, true);
+			const dispatch = approvalDispatchStart(invocation);
 			if (dispatch === "reject") {
 				requiresLaunchBinding = true;
 				continue;
 			}
 			if (dispatch === "query" || toolCommands.has(invocation.argv[dispatch] ?? "")) continue;
 			const globs = invocation.globWordIndices.length > 0 ? new Set(invocation.globWordIndices) : undefined;
-			// Stop at timeout: scanning past it would hide the wrapper's own
-			// dispatch boundary even when its eventual child looks harmless.
-			const offset = unwrapLauncherIndex(invocation.argv, globs, { start: dispatch, stopAt: isTimeoutLauncher });
-			if (offset === "reject") {
-				requiresLaunchBinding = true;
-				continue;
-			}
-			requiresLaunchBinding ||= needsBashLaunchBinding(invocation, offset);
+			const offset = unwrapLauncherIndex(invocation.argv, globs, dispatch);
+			// Inspection can find a wrapper, never certify it. The binder must
+			// prove the native wrapper and its immediate child before fallback.
+			requiresLaunchBinding ||= dispatch !== 0 || offset !== dispatch || hasUnboundShellCode(invocation, dispatch);
+			if (offset === "reject") continue;
 			// Inline Python stays exec-tier; the mode can allow it only with a binding.
 			inlinePython = !toolCommands.has(invocation.argv[offset] ?? "") &&
 				classifyInlinePythonExecution(invocation.argv, offset, invocation) !== undefined;

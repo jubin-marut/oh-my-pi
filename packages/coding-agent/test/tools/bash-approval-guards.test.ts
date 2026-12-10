@@ -418,18 +418,35 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				'command -x sh -c "echo hi"',
 				'command "$flag" python3 -c "print(1)"',
 				'command "$flag" timeout 35 nohup bun --version',
+				'command -pv sh -c "echo hi"',
+				'command -p -- command -p sh -c "echo hi"',
+				'command -- -- sh -c "echo hi"',
+				'builtin -- "$flag" sh -c "echo hi"',
 				'nohup sh -c "echo hi"',
 				'exec sh -c "echo hi"',
 				'env sh -c "echo hi"',
 				"env timeout 35 nohup bun --version",
 				"nohup timeout 35 sudo bun --version",
+				"nohup timeout 35 nohup bun --version",
+				"nohup timeout 35 bun --version",
+				'exec bash -c "echo hi"',
+				'env FOO=1 sh -c "echo hi"',
+				'nice bash -c "echo hi"',
+				'time sh -c "echo hi"',
+				'stdbuf -o0 bash -c "echo hi"',
 				'env -S "sh -c true"',
 			]) {
 				expect(await resolveApproval(tool, { command }, "yolo"), command).toMatchObject({
 					policy: "prompt", source: "tool",
 				});
 			}
-			for (const command of ["timeout 35 bun --version", 'python3 -c "print(1)"', "command -v sh"]) {
+			for (const command of [
+				"timeout 35 bun --version",
+				"command -- -- timeout 35 bun --version",
+				`env HOME=${home} bun --version`,
+				'python3 -c "print(1)"',
+				"command -v sh",
+			]) {
 				expect((await resolveApproval(tool, { command }, "yolo")).policy, command).toBe("allow");
 			}
 		} finally {
@@ -511,11 +528,13 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 	});
 
-	it("does not auto-approve standard-PATH lookup using a configured-PATH permit", async () => {
+	it("requires explicit approval for standard-PATH dispatch even in yolo", async () => {
 		const command = "command -p printf hello";
 		const guarded = createBashTool({ "bash.patterns": [{ match: "command *", approval: "allow" }] });
 		expect((await resolveApproval(guarded, { command }, "yolo")).policy).toBe("prompt");
-		expect((await resolveApproval(createBashTool(), { command }, "yolo")).policy).toBe("allow");
+		const fallback = createBashTool({ "bash.patterns": [] });
+		expect((await resolveApproval(fallback, { command }, "yolo")).policy).toBe("prompt");
+		expect((await resolveApproval(fallback, { command: "command -- printf hello" }, "yolo")).policy).toBe("allow");
 	});
 
 	it("preserves deny precedence over semantic mutation guards", async () => {
