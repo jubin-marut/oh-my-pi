@@ -205,6 +205,71 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
+	it("does not let a policy permit override inline Python's mode or executable binding", async () => {
+		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-python-approval-")));
+		try {
+			const env = approvalFixtureEnv(home, "python3", "other-python");
+			env.PATH = `${home}/.nix-profile/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
+			const tool = createBashTool({}, { cwd: home, env });
+			const inline = "python3 -c 'import sys'";
+			const remote = spyOn(bashPdp, "evaluateBashApprovalViaPdp").mockResolvedValue({ kind: "allow" });
+			try {
+				const commands = [inline, `cd ${home} && ${inline}`];
+				const restricted = createBashTool(
+					{ "bash.patterns": [{ match: "python3 *", approval: "prompt" }] }, { cwd: home, env },
+				);
+				for (const command of commands) {
+					expect((await resolveApproval(tool, { command }, "yolo")).policy, command).toBe("allow");
+					expect((await resolveApproval(tool, { command }, "always-ask")).policy, command).toBe("prompt");
+					expect((await resolveApproval(restricted, { command }, "yolo")).policy, command).toBe("prompt");
+				}
+				remote.mockImplementation(async ({ resolution }) => {
+					resolution?.onExecutable("python3", path.join(home, ".nix-profile", "bin", "other-python"));
+					return { kind: "allow" };
+				});
+				for (const command of commands) {
+					expect(await resolveApproval(tool, { command }, "yolo"), command).toMatchObject({
+						policy: "prompt", reason: "The shell could not bind every invocation to a trusted executable",
+					});
+				}
+			} finally {
+				remote.mockRestore();
+			}
+		} finally {
+			fs.rmSync(home, { recursive: true, force: true });
+		}
+	});
+
+	it("uses uv run's immediate child without treating option values or child arguments as executables", async () => {
+		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-uv-approval-")));
+		try {
+			const env = approvalFixtureEnv(home, "uv");
+			env.PATH = `${home}/.nix-profile/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
+			const tool = createBashTool({}, { cwd: home, env });
+			for (const [launch, policy] of [
+				["uv run -- echo python -c x", "allow"],
+				["uv --project run echo hi", "allow"],
+				["uv --project run echo python -c fixture", "allow"],
+				["uv run --with python echo -c x", "allow"],
+				["uv --project python run --with=python -- echo python -c x", "allow"],
+				["uv run -qwecho echo python -c x", "allow"],
+				["uv run python -c x", "prompt"],
+				["uv run -- python -c x", "prompt"],
+				["uv run --with foo python -c x", "prompt"],
+				["uv --offline run --with=foo -- python -c x", "prompt"],
+				["uv run --unknown echo x", "prompt"],
+				["uv --unknown run echo x", "prompt"],
+				['uv run --with "$package" echo x', "prompt"],
+			] as const) {
+				for (const command of [launch, `cd ${home} && ${launch}`]) {
+					expect((await resolveApproval(tool, { command }, "yolo")).policy, command).toBe(policy);
+				}
+			}
+		} finally {
+			fs.rmSync(home, { recursive: true, force: true });
+		}
+	});
+
 	it("binds static launches after cd without accepting dynamic or relative lookups", async () => {
 		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-cd-approval-")));
 		try {
@@ -240,8 +305,15 @@ describe("v19.4.1 semantic bash approval guards", () => {
 					}
 				}
 			}
-			expect((await resolveApproval(tool, { command: `${git}\n${python} -c "import psycopg; print(psycopg.__version__)"` }, "yolo")).policy).toBe("prompt");
-			expect((await resolveApproval(tool, { command: `${cd} && uv run python -c "import sys; print(sys.version)"` }, "yolo")).policy).toBe("prompt");
+			const inline = `${python} -c "import psycopg; print(psycopg.__version__)"`;
+			for (const command of [inline, `${git}\n${inline}`, `${cd} && ${inline}`]) {
+				expect((await resolveApproval(tool, { command }, "yolo")).policy, command).toBe("allow");
+				expect((await resolveApproval(tool, { command }, "always-ask")).policy, command).toBe("prompt");
+			}
+			for (const prefix of ["", `${cd} && `]) {
+				const command = `${prefix}uv run python -c 'import sys'`;
+				expect((await resolveApproval(tool, { command }, "yolo")).policy, command).toBe("prompt");
+			}
 			expect((await resolveApproval(tool, { command: `${git}\n${untrusted} --version` }, "yolo")).policy).toBe("prompt");
 			for (const launch of [
 				"./.nix-profile/bin/bun --version",
