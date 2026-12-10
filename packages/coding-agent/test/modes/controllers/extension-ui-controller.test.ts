@@ -1155,10 +1155,11 @@ describe("ExtensionUiController tool approval", () => {
 			analyzeBashApproval(command, "bash"),
 			new Map(),
 			env,
-			process.cwd(),
+			undefined,
 			new Set(),
 			() => true,
 			env,
+			() => false,
 		);
 		expect(unbound).toBe(scope === "the whole command" ? -1 : 1);
 		const args = { command };
