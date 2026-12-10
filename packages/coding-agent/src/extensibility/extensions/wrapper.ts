@@ -15,6 +15,7 @@ import { extensionTheme } from "../../ui/extensions/render-output";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
 	approvalRestrictions,
+	approvalTimeoutInboxSteer,
 	denyError,
 	formatApprovalPrompt,
 	recordApprovalGrant,
@@ -670,6 +671,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						toolName,
 						cwd: this.runner.cwd ?? process.cwd(),
 						question: clean(formatApprovalPrompt(this.tool, observableArgs, reason)),
+						recoveryText: approvalTimeoutInboxSteer(err.reason),
 						...(intent ? { intent: clean(intent) } : {}),
 						...(typeof command === "string" && clean(command) === command ? { command } : {}),
 					});

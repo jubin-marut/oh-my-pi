@@ -354,6 +354,8 @@ export type AutocompleteProviderFactory = (current: AutocompleteProvider) => Aut
 export interface ExtensionApprovalPrompt {
 	full: string;
 	compact: string;
+	/** Sanitized policy reason, carried independently of command arguments for timeout recovery. */
+	policyReason?: string;
 	/** Independently sanitized explanation rows, placed after the final sanitized title/origin rows. */
 	explanation?: { start: number; lines: readonly string[] };
 	/** Zero-based line of the command summary in `compact`. */
@@ -1561,6 +1563,8 @@ export type PromptTimeoutEvent = {
 	| { kind: "ask" }
 	| {
 			kind: "approval";
+			/** Argument-free recovery guidance with the rendered policy reason. */
+			recoveryText?: string;
 			toolName: string;
 			cwd: string;
 			intent?: string;

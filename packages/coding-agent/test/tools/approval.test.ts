@@ -11,6 +11,7 @@ import {
 	requiresApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
+	ToolApprovalTimeoutError,
 	truncateForPrompt,
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -19,6 +20,7 @@ import * as natives from "@oh-my-pi/pi-natives";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { Settings } from "../../src/config/settings";
 import { EditTool } from "../../src/edit";
+import type { ExtensionApprovalPrompt } from "../../src/extensibility/extensions/types";
 import { MCPTool } from "../../src/mcp/tool-bridge";
 import type { MCPServerConnection, MCPToolDefinition } from "../../src/mcp/types";
 import type { ToolSession } from "../../src/tools";
@@ -30,12 +32,6 @@ const policyProgramEnv = approvalProgramEnvironment("bd", "bun", "cargo", "go", 
 type ApprovalTool = Pick<AgentTool, "name" | "approval" | "formatApprovalDetails">;
 type Policy = "allow" | "prompt" | "deny";
 type Overrides = Record<string, unknown>;
-type ApprovalPrompt = {
-	full: string;
-	compact: string;
-	explanation?: { start: number; lines: readonly string[] };
-	compactCommandLine?: number;
-};
 
 function tool(
 	name: string,
@@ -98,10 +94,10 @@ const prompted = (match: string) =>
 const NO_DESCRIPTION = "What this does: No explanation provided by the agent";
 
 function recordingUi() {
-	const prompts: ApprovalPrompt[] = [];
+	const prompts: ExtensionApprovalPrompt[] = [];
 	const ui = {
 		select: async () => undefined,
-		approve: async (prompt: ApprovalPrompt) => {
+		approve: async (prompt: ExtensionApprovalPrompt) => {
 			prompts.push(prompt);
 			return "once" as const;
 		},
@@ -1300,6 +1296,7 @@ describe("approval explanations", () => {
 		expect(prompts[0]).toEqual({
 			full: expected,
 			compact: expected,
+			policyReason: "External effect",
 			explanation: { start: 2, lines: [NO_DESCRIPTION, "Intent: Deploy the fix", "  Scope: staging only", "  Risk: reversible"] },
 		});
 	});
@@ -1346,6 +1343,35 @@ describe("approval explanations", () => {
 		expect(summary).toEndWith("…");
 		expect(reason).toBe("Reason: Execution needs approval");
 		expect(raw).toBe(`Command: ${command}`);
+	});
+
+	it("keeps a complete ZWJ emoji when the description hits the display limit", async () => {
+		const { ui, prompts } = recordingUi();
+		const prefix = "x".repeat(296);
+		const emoji = "👩‍💻";
+		await requestApproval(ui, createBashTool(), { command: "true", approval_summary: prefix + emoji.repeat(3) });
+		const summary = prompts[0]!.full.split("\n")[1]!.slice("Agent's description: ".length);
+		expect(summary).toBe(`${prefix}${emoji}…`);
+		expect(visibleWidth(summary)).toBeLessThanOrEqual(300);
+	});
+
+	it("preserves the original select timeout and attaches only the sanitized policy reason", async () => {
+		const timeout = new ToolApprovalTimeoutError();
+		let displayed = "";
+		const error = await requestApproval(
+			{
+				select: async prompt => {
+					displayed = prompt;
+					throw timeout;
+				},
+			},
+			createBashTool(),
+			{ command: "true" },
+			{ reason: "Review private-value", sanitizeText: text => text.replaceAll("private-value", "[redacted]") },
+		).catch(error => error);
+		expect(error).toBe(timeout);
+		expect(timeout.reason).toBe("Review [redacted]");
+		expect(displayed).toContain(`Reason: ${timeout.reason}`);
 	});
 
 	it("uses the matched push policy as a bounded fallback without guessing the remote ref", async () => {
@@ -1589,6 +1615,7 @@ describe("compound bash approval prompts", () => {
 		expect(prompts[0]).toEqual({
 			full: expected,
 			compact: expected,
+			policyReason: "Critical pattern detected",
 			compactCommandLine: 6,
 			explanation: {
 				start: 1,

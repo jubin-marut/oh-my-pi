@@ -32,6 +32,7 @@ import {
 import type { ToolSession } from "../../../src/tools";
 import { AskTool } from "../../../src/tools/ask";
 import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../../src/tools/settings";
+import { expandKeyLabel } from "../../../src/ui/keys/hints";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -680,6 +681,32 @@ describe("ExtensionUiController tool approval", () => {
 		}
 	});
 
+	it.each([29, 39])("keeps the entire description label with one explanation row at %i columns", async columns => {
+		const h = makeHarness(columns);
+		const command = "touch scratch.txt";
+		const pending = requestApproval(
+			{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
+			{ name: "bash", approval: "exec", formatApprovalDetails: () => `Command: ${command}` },
+			{ command, approval_summary: "Creates a scratch file; remove it to undo the change." },
+			{ reason: "Approval needed", appendix: ["One", "Two", "Three", "Four", "Five"] },
+		);
+		try {
+			const first = h.screen();
+			const label = first.split("\n").find(row => row.includes("Agent's description:"));
+			expect(label).toContain("…");
+			expect(label).not.toContain("more in chat");
+			if (columns === 39) expect(label).toContain(expandKeyLabel(currentTheme()));
+			expect(first).toContain("Reason: Approval needed");
+			expect(first).toContain("Command: touch scratch");
+			h.press("ctrl+o");
+			expect(h.screen()).not.toBe(first);
+		} finally {
+			h.press("escape");
+			expect(await pending).toBe("deny");
+			h.term.dispose();
+		}
+	});
+
 	it.each([
 		[60, "lines"],
 		[80, "lines"],
@@ -713,7 +740,7 @@ describe("ExtensionUiController tool approval", () => {
 		const explanationRows = first.slice(3, 6).map(row => row.slice(2, -3).trimEnd());
 		expect(explanationRows.slice(1).every(row => row.startsWith("  "))).toBe(true);
 		expect(explanationRows.some(row => row.trim() === "removing")).toBe(false);
-		expect(first.join("\n")).toContain("… (more in chat)");
+		expect(first.join("\n")).toContain(`… (${expandKeyLabel(currentTheme())} for details)`);
 		expect(first.join("\n")).toContain("Command:");
 		expect(first.join("\n")).toContain("? rm -rf scratch (requires approval)");
 		h.press("ctrl+o");
@@ -1070,10 +1097,18 @@ describe("ExtensionUiController tool approval", () => {
 		h.ctx.session.steer = steer;
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
 		const secret = "SECRET_APPROVAL_ARGS_9371";
-		const sensitivePrompt = { ...prompt, full: `${prompt.full}\nArgs: ${secret}`, compact: `Command: ${secret}` };
-		const error = await h.controller.showCollabAwareApproval(sensitivePrompt).catch(error => error);
+		const reason = "Execution needs approval";
+		const pending = requestApproval(
+			{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
+			{ name: "bash", approval: "exec", formatApprovalDetails: () => `Command: ${secret}` },
+			{ command: secret },
+			{ reason },
+		);
+		expect(h.screen()).toContain(`Reason: ${reason}`);
+		const error = await pending.catch(error => error);
 		expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
 		expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
+		expect(error.reason).toBe(reason);
 		await flushMicrotasks();
 		expect(h.approvalSlot()).toBe(false);
 		expect(steer).toHaveBeenCalledTimes(1);
