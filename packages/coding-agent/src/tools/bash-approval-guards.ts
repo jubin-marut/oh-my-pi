@@ -465,13 +465,23 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		if (forced) return "prompt";
 		return semantic && provesRefspec(currentBranch, destination, currentBranch) ? "safe" : "plain-policy";
 	}
-	const pin = lease === undefined ? undefined : /^([^:]+):([0-9a-fA-F]{7,40})$/u.exec(lease);
-	const leaseBranch = pin?.[1];
+	const pin = lease === undefined ? undefined : /^([^:]+)(?::([0-9a-f]{7,40}|[0-9a-f]{64}|))?$/iu.exec(lease);
+	const leaseRef = pin?.[1];
+	const leaseBranch = leaseRef?.replace(/^refs\/heads\//u, "");
 	const expectation = pin?.[2];
-	if (lease !== undefined && (remote !== "origin" || !leaseBranch || !expectation || !isFeaturePushRef(leaseBranch))) {
+	if (
+		lease !== undefined &&
+		(remote !== "origin" ||
+			!leaseBranch ||
+			leaseBranch.startsWith("refs/") ||
+			!isFeaturePushRef(leaseBranch) ||
+			(expectation === undefined && leaseRef === leaseBranch))
+	) {
 		return "prompt";
 	}
-	const provesOriginLease = (branch: string, target: string, sha: string): boolean => {
+	const provesOriginLease = (branch: string, target: string): boolean => {
+		// An explicit empty expectation requires the destination not to exist.
+		if (expectation === "") return true;
 		// Read the fetch mapping, not branch.*.pushRemote or @{push}: the
 		// command explicitly selected origin.
 		const tracking = `refs/remotes/origin/${branch}`;
@@ -479,10 +489,12 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		const mapping = fetch?.replace(/^\+/u, "");
 		if (mapping !== "refs/heads/*:refs/remotes/origin/*\0" && mapping !== `${target}:${tracking}\0`) return false;
 		const tracked = approvalGitOutput(git, ["show-ref", "--verify", "--hash", tracking], true);
-		if (!tracked || !tracked.startsWith(sha.toLowerCase())) return false;
+		if (!tracked) return false;
+		if (expectation === undefined) return true;
+		if (!tracked.startsWith(expectation.toLowerCase())) return false;
 		const expected = approvalGitOutput(
 			git,
-			["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${sha}^{commit}`],
+			["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${expectation}^{commit}`],
 			true,
 		);
 		return expected === tracked;
@@ -500,7 +512,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		// including when Git finds a remote alias in place of that member.
 		const refLookupNames = (name: string) =>
 			[name, `refs/${name}`, `refs/tags/${name}`, `refs/heads/${name}`, `refs/remotes/${name}`, `refs/remotes/${name}/HEAD`];
-		const leaseNames = leaseBranch === undefined ? undefined : new Set(refLookupNames(leaseBranch));
+		const leaseNames = leaseRef === undefined ? undefined : new Set(refLookupNames(leaseRef));
 		for (const refspec of positional) {
 			const [source, target, extra] = refspec.split(":");
 			if (
@@ -514,7 +526,10 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 			}
 			if (
 				leaseNames &&
-				refLookupNames(target).some(name => leaseNames.has(name) && (target !== leasedTarget || name !== target))
+				refLookupNames(target).some(
+					name =>
+						leaseNames.has(name) && (target !== leasedTarget || (leaseRef !== leasedTarget && name !== target)),
+				)
 			) {
 				return "prompt";
 			}
@@ -522,7 +537,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		}
 		if (
 			leasedTarget !== undefined &&
-			(!targets.has(leasedTarget) || !provesOriginLease(leaseBranch!, leasedTarget, expectation!))
+			(!targets.has(leasedTarget) || !provesOriginLease(leaseBranch!, leasedTarget))
 		) {
 			return "prompt";
 		}
@@ -547,7 +562,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	}
 	if (!provesRefspec(source, target, branch)) return "prompt";
 	if (leaseBranch === undefined) return "safe";
-	return leaseBranch === branch && provesOriginLease(branch, target, expectation!) ? "safe" : "prompt";
+	return leaseBranch === branch && provesOriginLease(branch, target) ? "safe" : "prompt";
 }
 
 function isGitConfigRead(args: readonly string[]): boolean {
@@ -1910,7 +1925,7 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 				allGitPushesSafe = false;
 				if (
 					enforceOnUnmatched ||
-					git.argv.some(a => /^(?:--tags|--follow-tags|--mirror|--all)$/u.test(a))
+					git.argv.some(a => /^(?:--tags|--follow-tags|--mirror|--all|--force-with-lease(?:=.*)?)$/u.test(a))
 				) {
 					return { kind: "prompt", reason: "git push (unproven branch or tag selection)" };
 				}

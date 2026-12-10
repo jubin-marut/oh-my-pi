@@ -1096,6 +1096,9 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				[`origin ${branch}`, "allow"],
 				[`--force-with-lease=${branch}:${sha} origin ${branch}`, "allow"],
 				[`--force-with-lease=${branch}:${sha.slice(0, 7)} origin ${branch}`, "allow"],
+				[`--force-with-lease=${ref}:${sha} origin ${branch}`, "allow"],
+				[`--force-with-lease=${ref} origin ${branch}`, "allow"],
+				[`--force-with-lease=${ref}: origin ${branch}`, "allow"],
 				[`origin ${branch}:${ref}`, "allow"],
 				[`origin ${ref}:${ref}`, "allow"],
 				[`--force-if-includes origin ${branch}`, "prompt"],
@@ -1108,7 +1111,18 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				[`--force-with-lease=${branch}:${sha.slice(0, 6)} origin ${branch}`, "prompt"],
 				[`--force-with-lease=${branch}:${sha}a origin ${branch}`, "prompt"],
 				[`--force-with-lease=${branch}:not-a-sha origin ${branch}`, "prompt"],
-				[`--force-with-lease=${branch}: origin ${branch}`, "prompt"],
+				[`--force-with-lease=${branch}: origin ${branch}`, "allow"],
+				[`--force-with-lease=refs/heads/feature/other:${sha} origin ${branch}`, "prompt"],
+				[`--force-with-lease=refs/tags/${branch}:${sha} origin ${branch}`, "prompt"],
+				[`--force-with-lease=refs/remotes/${branch}:${sha} origin ${branch}`, "prompt"],
+				[`--force-with-lease=refs/heads/:${sha} origin ${branch}`, "prompt"],
+				[`--force-with-lease=refs/heads/${ref}:${sha} origin ${branch}`, "prompt"],
+				[`--force-with-lease=${ref}:HEAD~1 origin ${branch}`, "prompt"],
+				[`--force-with-lease=${ref}:main origin ${branch}`, "prompt"],
+				[`--force-with-lease=${ref}:$SHA origin ${branch}`, "prompt"],
+				[`--force-with-lease=${ref}:${sha} other ${branch}`, "prompt"],
+				[`--force-with-lease=${ref}:${sha} origin +${ref}:${ref}`, "prompt"],
+				[`--force-with-lease=${ref}:${sha} --force origin ${branch}`, "prompt"],
 				[`--force-with-lease= origin ${branch}`, "prompt"],
 				[`--force-with-lease=${branch}:$SHA origin ${branch}`, "prompt"],
 				[`--force-with-lease=${branch}:${sha} other ${branch}`, "prompt"],
@@ -1136,7 +1150,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			for (const name of ["main", "master", "trunk", "staging", "kstage", "prod", "production", "release/v1"]) {
 				git(["branch", name]);
 				const command = `git -C ${repo} push origin refs/heads/${name}:refs/heads/${name}`;
-				const leased = `git -C ${repo} push --force-with-lease=${name}:${sha} origin ${name}`;
+				const leased = `git -C ${repo} push --force-with-lease=refs/heads/${name}:${sha} origin ${name}`;
 				expect((await resolveApproval(bash, { command: leased }, mode)).policy, leased).toBe("prompt");
 				expect((await resolveApproval(bash, { command }, mode)).policy, command).toBe("prompt");
 			}
@@ -1285,8 +1299,15 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				{ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] },
 				{ cwd },
 			);
-			const safe = `git -C ${cwd} push --atomic --force-with-lease=agents/topic:${sha} origin ${backup} ${leased}`;
-			expect((await resolveApproval(broadPrompt, { command: safe }, mode)).policy).toBe("allow");
+			for (const lease of [
+				`agents/topic:${sha}`,
+				`refs/heads/agents/topic:${sha}`,
+				"refs/heads/agents/topic",
+				"refs/heads/agents/topic:",
+			]) {
+				const command = `git -C ${cwd} push --atomic --force-with-lease=${lease} origin ${backup} ${leased}`;
+				expect((await resolveApproval(broadPrompt, { command }, mode)).policy, command).toBe("allow");
+			}
 			const unconfigured = createBashTool({}, { cwd });
 			for (const args of [
 				`--force-with-lease=agents/topic:${"f".repeat(40)} origin ${leased} ${backup}`,
@@ -1294,7 +1315,21 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				`--force-with-lease origin ${leased} ${backup}`,
 				`--force-with-lease=refs/heads/main:${sha} origin ${leased} ${sha}:refs/heads/main`,
 				`--force-with-lease=agents/topic:${sha} origin ${leased} ${sha}:refs/heads/main`,
-				`--force-with-lease=refs/heads/agents/topic:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/agents/unrelated:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/agents/topic:${"f".repeat(40)} origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/kstage:${sha} origin ${leased} ${sha}:refs/heads/kstage`,
+				`--force-with-lease=refs/heads/release/1:${sha} origin ${leased} ${sha}:refs/heads/release/1`,
+				`--force-with-lease=refs/tags/agents/topic:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=refs/remotes/agents/topic:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/refs/heads/agents/topic:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/agents/topic:${sha} origin ${leased} ${sha}:refs/heads/refs/heads/agents/topic`,
+				`--force-with-lease=refs/heads/agents/topic:HEAD~1 origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/agents/topic:main origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/agents/topic:$SHA origin ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/agents/topic:${sha} other ${leased} ${backup}`,
+				`--force-with-lease=refs/heads/agents/topic:${sha} origin +${leased} ${backup}`,
+				`--force-with-lease=refs/heads/agents/topic:${sha} --force origin ${leased} ${backup}`,
 				`--force-with-lease=heads/agents/topic:${sha} origin ${leased} ${sha}:refs/heads/heads/agents/topic`,
 			]) {
 				const command = `git push --atomic ${args}`;
