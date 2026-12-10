@@ -437,6 +437,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		} else if (branch === undefined) return false;
 		if (!approvalGitRefAbsent(git, `refs/tags/${name}`)) return false;
 		if (target !== name && !approvalGitRefAbsent(git, `refs/tags/${target}`)) return false;
+		if (lease !== undefined && !approvalGitRefAbsent(git, `refs/tags/refs/heads/${target}`)) return false;
 		return approvalGitOutput(git, ["check-ref-format", `refs/heads/${target}`]) !== undefined;
 	};
 	if (positional.length === 0) {
@@ -465,33 +466,25 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		if (forced) return "prompt";
 		return semantic && provesRefspec(currentBranch, destination, currentBranch) ? "safe" : "plain-policy";
 	}
-	const pin = lease === undefined ? undefined : /^([^:]+)(?::([0-9a-f]{7,40}|[0-9a-f]{64}|))?$/iu.exec(lease);
-	const leaseRef = pin?.[1];
-	const leaseBranch = leaseRef?.replace(/^refs\/heads\//u, "");
-	const expectation = pin?.[2];
+	const pin = lease === undefined ? undefined : /^(refs\/heads\/([^:]+)):([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/u.exec(lease);
+	const leasedTarget = pin?.[1];
+	const leaseBranch = pin?.[2];
+	const expectation = pin?.[3];
 	if (
 		lease !== undefined &&
-		(remote !== "origin" ||
-			!leaseBranch ||
-			leaseBranch.startsWith("refs/") ||
-			!isFeaturePushRef(leaseBranch) ||
-			(expectation === undefined && leaseRef === leaseBranch))
+		(remote !== "origin" || !leaseBranch || leaseBranch.startsWith("refs/") || !isFeaturePushRef(leaseBranch))
 	) {
 		return "prompt";
 	}
-	const provesOriginLease = (branch: string, target: string): boolean => {
-		// An explicit empty expectation requires the destination not to exist.
-		if (expectation === "") return true;
+	const provesOriginLease = (target: string): boolean => {
 		// Read the fetch mapping, not branch.*.pushRemote or @{push}: the
 		// command explicitly selected origin.
-		const tracking = `refs/remotes/origin/${branch}`;
+		const tracking = `refs/remotes/origin/${target.slice("refs/heads/".length)}`;
 		const fetch = approvalGitOutput(git, ["config", "--null", "--get-all", "remote.origin.fetch"], true);
 		const mapping = fetch?.replace(/^\+/u, "");
 		if (mapping !== "refs/heads/*:refs/remotes/origin/*\0" && mapping !== `${target}:${tracking}\0`) return false;
 		const tracked = approvalGitOutput(git, ["show-ref", "--verify", "--hash", tracking], true);
-		if (!tracked) return false;
-		if (expectation === undefined) return true;
-		if (!tracked.startsWith(expectation.toLowerCase())) return false;
+		if (!expectation || tracked !== expectation.toLowerCase()) return false;
 		const expected = approvalGitOutput(
 			git,
 			["-c", "core.warnAmbiguousRefs=true", "rev-parse", "--verify", "--end-of-options", `${expectation}^{commit}`],
@@ -506,13 +499,12 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	if (atomicCommitPush) {
 		if (!semantic) return "prompt";
 		const targets = new Set<string>();
-		const leasedTarget = leaseBranch === undefined ? undefined : `refs/heads/${leaseBranch}`;
 		// Git uses the same refname lookup patterns for the lease and each
-		// remote destination. A short lease must bind only its intended member,
-		// including when Git finds a remote alias in place of that member.
+		// remote destination. A qualified lease must bind only its intended
+		// member, including when Git finds a remote alias for another member.
 		const refLookupNames = (name: string) =>
 			[name, `refs/${name}`, `refs/tags/${name}`, `refs/heads/${name}`, `refs/remotes/${name}`, `refs/remotes/${name}/HEAD`];
-		const leaseNames = leaseRef === undefined ? undefined : new Set(refLookupNames(leaseRef));
+		const leaseNames = leasedTarget === undefined ? undefined : new Set(refLookupNames(leasedTarget));
 		for (const refspec of positional) {
 			const [source, target, extra] = refspec.split(":");
 			if (
@@ -524,21 +516,12 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 			) {
 				return "prompt";
 			}
-			if (
-				leaseNames &&
-				refLookupNames(target).some(
-					name =>
-						leaseNames.has(name) && (target !== leasedTarget || (leaseRef !== leasedTarget && name !== target)),
-				)
-			) {
+			if (leaseNames && target !== leasedTarget && refLookupNames(target).some(name => leaseNames.has(name))) {
 				return "prompt";
 			}
 			targets.add(target);
 		}
-		if (
-			leasedTarget !== undefined &&
-			(!targets.has(leasedTarget) || !provesOriginLease(leaseBranch!, leasedTarget))
-		) {
+		if (leasedTarget !== undefined && (!targets.has(leasedTarget) || !provesOriginLease(leasedTarget))) {
 			return "prompt";
 		}
 		return "safe";
@@ -561,8 +544,8 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		return "prompt";
 	}
 	if (!provesRefspec(source, target, branch)) return "prompt";
-	if (leaseBranch === undefined) return "safe";
-	return leaseBranch === branch && provesOriginLease(branch, target) ? "safe" : "prompt";
+	if (leasedTarget === undefined) return "safe";
+	return leasedTarget === target && provesOriginLease(target) ? "safe" : "prompt";
 }
 
 function isGitConfigRead(args: readonly string[]): boolean {

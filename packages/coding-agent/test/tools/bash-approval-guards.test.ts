@@ -1094,24 +1094,19 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			);
 			for (const [args, policy] of [
 				[`origin ${branch}`, "allow"],
-				[`--force-with-lease=${branch}:${sha} origin ${branch}`, "allow"],
-				[`--force-with-lease=${branch}:${sha.slice(0, 7)} origin ${branch}`, "allow"],
+				[`--force-with-lease=${branch}:${sha} origin ${branch}`, "prompt"],
 				[`--force-with-lease=${ref}:${sha} origin ${branch}`, "allow"],
-				[`--force-with-lease=${ref} origin ${branch}`, "allow"],
-				[`--force-with-lease=${ref}: origin ${branch}`, "allow"],
+				[`--force-with-lease=${ref} origin ${branch}`, "prompt"],
+				[`--force-with-lease=${ref}: origin ${branch}`, "prompt"],
+				[`--force-with-lease=${ref}:${sha.slice(0, 7)} origin ${branch}`, "prompt"],
 				[`origin ${branch}:${ref}`, "allow"],
 				[`origin ${ref}:${ref}`, "allow"],
 				[`--force-if-includes origin ${branch}`, "prompt"],
 				[`--force-with-lease origin ${branch}`, "prompt"],
 				[`--force-with-lease=${branch} origin ${branch}`, "prompt"],
-				[`--force-with-lease=feature/other:${sha} origin ${branch}`, "prompt"],
-				[`--force-with-lease=${branch}:${"f".repeat(40)} origin ${branch}`, "prompt"],
-				[`--force-if-includes --force-with-lease=${branch}:${sha} origin ${branch}`, "prompt"],
-				[`--force-with-lease=feature/missing:${sha} origin feature/missing`, "prompt"],
-				[`--force-with-lease=${branch}:${sha.slice(0, 6)} origin ${branch}`, "prompt"],
-				[`--force-with-lease=${branch}:${sha}a origin ${branch}`, "prompt"],
-				[`--force-with-lease=${branch}:not-a-sha origin ${branch}`, "prompt"],
-				[`--force-with-lease=${branch}: origin ${branch}`, "allow"],
+				[`--force-if-includes --force-with-lease=${ref}:${sha} origin ${branch}`, "prompt"],
+				[`--force-with-lease=refs/heads/feature/missing:${sha} origin feature/missing`, "prompt"],
+				[`--force-with-lease=${ref}:${sha}a origin ${branch}`, "prompt"],
 				[`--force-with-lease=refs/heads/feature/other:${sha} origin ${branch}`, "prompt"],
 				[`--force-with-lease=refs/tags/${branch}:${sha} origin ${branch}`, "prompt"],
 				[`--force-with-lease=refs/remotes/${branch}:${sha} origin ${branch}`, "prompt"],
@@ -1124,8 +1119,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				[`--force-with-lease=${ref}:${sha} origin +${ref}:${ref}`, "prompt"],
 				[`--force-with-lease=${ref}:${sha} --force origin ${branch}`, "prompt"],
 				[`--force-with-lease= origin ${branch}`, "prompt"],
-				[`--force-with-lease=${branch}:$SHA origin ${branch}`, "prompt"],
-				[`--force-with-lease=${branch}:${sha} other ${branch}`, "prompt"],
+				[`--force-with-lease=${ref}:${"f".repeat(40)} origin ${branch}`, "prompt"],
 				[`origin ${branch}:refs/heads/feature/other`, "prompt"],
 				[`origin HEAD:${ref}`, "prompt"],
 				[`origin ${branch} feature/other`, "prompt"],
@@ -1154,15 +1148,22 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				expect((await resolveApproval(bash, { command: leased }, mode)).policy, leased).toBe("prompt");
 				expect((await resolveApproval(bash, { command }, mode)).policy, command).toBe("prompt");
 			}
-			const lease = `--force-with-lease=${branch}:${sha} origin ${branch}`;
+			const lease = `--force-with-lease=${ref}:${sha} origin ${branch}`;
 			const decision = async (args: string) =>
 				(await resolveApproval(bash, { command: `git -C ${repo} push ${args}` }, mode)).policy;
 			git(["update-ref", "-d", tracked]);
 			expect(await decision(lease)).toBe("prompt");
 			git(["commit", "--allow-empty", "--no-gpg-sign", "-m", "advance tracking"]);
 			git(["update-ref", tracked, git(["rev-parse", "HEAD"])]);
+			git(["tag", `origin/${branch}`, sha]);
 			expect(await decision(lease)).toBe("prompt");
+			git(["tag", "-d", `origin/${branch}`]);
 			git(["update-ref", tracked, sha]);
+			for (const tag of [branch, ref]) {
+				git(["tag", tag, sha]);
+				expect(await decision(lease), tag).toBe("prompt");
+				git(["tag", "-d", tag]);
+			}
 			for (const [key, value] of [
 				["remote.origin.fetch", `+${ref}:refs/remotes/other/${branch}`],
 				["remote.pushDefault", "other"],
@@ -1184,7 +1185,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			expect(await decision(`origin ${branch}`)).toBe("prompt");
 			expect(await decision(lease)).toBe("prompt");
 			expect(await decision(`origin ${branch}:${ref}`)).toBe("allow");
-			expect(await decision(`--force-with-lease=${branch}:${sha} origin ${branch}:${ref}`)).toBe("allow");
+			expect(await decision(`--force-with-lease=${ref}:${sha} origin ${branch}:${ref}`)).toBe("allow");
 			git(["config", `branch.${branch}.merge`, ref]);
 			expect(await decision(lease)).toBe("allow");
 			expect(await decision(`origin ${branch}`)).toBe("allow");
@@ -1194,7 +1195,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			git(["update-ref", "refs/remotes/origin/heads/topic", sha]);
 			git(["config", "branch.heads/topic.remote", "origin"]);
 			git(["config", "branch.heads/topic.merge", "refs/heads/main"]);
-			expect(await decision(`--force-with-lease=heads/topic:${sha} origin heads/topic`)).toBe("prompt");
+			expect(await decision(`--force-with-lease=refs/heads/heads/topic:${sha} origin heads/topic`)).toBe("prompt");
 			const nested = `refs/heads/${ref}`;
 			git(["update-ref", nested, sha]);
 			expect(await decision(`origin ${nested}:${nested}`)).toBe("allow");
@@ -1290,31 +1291,43 @@ describe("v19.4.1 semantic bash approval guards", () => {
 	it.each(["yolo", "always-ask"] as const)("checks every destination in an atomic commit-SHA push in %s", async mode => {
 		await withGitRepo(async (cwd, git) => {
 			const sha = git(["rev-parse", "HEAD"]);
-			const leased = `${sha}:refs/heads/agents/topic`;
-			const backup = `${sha}:refs/heads/memory/backup-${sha.slice(0, 8)}`;
-			git(["update-ref", "refs/remotes/origin/agents/topic", sha]);
+			const branch = "agents/topic";
+			const ref = `refs/heads/${branch}`;
+			const tracking = `refs/remotes/origin/${branch}`;
+			const backupBranch = `memory/backup-${sha.slice(0, 8)}`;
+			const leased = `${sha}:${ref}`;
+			const backup = `${sha}:refs/heads/${backupBranch}`;
+			git(["update-ref", tracking, sha]);
 			git(["update-ref", "refs/remotes/origin/agents/unrelated", sha]);
-			git(["update-ref", "refs/remotes/origin/heads/agents/topic", sha]);
 			const broadPrompt = createBashTool(
 				{ "bash.patterns": [{ match: "git -* push *", approval: "prompt" }] },
 				{ cwd },
 			);
-			for (const lease of [
-				`agents/topic:${sha}`,
-				`refs/heads/agents/topic:${sha}`,
-				"refs/heads/agents/topic",
-				"refs/heads/agents/topic:",
-			]) {
-				const command = `git -C ${cwd} push --atomic --force-with-lease=${lease} origin ${backup} ${leased}`;
-				expect((await resolveApproval(broadPrompt, { command }, mode)).policy, command).toBe("allow");
+			const approval = async (expectation: string, policy: "allow" | "prompt") => {
+				const command = `git -C ${cwd} push --atomic --force-with-lease=${ref}:${expectation} origin ${backup} ${leased}`;
+				expect((await resolveApproval(broadPrompt, { command }, mode)).policy, command).toBe(policy);
+			};
+			await approval(sha, "allow");
+			await approval("", "prompt");
+			await approval(sha.slice(0, 7), "prompt");
+			git(["commit", "--allow-empty", "--no-gpg-sign", "-m", "advance tracking"]);
+			git(["update-ref", tracking, git(["rev-parse", "HEAD"])]);
+			git(["tag", `origin/${branch}`, sha]);
+			await approval(sha, "prompt");
+			git(["tag", "-d", `origin/${branch}`]);
+			git(["update-ref", tracking, sha]);
+			for (const tag of [branch, ref, `refs/heads/${backupBranch}`]) {
+				git(["tag", tag, sha]);
+				await approval(sha, "prompt");
+				git(["tag", "-d", tag]);
 			}
 			const unconfigured = createBashTool({}, { cwd });
 			for (const args of [
-				`--force-with-lease=agents/topic:${"f".repeat(40)} origin ${leased} ${backup}`,
-				`--force-with-lease=agents/unrelated:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=${branch}:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=${ref} origin ${leased} ${backup}`,
 				`--force-with-lease origin ${leased} ${backup}`,
 				`--force-with-lease=refs/heads/main:${sha} origin ${leased} ${sha}:refs/heads/main`,
-				`--force-with-lease=agents/topic:${sha} origin ${leased} ${sha}:refs/heads/main`,
+				`--force-with-lease=${ref}:${sha} origin ${leased} ${sha}:refs/heads/main`,
 				`--force-with-lease=refs/heads/agents/unrelated:${sha} origin ${leased} ${backup}`,
 				`--force-with-lease=refs/heads/agents/topic:${"f".repeat(40)} origin ${leased} ${backup}`,
 				`--force-with-lease=refs/heads/kstage:${sha} origin ${leased} ${sha}:refs/heads/kstage`,
@@ -1330,7 +1343,6 @@ describe("v19.4.1 semantic bash approval guards", () => {
 				`--force-with-lease=refs/heads/agents/topic:${sha} other ${leased} ${backup}`,
 				`--force-with-lease=refs/heads/agents/topic:${sha} origin +${leased} ${backup}`,
 				`--force-with-lease=refs/heads/agents/topic:${sha} --force origin ${leased} ${backup}`,
-				`--force-with-lease=heads/agents/topic:${sha} origin ${leased} ${sha}:refs/heads/heads/agents/topic`,
 			]) {
 				const command = `git push --atomic ${args}`;
 				expect((await resolveApproval(unconfigured, { command }, mode)).policy, command).toBe("prompt");
