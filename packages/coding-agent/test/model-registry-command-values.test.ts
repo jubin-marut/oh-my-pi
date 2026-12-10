@@ -377,6 +377,25 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		}
 	});
 
+	test("caches JWTs with unusable expiry deadlines until explicitly invalidated", async () => {
+		for (const exp of [1e308, -9e12]) {
+			const token = tokenWithPayload(JSON.stringify({ exp }));
+			const tokenFile = file(`token-${exp}.txt`, token);
+			const counterFile = file(`counter-${exp}.txt`);
+			const config = tokenCommand(tokenFile, counterFile);
+
+			expect(await resolveConfigValue(config)).toBe(token);
+			expect(runs(counterFile)).toBe("1");
+			fs.writeFileSync(tokenFile, "rotated-on-demand");
+			expect(await resolveConfigValue(config)).toBe(token);
+			expect(runs(counterFile)).toBe("1");
+
+			invalidateCommandConfig(config);
+			expect(await resolveConfigValue(config)).toBe("rotated-on-demand");
+			expect(runs(counterFile)).toBe("11");
+		}
+	});
+
 	test("refresh('online') re-runs a command-backed API key only when credentials refresh is requested", async () => {
 		const { registry, model, tokenFile, counterFile } = trackedProxy("stale-key", { authHeader: true });
 		expect(await registry.getApiKey(model)).toBe("stale-key");

@@ -4,6 +4,7 @@ import { $envExact, directoryIsEnterable, getProjectDir, logger, ptree, untilAbo
 
 const COMMAND_FAILURE_RETRY_MS = 30_000;
 const COMMAND_JWT_EXPIRY_SKEW_MS = 60_000;
+const MAX_DATE_MS = 8.64e15;
 const commandResultCache = new Map<string, string | { value: string; expiresAt: number }>();
 const commandFailureRetryAt = new Map<string, number>();
 const commandInFlight = new Map<string, Promise<string | undefined>>();
@@ -59,7 +60,8 @@ function commandResultExpiry(value: string): number | undefined {
 	const parts = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(token);
 	// The shared decoder accepts non-base64url characters and truncated groups.
 	if (!parts || parts[1].length % 4 === 1 || parts[2].length % 4 === 1 || parts[3].length % 4 === 1) return undefined;
-	return jwtExpiryMs(token, COMMAND_JWT_EXPIRY_SKEW_MS);
+	const expiresAt = jwtExpiryMs(token, COMMAND_JWT_EXPIRY_SKEW_MS);
+	return expiresAt !== undefined && Math.abs(expiresAt) <= MAX_DATE_MS ? expiresAt : undefined;
 }
 
 async function executeCommand(valueConfig: string): Promise<string | undefined> {
