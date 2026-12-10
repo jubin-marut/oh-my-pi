@@ -2118,7 +2118,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			(decision.kind === "unmatched" && decision.bindExecution) ||
 			(authorityDecision.kind === "unmatched" && authorityDecision.bindExecution);
 		if (guardedProgram || hasPolicyPermit || bindModeFallback || rewrittenAnalysis || shellConfig.prefix ||
-			inlinePython || requiresLaunchBinding || (await findMissing())?.size !== 0) {
+			inlinePython || requiresLaunchBinding || ((await findMissing())?.size ?? 0) > 0) {
 			// An allow of the original script cannot approve an alternate
 			// launch. The sole exception below is the clone launcher OMP chose
 			// itself, after binding the original script just as if clone were off.

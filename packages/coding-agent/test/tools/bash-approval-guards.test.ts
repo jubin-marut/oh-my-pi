@@ -125,6 +125,7 @@ describe("unknown Bash command heads at the approval gate", () => {
 			fs.writeFileSync(path.join(cwd, ".bashrc"), "omp69_startup_fn() { printf startup; }\n");
 			const bash = createBashTool({
 				"bashInterceptor.enabled": false,
+				"launch.enabled": true,
 				"bash.allowCompoundCommands": true,
 				"bash.patterns": [
 					{ match: "printf *", approval: "allow" },
@@ -157,11 +158,13 @@ describe("unknown Bash command heads at the approval gate", () => {
 			const settings = Settings.isolated({ "tools.approvalMode": mode });
 			const restricted = Settings.isolated({ "tools.approvalMode": mode, "tools.restrictedFolders": [cwd] });
 
-			const run = async (command: string, options: { approve?: boolean; restricted?: boolean } = {}) => {
+			const run = async (command: string, options: { approve?: boolean; restricted?: boolean; pty?: true } = {}) => {
 				accept = options.approve ?? false;
 				prompts.length = 0;
 				const mock = createMockModel({
-					responses: [{ content: [{ type: "toolCall", name: "bash", arguments: { command } }] }, { content: ["Done"] }],
+					responses: [{
+						content: [{ type: "toolCall", name: "bash", arguments: { command, ...(options.pty && { pty: true }) } }],
+					}, { content: ["Done"] }],
 				});
 				const messages = await agentLoop(
 					[{ role: "user", content: "Run the command", timestamp: Date.now() }],
@@ -182,13 +185,20 @@ describe("unknown Bash command heads at the approval gate", () => {
 				};
 			};
 
-			expect((await run("omp69_startup_fn")).isError).toBe(true);
-			expect(prompts).toHaveLength(1);
-			expect(prompts[0]).not.toContain("is not a command");
+			const startup = await run("omp69_startup_fn");
+			expect(startup.isError).toBe(mode === "always-ask");
+			expect(startup.text).not.toContain("is not a command");
+			expect(prompts).toHaveLength(mode === "yolo" ? 0 : 1);
+			expect(prompts.join("\n")).not.toContain("is not a command");
 
 			expect(await run("printf %s 'k=a;b;c'")).toEqual({ isError: false, text: "k=a;b;c" });
 			expect(prompts).toEqual([]);
 			expect(await run("omp69_startup_fn", { approve: true })).toEqual({ isError: false, text: "startup" });
+
+			const pty = await run("omp69_pty_missing", { pty: true });
+			expect(pty.text).not.toContain("Command not run:");
+			expect(prompts).toHaveLength(mode === "yolo" ? 0 : 1);
+			if (mode === "yolo") expect(pty.text).toContain("omp69_pty_missing");
 
 			expect((await run(
 				"omp69_session_fn() { printf 'function:%s' \"$1\"; }; shopt -s expand_aliases; alias omp69_session_alias='printf alias'",
@@ -261,9 +271,11 @@ describe("unknown Bash command heads at the approval gate", () => {
 			fs.mkdirSync(bin);
 			fs.writeFileSync(path.join(bin, "omp69_retained_exe"), "#!/bin/sh\nprintf retained\n", { mode: 0o700 });
 			expect((await run(`export PATH=${bin}:$PATH`, { approve: true })).isError).toBe(false);
-			expect((await run("omp69_retained_exe")).isError).toBe(true);
-			expect(prompts).toHaveLength(1);
-			expect(prompts[0]).not.toContain("is not a command");
+			const retained = await run("omp69_retained_exe");
+			expect(retained.isError).toBe(mode === "always-ask");
+			expect(retained.text).not.toContain("is not a command");
+			expect(prompts).toHaveLength(mode === "yolo" ? 0 : 1);
+			expect(prompts.join("\n")).not.toContain("is not a command");
 			expect(await run("omp69_retained_exe", { approve: true })).toEqual({ isError: false, text: "retained" });
 		} finally {
 			releaseShellSessions(cwd);
