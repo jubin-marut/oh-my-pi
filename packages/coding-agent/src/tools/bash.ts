@@ -60,6 +60,7 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { toolApprovalScope } from "./approval-scope";
 import { BashRunAccess } from "./bash-access";
+import { type GithubApiReadProof, githubApiReadProof } from "./bash-approval-github-guard";
 import { isBroadGitPushPrompt, isBroadRmForcePrompt, stripLiteralRmForce } from "./bash-approval-guards";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
@@ -948,16 +949,17 @@ function resolveBashPatternDecision(
 	return patternRule?.approval === "bound-fallback" ? { kind: "unmatched", bindExecution: true } : { kind: "unmatched" };
 }
 
-/** Match proven pushes against native invocation occurrences, not the lossy shell-list view. */
-function featurePushPatternScope(
+/** Match proven commands against native invocation occurrences, not the lossy shell-list view. */
+function provenPatternScope(
 	analysis: BashApprovalAnalysis | null,
-	provenPushes: readonly string[],
+	provenCommands: readonly string[],
 	setupCd: string | undefined,
 	dialect: "bash" | "zsh" | null,
+	isBroadPrompt: (match: string) => boolean,
 ) {
 	if (!analysis?.valid || analysis.restrictionIncomplete) return undefined;
 	const counts = new Map<string, number>();
-	for (const text of provenPushes) counts.set(text, (counts.get(text) ?? 0) + 1);
+	for (const text of provenCommands) counts.set(text, (counts.get(text) ?? 0) + 1);
 	const takeOccurrence = (text: string) => {
 		const count = counts.get(text);
 		if (!count) return false;
@@ -970,8 +972,8 @@ function featurePushPatternScope(
 	);
 	if (counts.size) return undefined;
 	// The collector emits several spellings per invocation. Remove only the exact occurrences
-	// contributed by the proven pushes; an identical spelling elsewhere still counts.
-	for (const text of provenPushes) {
+	// contributed by the proven commands; an identical spelling elsewhere still counts.
+	for (const text of provenCommands) {
 		const parsed = analyzeBashApproval(text, dialect ?? undefined);
 		if (!parsed.valid || parsed.restrictionIncomplete) return undefined;
 		for (const segment of parsed.restrictionSegments) counts.set(segment, (counts.get(segment) ?? 0) + 1);
@@ -990,10 +992,57 @@ function featurePushPatternScope(
 		filterRules(rules: readonly BashApprovalPatternRule[]) {
 			return rules.filter(({ approval, match }) =>
 				approval !== "prompt" ||
-				!isBroadGitPushPrompt(match) ||
+				!isBroadPrompt(match) ||
 				!exemptSegments.some(segment => commandMatchesBashApprovalPattern(segment, match)) ||
 				remainingSegments.some(segment => commandMatchesBashApprovalPattern(segment, match)),
 			);
+		},
+	};
+}
+
+const GENERIC_GH_API_METHOD_PROMPT = /^gh api (?:\* )?(?:-X|--method)\*$/u;
+const GENERIC_GH_API_FIELD_PROMPT = /^gh api (?:\* )?(?:-f|-F|--field|--raw-field)\*$/u;
+
+function readOnlyGithubPatternPolicy(
+	analysis: BashApprovalAnalysis | null,
+	dialect: "bash" | "zsh" | null,
+	env: Record<string, string>,
+	cwd: string | undefined,
+) {
+	if (
+		!analysis?.valid || analysis.restrictionIncomplete || analysis.resolutionStateChange ||
+		!Array.isArray(analysis.invocations)
+	) return undefined;
+	let reads: Map<string, GithubApiReadProof> | undefined;
+	let rest: string[] | undefined;
+	let graphql: string[] | undefined;
+	let executable: string | undefined;
+	for (const invocation of analysis.invocations) {
+		const proof = githubApiReadProof(invocation);
+		if (!proof) continue;
+		executable ??= resolveTrustedApprovalExecutable("gh", env.PATH, analysis.invocations.length === 1 ? cwd : undefined, env.HOME);
+		if (!executable || path.basename(executable) !== "gh") return undefined;
+		(reads ??= new Map()).set(invocation.text, proof);
+		if (proof === "rest-get") (rest ??= []).push(invocation.text);
+		else (graphql ??= []).push(invocation.text);
+	}
+	if (!executable || !reads) return undefined;
+	const restScope = rest && provenPatternScope(analysis, rest, undefined, dialect, match => GENERIC_GH_API_METHOD_PROMPT.test(match));
+	const graphqlScope = graphql && provenPatternScope(analysis, graphql, undefined, dialect, match => GENERIC_GH_API_FIELD_PROMPT.test(match));
+	return {
+		reads,
+		executable,
+		filterRules(rules: BashApprovalPatternRule[]): BashApprovalPatternRule[] {
+			const afterRest = restScope ? restScope.filterRules(rules) : rules;
+			const remaining = graphqlScope ? graphqlScope.filterRules(afterRest) : afterRest;
+			if (remaining.length === rules.length) return rules;
+			// Removing a generic prompt must not expose an earlier allow that masks
+			// a separate matching deny or prompt.
+			return [
+				...remaining.filter(rule => rule.approval === "deny"),
+				...remaining.filter(rule => rule.approval === "prompt"),
+				...remaining.filter(rule => rule.approval === "allow"),
+			];
 		},
 	};
 }
@@ -1776,10 +1825,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			policy: "prompt",
 			reason: "Changing shell command resolution or sourcing another script requires approval",
 		} as const;
-		const { session: policy, authority } = this.#patternPolicies();
+		const policies = this.#patternPolicies();
 		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
 		const repairedAnalysis = script.repaired && dialect ? analyzeBashApproval(script.repaired, dialect) : undefined;
 		const extraRestrictionSegments = repairedAnalysis?.restrictionSegments ?? [];
+		const env = shellApprovalEnv(shellConfig.env);
+		const cwd = this.session.cwd;
+		const githubReads = extraRestrictionSegments.length === 0 && !shellConfig.prefix && dialect === "bash"
+			? readOnlyGithubPatternPolicy(analysis, dialect, env, cwd)
+			: undefined;
+		const policy = githubReads
+			? { ...policies.session, rules: githubReads.filterRules(policies.session.rules) }
+			: policies.session;
+		const authority = policies.authority === policies.session
+			? policy
+			: githubReads
+				? { ...policies.authority, rules: githubReads.filterRules(policies.authority.rules) }
+				: policies.authority;
 		const compoundSegments =
 			extraRestrictionSegments.length === 0 ? extractLiteralAndChainFromAnalysis(analysis, allowCompound) : null;
 		const compoundClauses =
@@ -1831,12 +1893,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const sessionPrompt = decision.kind === "prompt" ? decision : undefined;
 		const authorityPrompt = authorityDecision.kind === "prompt" ? authorityDecision : undefined;
 		const prompted = sessionPrompt?.rule.operandPrompt ? sessionPrompt : authorityPrompt ?? sessionPrompt;
-		const env = shellApprovalEnv(shellConfig.env);
-		const cwd = this.session.cwd;
 		const programs = new Map<string, string>();
 		const literals = new Map<string, string>();
 		const literalOperands = new Map<number, ShellLiteralOperand>();
-		let guardedProgram = false;
+		let guardedProgram = !!githubReads;
+		if (githubReads) bindApprovalProgram(programs, "gh", githubReads.executable);
 		let standardPath = false;
 		let conflictingResolution = false;
 		let featurePushModeFallback = false;
@@ -1855,9 +1916,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			baseKind: prompted ? "prompt" : decision.kind,
 			basePromptMatch: prompted?.rule.match,
 			baseAllowMatch: decision.kind === "allow" ? decision.rule?.match : undefined,
+			githubApiReads: githubReads?.reads,
 			reviewFeaturePushPrompts: (provenPushes, setupCd) => {
 				if (extraRestrictionSegments.length > 0) return { kind: "none" };
-				const scope = featurePushPatternScope(analysis, provenPushes, setupCd, dialect);
+				const scope = provenPatternScope(analysis, provenPushes, setupCd, dialect, isBroadGitPushPrompt);
 				if (!scope) return { kind: "none" };
 				for (const { rules, allowedEnvVars } of authority === policy ? [policy] : [authority, policy]) {
 					const remainder = resolveBashPatternDecision(

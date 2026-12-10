@@ -1,4 +1,7 @@
 import * as path from "node:path";
+import type { ApprovalSimpleCommand } from "@oh-my-pi/pi-natives";
+import { GraphQLError } from "graphql/error/GraphQLError.js";
+import { parse } from "graphql/language/parser.js";
 
 export const MUTATION_REASON = "GitHub mutation requires approval";
 const AMBIGUOUS_REASON = "Ambiguous GitHub mutation options require approval";
@@ -36,12 +39,28 @@ const API_SHORT_OPTIONS: Record<string, string> = {
 	R: "repo",
 };
 
+export type GithubApiReadProof = "rest-get" | "graphql-query";
+type ApiAssessment = GithubApiReadProof | typeof MUTATION_REASON | typeof AMBIGUOUS_REASON | undefined;
+
+export function githubApiReadProof(invocation: ApprovalSimpleCommand): GithubApiReadProof | undefined {
+	const { argv, assignNames, globWordIndices, rawWords, strictlyLiteral, unknownWordIndices } = invocation;
+	if (assignNames.length > 0 || argv[0] !== "gh" || argv[1] !== "api") return undefined;
+	const dynamic = unknownWordIndices.length || globWordIndices.length
+		? new Set([...unknownWordIndices, ...globWordIndices])
+		: NO_DYNAMIC_ARGS;
+	if (dynamic.has(0) || dynamic.has(1)) return undefined;
+	const result = inspectApi(argv, dynamic, 2, rawWords);
+	if (result === "rest-get" || (result === "graphql-query" && strictlyLiteral)) return result;
+	return undefined;
+}
+
 /** Defensive only: undefined means no additional restriction, never permission. */
 export function githubMutationApproval(
 	argv: readonly string[],
 	unknown: readonly number[],
 	prWritesOnly = false,
 	onGithubProgram?: () => void,
+	rawWords?: readonly string[],
 ): string | undefined {
 	const dynamic = unknown.length ? new Set(unknown) : NO_DYNAMIC_ARGS;
 	let start = 0;
@@ -54,7 +73,7 @@ export function githubMutationApproval(
 		const executable = path.basename(argv[start]!);
 		if (executable === "gh") {
 			onGithubProgram?.();
-			return inspectGh(argv, dynamic, start + 1, prWritesOnly);
+			return inspectGh(argv, dynamic, start + 1, prWritesOnly, rawWords);
 		}
 		if (executable === "ghx") {
 			if (
@@ -67,7 +86,7 @@ export function githubMutationApproval(
 				return undefined;
 			// ghx prepends gh; the word after -- is a gh subcommand.
 			onGithubProgram?.();
-			return inspectGh(argv, dynamic, start + 4, prWritesOnly);
+			return inspectGh(argv, dynamic, start + 4, prWritesOnly, rawWords);
 		}
 		let next = start + 1;
 		if (executable === "command") {
@@ -102,6 +121,7 @@ function inspectGh(
 	dynamic: ReadonlySet<number>,
 	start: number,
 	prWritesOnly: boolean,
+	rawWords?: readonly string[],
 ): string | undefined {
 	if (prWritesOnly) return inspectInboxGhPr(argv, dynamic, start);
 	let index = start;
@@ -120,7 +140,10 @@ function inspectGh(
 		else break;
 	}
 	if (dynamic.has(index)) return undefined;
-	if (argv[index] === "api") return inspectApi(argv, dynamic, index + 1);
+	if (argv[index] === "api") {
+		const result = inspectApi(argv, dynamic, index + 1, rawWords);
+		return result === MUTATION_REASON || result === AMBIGUOUS_REASON ? result : undefined;
+	}
 	if (argv[index] !== "pr") return undefined;
 	index++;
 	while (index < argv.length && !dynamic.has(index)) {
@@ -240,128 +263,115 @@ function inspectInboxGhPr(argv: readonly string[], dynamic: ReadonlySet<number>,
 	return ambiguous || !hasSubcommand ? AMBIGUOUS_REASON : MUTATION_REASON;
 }
 
-/** Returns true only when `doc` is a syntactically read-only GraphQL query document (no top-level mutation/subscription). */
+/** Parse executable definitions, not keywords in names, comments, or strings. */
 function isReadOnlyGraphqlDocument(doc: string): boolean {
-	let depth = 0;
-	let sawQueryOrShorthand = false;
-	let i = 0;
-	while (i < doc.length) {
-		const ch = doc[i]!;
-		if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === ",") {
-			i++;
-			continue;
-		}
-		if (ch === "#") {
-			const nl = doc.indexOf("\n", i);
-			i = nl === -1 ? doc.length : nl + 1;
-			continue;
-		}
-		if (ch === '"') {
-			if (doc.startsWith('"""', i)) {
-				i += 3;
-				while (i < doc.length) {
-					if (doc[i] === "\\" && doc.startsWith('\\"""', i)) {
-						i += 4;
-						continue;
-					}
-					if (doc.startsWith('"""', i)) {
-						i += 3;
-						break;
-					}
-					i++;
-				}
-			} else {
-				i++;
-				while (i < doc.length) {
-					if (doc[i] === "\\") {
-						i += 2;
-						continue;
-					}
-					if (doc[i] === '"') {
-						i++;
-						break;
-					}
-					i++;
-				}
-			}
-			continue;
-		}
-		if (ch === "{") {
-			if (depth === 0) sawQueryOrShorthand = true;
-			depth++;
-			i++;
-			continue;
-		}
-		if (ch === "}") {
-			if (depth === 0) return false;
-			depth--;
-			i++;
-			continue;
-		}
-		if (depth === 0 && /[A-Za-z_]/u.test(ch)) {
-			let end = i + 1;
-			while (end < doc.length && /[A-Za-z0-9_]/u.test(doc[end]!)) end++;
-			const word = doc.slice(i, end);
-			if (word === "mutation" || word === "subscription") return false;
-			if (word === "query") sawQueryOrShorthand = true;
-			i = end;
-			continue;
-		}
-		i++;
+	try {
+		const { definitions } = parse(doc, { noLocation: true, maxTokens: 4096 });
+		return (
+			definitions[0]?.kind === "OperationDefinition" &&
+			definitions.every(def => def.kind === "FragmentDefinition" ||
+				(def.kind === "OperationDefinition" && def.operation === "query"))
+		);
+	} catch (error) {
+		if (error instanceof GraphQLError || error instanceof RangeError) return false;
+		throw error;
 	}
-	return depth === 0 && sawQueryOrShorthand;
 }
 
-function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start: number): string | undefined {
+// Only ordinary named parameter substitutions keep this a single quoted word.
+// In particular, $@ and array expansions can create more than one argument.
+const SINGLE_QUOTED_EXPANSION = /^"(?:[^"\\$`]|\\["\\$`]|\\\n|\$(?:[A-Za-z_][A-Za-z_0-9]*|\{[A-Za-z_][A-Za-z_0-9]*\}))*"$/u;
+
+function isDynamicApiEndpoint(raw: string): boolean {
+	// A literal non-option prefix keeps any pathname matches positional too.
+	return (/^"[/A-Za-z0-9_]/u.test(raw) && SINGLE_QUOTED_EXPANSION.test(raw)) ||
+		(/^[A-Za-z0-9_/][^$`\\]*$/u.test(raw) && !/\{[^}]*?(?:,|\.\.)[^}]*\}/u.test(raw));
+}
+
+const GRAPHQL_OUTPUT_OPTIONS: Record<string, true> = {
+	"allow-escape-sequences": true,
+	include: true,
+	jq: true,
+	paginate: true,
+	silent: true,
+	slurp: true,
+	template: true,
+};
+const TYPED_FIELD_PLACEHOLDER = /\{(?:owner|repo|branch)\}|:(?:owner|repo|branch)\b/u;
+
+function inspectApi(
+	argv: readonly string[],
+	dynamic: ReadonlySet<number>,
+	start: number,
+	rawWords?: readonly string[],
+): ApiAssessment {
 	let method: string | undefined;
-	let implicitBody = false;
-	let hasInput = false;
+	let hasBodyOption = false;
+	let graphqlOptionsOnly = dynamic.size === 0;
+	let queryDocuments: string[] | undefined;
 	let ambiguous = false;
 	let terminated = false;
-	const positionals: string[] = [];
-	const queryValues: string[] = [];
-	let dynamicQuery = false;
-	const recordField = (name: string, value: string, valueIndex: number) => {
-		implicitBody = true;
-		if (!value.startsWith("query=")) return;
-		const body = value.slice(6);
-		if (dynamic.has(valueIndex) || (name === "field" && body.startsWith("@"))) {
-			dynamicQuery = true;
+	let help = false;
+	let endpoint: string | undefined;
+	let multiplePositionals = false;
+	const recordEndpoint = (arg: string) => {
+		if (endpoint !== undefined) multiplePositionals = true;
+		else endpoint = arg;
+	};
+	const recordOption = (name: string, value: string | undefined, valueIndex: number) => {
+		if (value === undefined || (dynamic.has(valueIndex) && !SINGLE_QUOTED_EXPANSION.test(rawWords?.[valueIndex] ?? ""))) {
+			ambiguous = true;
 			return;
 		}
-		queryValues.push(body);
+		if (name === "method") {
+			if (dynamic.has(valueIndex) || !value) ambiguous = true;
+			else method = value;
+		} else if (name === "input") {
+			hasBodyOption = true;
+			graphqlOptionsOnly = false;
+		} else if (name === "field" || name === "raw-field") {
+			hasBodyOption = true;
+			if (!graphqlOptionsOnly || !value.startsWith("query=")) {
+				graphqlOptionsOnly = false;
+				return;
+			}
+			const body = value.slice(6);
+			if (name === "field" && (body.startsWith("@") || TYPED_FIELD_PLACEHOLDER.test(body))) {
+				graphqlOptionsOnly = false;
+			} else {
+				(queryDocuments ??= []).push(body);
+			}
+		} else if (!Object.hasOwn(GRAPHQL_OUTPUT_OPTIONS, name)) {
+			graphqlOptionsOnly = false;
+		}
 	};
 	for (let index = start; index < argv.length; index++) {
 		const arg = argv[index]!;
 		if (terminated) {
-			if (dynamic.has(index)) ambiguous = true;
-			positionals.push(arg);
+			recordEndpoint(arg);
 			continue;
 		}
 		if (dynamic.has(index)) {
-			// A positional URL with a query string (e.g. repos/.../trees/main?recursive=1) has `?`
-			// flagged as a glob metacharacter, but cannot expand to a leading `-` option flag.
-			if (!/^[-*?[]/u.test(arg) && !arg.includes("$") && !arg.includes("`")) {
-				positionals.push(arg);
-				continue;
-			}
-			ambiguous = true;
+			if (!isDynamicApiEndpoint(rawWords?.[index] ?? "")) ambiguous = true;
+			else recordEndpoint(arg);
 			continue;
 		}
 		if (arg === "--") {
 			terminated = true;
 			continue;
 		}
-		if (arg === "--help" || arg === "-h") return undefined;
 		if (!arg.startsWith("-") || arg === "-") {
-			positionals.push(arg);
+			recordEndpoint(arg);
 			continue;
 		}
 		if (arg.startsWith("--")) {
 			const equals = arg.indexOf("=");
 			const name = arg.slice(2, equals === -1 ? undefined : equals);
-			if (Object.hasOwn(API_BOOLEAN_OPTIONS, name)) {
-				if (equals !== -1 && !/^(?:true|false)$/u.test(arg.slice(equals + 1))) ambiguous = true;
+			if (name === "help" || Object.hasOwn(API_BOOLEAN_OPTIONS, name)) {
+				const value = equals === -1 ? "true" : arg.slice(equals + 1);
+				if (!/^(?:true|false)$/u.test(value)) ambiguous = true;
+				else if (name === "help") help = value === "true";
+				if (!Object.hasOwn(GRAPHQL_OUTPUT_OPTIONS, name)) graphqlOptionsOnly = false;
 				continue;
 			}
 			if (!Object.hasOwn(API_VALUE_OPTIONS, name)) {
@@ -369,33 +379,22 @@ function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start
 				continue;
 			}
 			const valueIndex = equals === -1 ? ++index : index;
-			const value = equals === -1 ? argv[valueIndex] : arg.slice(equals + 1);
-			if (value === undefined) {
-				ambiguous = true;
-				continue;
-			}
-			if (name === "method") {
-				if (dynamic.has(valueIndex) || !value) ambiguous = true;
-				else method = value;
-			}
-			if (name === "input") {
-				implicitBody = true;
-				hasInput = true;
-			} else if (name === "field" || name === "raw-field") {
-				recordField(name, value, valueIndex);
-			}
+			recordOption(name, equals === -1 ? argv[valueIndex] : arg.slice(equals + 1), valueIndex);
 			continue;
 		}
 		// pflag short options cluster until an option consumes the remaining
 		// suffix (or the following argv word). In -f-XDELETE, -XDELETE is data.
 		for (let offset = 1; offset < arg.length; offset++) {
 			const short = arg[offset]!;
-			if (short === "h") return undefined;
-			if (short === "i") {
-				if (arg[offset + 1] === "=") {
-					if (!/^(?:true|false)$/u.test(arg.slice(offset + 2))) ambiguous = true;
-					break;
+			if (short === "h" || short === "i") {
+				const attached = arg[offset + 1] === "=";
+				const value = attached ? arg.slice(offset + 2) : "true";
+				if (!/^(?:true|false)$/u.test(value)) ambiguous = true;
+				else if (short === "h") {
+					help = value === "true";
+					graphqlOptionsOnly = false;
 				}
+				if (attached) break;
 				continue;
 			}
 			const name = Object.hasOwn(API_SHORT_OPTIONS, short) ? API_SHORT_OPTIONS[short] : undefined;
@@ -403,29 +402,21 @@ function inspectApi(argv: readonly string[], dynamic: ReadonlySet<number>, start
 				ambiguous = true;
 				break;
 			}
-			const attached = arg.slice(offset + 1).replace(/^=/u, "");
-			const valueIndex = offset + 1 < arg.length ? index : ++index;
-			const value = offset + 1 < arg.length ? attached : argv[valueIndex];
-			if (value === undefined) ambiguous = true;
-			else if (name === "method") {
-				if (dynamic.has(valueIndex) || !value) ambiguous = true;
-				else method = value;
-			} else if (name === "field" || name === "raw-field") {
-				recordField(name, value, valueIndex);
-			}
+			const attached = offset + 1 < arg.length;
+			const valueIndex = attached ? index : ++index;
+			recordOption(name, attached ? arg.slice(offset + 1).replace(/^=/u, "") : argv[valueIndex], valueIndex);
 			break;
 		}
 	}
 	if (ambiguous) return AMBIGUOUS_REASON;
-	const isReadOnlyGraphql =
-		positionals.length === 1 &&
-		/^\/?graphql$/u.test(positionals[0]!) &&
-		!hasInput &&
-		!dynamicQuery &&
-		queryValues.length === 1 &&
-		(method === undefined || method === "POST" || Object.hasOwn(READ_METHODS, method)) &&
-		isReadOnlyGraphqlDocument(queryValues[0]!);
-	if (isReadOnlyGraphql) return undefined;
-	if (method !== undefined) return Object.hasOwn(READ_METHODS, method) ? undefined : MUTATION_REASON;
-	return implicitBody ? MUTATION_REASON : undefined;
+	if (help) return undefined;
+	if (endpoint === "graphql" && !multiplePositionals) {
+		if (method === undefined && graphqlOptionsOnly && queryDocuments?.every(isReadOnlyGraphqlDocument)) return "graphql-query";
+		return method !== undefined || hasBodyOption ? MUTATION_REASON : undefined;
+	}
+	if (method !== undefined && !Object.hasOwn(READ_METHODS, method)) return MUTATION_REASON;
+	if (hasBodyOption) return method === undefined ? MUTATION_REASON : undefined;
+	return endpoint !== undefined && !multiplePositionals && (method === undefined || method === "GET")
+		? "rest-get"
+		: undefined;
 }
