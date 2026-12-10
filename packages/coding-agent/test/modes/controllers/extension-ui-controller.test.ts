@@ -25,14 +25,13 @@ import type { InteractiveModeContext } from "../../../src/modes/types";
 import { builtinCredentialSecretEntries } from "../../../src/secrets";
 import { SecretObfuscator } from "../../../src/secrets/obfuscator";
 import {
-	APPROVAL_TIMEOUT_INBOX_STEER,
 	APPROVAL_TIMEOUT_STOP_STEER,
 	ToolApprovalTimeoutError,
 	requestApproval,
 } from "../../../src/tools/approval";
 import type { ToolSession } from "../../../src/tools";
 import { AskTool } from "../../../src/tools/ask";
-import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../../src/tools/settings";
+import { cfgToolsApprovalTimeout } from "../../../src/tools/settings";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -1008,58 +1007,6 @@ describe("ExtensionUiController tool approval", () => {
 		expect(h.approvalSlot()).toBe(false);
 	});
 
-	it("shares one timeout recovery between ask forms and approvals until genuine input or an answer", async () => {
-		const h = makeHarness();
-		const steer = vi.fn(async () => {});
-		h.ctx.session.steer = steer;
-		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
-		const tool = new AskTool({
-			hasUI: true,
-			settings: Settings.isolated({ "ask.timeout": 0.01, "ask.timeoutRouteToInbox": true, "ask.notify": "off" }),
-			getAgentSession: () => h.ctx.session,
-		} as ToolSession);
-		const abort = vi.fn();
-		const ask = (formDialog: ExtensionUIContext["formDialog"]) =>
-			tool.execute("ask", { html: formHtml }, undefined, undefined, {
-				hasUI: true,
-				ui: { formDialog },
-				abort,
-			} as AgentToolContext);
-		const approvalTimesOut = () =>
-			expect(h.controller.showCollabAwareApproval(prompt)).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
-		h.agent.appendMessage({ role: "user", content: "continue", timestamp: 1 });
-		const pending = ask((html, options) => {
-			const presented = h.controller.showFormDialog(html, options);
-			now += 10;
-			return presented;
-		});
-		expect((await pending).details).toEqual({
-			answers: [],
-			timedOut: true,
-		});
-		expect(steer).toHaveBeenCalledTimes(1);
-		expect(steer).toHaveBeenLastCalledWith(expect.stringContaining("Not answered in time"), undefined, {
-			attribution: "agent",
-		});
-		for (const message of [
-			{ role: "user", content: "agent steer", attribution: "agent", timestamp: 2 },
-			{ role: "user", content: "synthetic input", synthetic: true, timestamp: 3 },
-			{ role: "user", content: "fleet mail", parentIrc: { from: "parent", body: "mail" }, timestamp: 4 },
-		] as const) {
-			h.agent.appendMessage(message);
-		}
-		await expect(ask(async () => undefined)).rejects.toThrow("Ask tool was cancelled by the user");
-		await approvalTimesOut();
-		expect(steer).toHaveBeenCalledTimes(1);
-
-		h.agent.appendMessage({ role: "user", content: "continue", timestamp: 1 });
-		await approvalTimesOut();
-		expect(steer).toHaveBeenCalledTimes(2);
-		expect((await ask(async () => ({ data: { db: "postgres" } }))).details?.answers[0]?.answer).toBe("Postgres");
-		await approvalTimesOut();
-		expect(steer).toHaveBeenCalledTimes(3);
-	});
-
 	it("rejects tools.approvalTimeout values that would round to no deadline or overflow the timer", () => {
 		for (const value of ["60", -1, 0.0004, 2_147_484, 3_000_000, Number.POSITIVE_INFINITY]) {
 			expect(() => Settings.isolated({ "tools.approvalTimeout": value })).toThrow("Invalid tools.approvalTimeout");
@@ -1069,17 +1016,13 @@ describe("ExtensionUiController tool approval", () => {
 		}
 	});
 
-	it.each([
-		[true, APPROVAL_TIMEOUT_INBOX_STEER],
-		[false, APPROVAL_TIMEOUT_STOP_STEER],
-	] as const)("routes timeout recovery with exact safe steer text (routeToInbox=%s)", async (routeToInbox, text) => {
+	it("releases the approval overlay and steers independent work without exposing the private command", async () => {
 		const h = makeHarness();
 		const steer = vi.fn(async (text: string, _images, opts) => {
 			h.agent.steer({ role: "user", content: text, attribution: opts?.attribution, timestamp: Date.now() });
 		}) as Mock<InteractiveModeContext["session"]["steer"]>;
 		h.ctx.session.steer = steer;
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
-		cfgToolsApprovalTimeoutRouteToInbox.override(h.ctx.settings, routeToInbox);
 		const secret = "SECRET_APPROVAL_ARGS_9371";
 		const sensitivePrompt = { ...prompt, full: `${prompt.full}\nArgs: ${secret}`, compact: `Command: ${secret}` };
 		const error = await h.controller.showCollabAwareApproval(sensitivePrompt).catch(error => error);
@@ -1088,7 +1031,7 @@ describe("ExtensionUiController tool approval", () => {
 		await flushMicrotasks();
 		expect(h.approvalSlot()).toBe(false);
 		expect(steer).toHaveBeenCalledTimes(1);
-		expect(steer).toHaveBeenCalledWith(text, undefined, { attribution: "agent" });
+		expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_STOP_STEER, undefined, { attribution: "agent" });
 		expect(steer.mock.calls[0]![0]).not.toContain(secret);
 		expect(steer.mock.calls[0]![0]).not.toContain(prompt.full);
 		expect(steer.mock.calls[0]![0]).not.toContain("rm -rf build");
@@ -1281,13 +1224,12 @@ describe("ExtensionUiController hook dialogs", () => {
 		const tool = new AskTool({
 			hasUI: true,
 			settings: Settings.isolated({ "ask.timeout": 0.01, "ask.timeoutRouteToInbox": true, "ask.notify": "off" }),
-			getAgentSession: () => h.ctx.session,
 		} as ToolSession);
 		const context = {
 			hasUI: true,
 			ui: { editor: h.controller.showHookEditor.bind(h.controller), timeoutStartsOnPresentation: true },
 			abort: vi.fn(),
-		} as AgentToolContext;
+		} as unknown as AgentToolContext;
 		const ask = (signal?: AbortSignal) =>
 			tool.execute(
 				"ask-editor",
@@ -1310,7 +1252,7 @@ describe("ExtensionUiController hook dialogs", () => {
 			expect(h.ctx.hookEditor).toBeDefined();
 			vi.advanceTimersByTime(10);
 			expect((await timed).details).toEqual({ answers: [], timedOut: true });
-			expect(steer).toHaveBeenCalledTimes(1);
+			expect(steer).not.toHaveBeenCalled();
 			expect(h.ctx.hookEditor).toBeUndefined();
 
 			const abort = new AbortController();
@@ -1325,7 +1267,7 @@ describe("ExtensionUiController hook dialogs", () => {
 			expect(h.ctx.hookEditor).toBeDefined();
 			next.abort();
 			expect(await following).toBeUndefined();
-			expect(steer).toHaveBeenCalledTimes(1);
+			expect(steer).not.toHaveBeenCalled();
 		} finally {
 			vi.useRealTimers();
 		}

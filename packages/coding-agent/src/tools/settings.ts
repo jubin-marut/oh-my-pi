@@ -523,7 +523,7 @@ export const cfgToolsApprovalTimeoutRouteToInbox = register({
 		group: "Approvals",
 		label: "Route Approval Timeouts to Inbox",
 		description:
-			"When true (default), timed-out tool approvals steer the agent to send Inbox a durable ask. Set false for Inbox itself to steer STOP without self-asking.",
+			"Notify the configured timeout handler when an interactive approval times out. Does not authorize the call.",
 	},
 });
 

@@ -41,14 +41,13 @@ import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../sessi
 import { promptTimeoutRecovery } from "../../session/prompt-timeout-recovery";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import {
-	APPROVAL_TIMEOUT_INBOX_STEER,
 	APPROVAL_TIMEOUT_STOP_STEER,
 	approvalAnswerForChoice,
 	approvalChoiceLabels,
 	approvalOnceLabel,
 	ToolApprovalTimeoutError,
 } from "../../tools/approval";
-import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../tools/settings";
+import { cfgToolsApprovalTimeout } from "../../tools/settings";
 import {
 	cardQuestion,
 	choiceValue,
@@ -595,7 +594,10 @@ export class ExtensionUiController {
 				knownSteering = new Set(current);
 			}
 		});
-		const rawTimeoutSec = cfgToolsApprovalTimeout.get(this.ctx.settings);
+		const rawTimeoutSec = !cfgToolsApprovalTimeout.isConfigured(this.ctx.settings)
+			&& session.extensionRunner?.hasHandlers("prompt_timeout")
+			? 120
+			: cfgToolsApprovalTimeout.get(this.ctx.settings);
 		const configuredTimeoutMs =
 			typeof rawTimeoutSec === "number" && Number.isFinite(rawTimeoutSec) && rawTimeoutSec > 0
 				? Math.round(rawTimeoutSec * 1000)
@@ -691,10 +693,9 @@ export class ExtensionUiController {
 				}),
 			);
 			if (timedOut && !dialogOptions?.signal?.aborted && !steered.signal.aborted) {
-				const routeToInbox = cfgToolsApprovalTimeoutRouteToInbox.get(this.ctx.settings);
 				promptTimeoutRecovery.queue(
 					session,
-					routeToInbox ? APPROVAL_TIMEOUT_INBOX_STEER : APPROVAL_TIMEOUT_STOP_STEER,
+					APPROVAL_TIMEOUT_STOP_STEER,
 					() => this.ctx.showWarning("Tool approval timeout recovery could not be queued."),
 				);
 				throw new ToolApprovalTimeoutError();

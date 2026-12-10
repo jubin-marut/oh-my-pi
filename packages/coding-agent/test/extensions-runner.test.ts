@@ -65,7 +65,6 @@ import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-ag
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import {
-	APPROVAL_TIMEOUT_INBOX_STEER,
 	APPROVAL_TIMEOUT_STOP_STEER,
 	ToolApprovalTimeoutError,
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
@@ -1903,7 +1902,11 @@ describe("ExtensionRunner", () => {
 				"tools.approvalTimeout": 0.02,
 			});
 			vi.spyOn(settings, "getAgentDir").mockReturnValue(tempDir.path());
-			const { runner } = await setup({ "approval-events.ts": approvalEvents }, { settings });
+			const { runner } = await setup({
+				"approval-events.ts": approvalEvents,
+				"prompt-timeout.ts": ext(`pi.on("prompt_timeout", () => {});`),
+			}, { settings });
+			const emit = vi.spyOn(runner, "emit");
 			const cancel = vi.fn();
 			runner.setToolCallPreflight({ before: async () => undefined, cancel });
 			const grantSessionSpy = vi.spyOn(runner, "grantSessionApproval");
@@ -1936,6 +1939,10 @@ describe("ExtensionRunner", () => {
 					.catch(error => error);
 				expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
 				expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
+				expect(emit.mock.calls.filter(([event]) => event.type === "prompt_timeout")).toHaveLength(call);
+				expect(emit).toHaveBeenCalledWith(expect.objectContaining({
+					type: "prompt_timeout", kind: "approval", toolCallId: `call-timeout-${call}`,
+				}));
 				expect(rec.slice((call - 1) * 2)).toEqual([
 					expect.objectContaining({ type: "tool_approval_requested" }),
 					expect.objectContaining({
@@ -2021,7 +2028,7 @@ describe("ExtensionRunner", () => {
 			expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
 			expect(approve.mock.calls[0]![0].full).toContain(secret);
 			expect(steer).toHaveBeenCalledTimes(1);
-			expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_INBOX_STEER, undefined, { attribution: "agent" });
+			expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_STOP_STEER, undefined, { attribution: "agent" });
 			expect(cancel).toHaveBeenCalledTimes(1);
 			expect(cancel).toHaveBeenCalledWith("call-profile-timeout");
 			expect(execute).not.toHaveBeenCalled();
@@ -2123,7 +2130,6 @@ describe("ExtensionRunner", () => {
 			expect(approve.mock.calls[0]![0].full).toContain(secret);
 			expect(steer).toHaveBeenCalledTimes(1);
 			expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_STOP_STEER, undefined, { attribution: "agent" });
-			expect(steer).not.toHaveBeenCalledWith(APPROVAL_TIMEOUT_INBOX_STEER, undefined, { attribution: "agent" });
 			const recovery = agent.peekSteeringQueue();
 			expect(recovery).toMatchObject([{ role: "user", content: APPROVAL_TIMEOUT_STOP_STEER, attribution: "agent" }]);
 			expect(cancel).toHaveBeenCalledTimes(1);

@@ -16,6 +16,7 @@ import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" 
 import {
 	approvalRestrictions,
 	denyError,
+	formatApprovalPrompt,
 	recordApprovalGrant,
 	requestApproval,
 	resolveApproval,
@@ -31,7 +32,7 @@ import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
-import { cfgToolInterceptorEnabled, cfgToolInterceptorRules } from "../../tools/settings";
+import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, cfgToolsApprovalTimeoutRouteToInbox } from "../../tools/settings";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "../../session/tool-approval-records";
 import { appendApprovalPromptLog } from "../../session/approval-prompt-log";
@@ -644,6 +645,31 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					err instanceof Error ? err.message : "approval aborted",
 					err instanceof ToolApprovalTimeoutError ? "timed_out" : undefined,
 				);
+				if (
+					err instanceof ToolApprovalTimeoutError &&
+					sessionId &&
+					approvalSettings &&
+					cfgToolsApprovalTimeoutRouteToInbox.get(approvalSettings) &&
+					this.runner.hasHandlers("prompt_timeout")
+				) {
+					const clean = secrets?.sanitizeText ?? this.runner.approvalTextSanitizer ?? ((text: string) => text);
+					const command = resolvedArgs && typeof resolvedArgs === "object" && "command" in resolvedArgs
+						? resolvedArgs.command : undefined;
+					const intent = context?.toolCall?.intent;
+					void this.runner.emit({
+						type: "prompt_timeout",
+						kind: "approval",
+						sessionId,
+						toolCallId,
+						toolName,
+						cwd: this.runner.cwd ?? process.cwd(),
+						question: privateApproval
+							? `Approval for ${toolName} timed out; private arguments are not transferable.`
+							: clean(formatApprovalPrompt(this.tool, observableArgs, reason)),
+						...(intent ? { intent: clean(intent) } : {}),
+						...(!privateApproval && typeof command === "string" && clean(command) === command ? { command } : {}),
+					});
+				}
 				cancelPreflight();
 				throw err;
 			}
