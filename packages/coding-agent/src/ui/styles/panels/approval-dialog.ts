@@ -51,7 +51,8 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 			while (entries[firstPrompt]?.segment === "✓") firstPrompt++;
 			const prompted = entries[firstPrompt]?.segment === "?";
 			const prelude = entries.slice(0, command);
-			const contextRows = prelude.filter(entry => entry.explanationPrefix === undefined).length;
+			// Reserve one row for the description before keeping extra allowed segments.
+			const contextRows = prelude.filter(entry => entry.explanationPrefix === undefined).length + 1;
 			const allowed = prompted ? firstPrompt - command - 1 : 0;
 			const required = prompted ? 2 : 1;
 			if (contextRows + allowed + required > DETAIL_ROWS) {
@@ -92,7 +93,7 @@ defineRolePainter("col", "omp.editor.ask.approval", (node, cx): Block => {
 				total + (entry.explanationPrefix === undefined ? (entry.wraps ? wrap(entry.text, width).length : 1) : 0),
 			0,
 		);
-		const explanationBudget = term.expanded ? undefined : Math.max(0, DETAIL_ROWS - detailRows);
+		const explanationBudget = term.expanded ? undefined : Math.max(1, DETAIL_ROWS - detailRows);
 		for (let i = 0; i < entries.length; i++) {
 			const entry = entries[i]!;
 			if (entry.explanationPrefix === undefined) {

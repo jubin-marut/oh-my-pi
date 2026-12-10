@@ -661,6 +661,25 @@ describe("ExtensionUiController tool approval", () => {
 		return { h, pending };
 	}
 
+	it("shows the Bash description above the policy reason and raw command", async () => {
+		const h = makeHarness(80);
+		const command = "touch scratch.txt";
+		const pending = requestApproval(
+			{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
+			{ name: "bash", approval: "exec", formatApprovalDetails: () => `Command: ${command}` },
+			{ command, approval_summary: "Creates an empty scratch file; delete the file to undo it." },
+			{ reason: "Execution needs approval" },
+		);
+		try {
+			const contents = h.screen().split("\n").map(row => row.slice(2, -2).trim()).join(" ");
+			expect(contents).toMatch(/Agent's description: Creates an empty scratch file; delete the file to undo it\.\s+Reason: Execution needs approval\s+Command: touch scratch\.txt/);
+		} finally {
+			h.press("escape");
+			expect(await pending).toBe("deny");
+			h.term.dispose();
+		}
+	});
+
 	it.each([
 		[60, "lines"],
 		[80, "lines"],
@@ -691,7 +710,7 @@ describe("ExtensionUiController tool approval", () => {
 		const first = h.screen().split("\n");
 		expect(first.every(row => visibleWidth(row) <= columns)).toBe(true);
 		expect(first.join("\n")).toContain("Intent: TL;DR:");
-		const explanationRows = first.slice(2, 6).map(row => row.slice(2, -3).trimEnd());
+		const explanationRows = first.slice(3, 6).map(row => row.slice(2, -3).trimEnd());
 		expect(explanationRows.slice(1).every(row => row.startsWith("  "))).toBe(true);
 		expect(explanationRows.some(row => row.trim() === "removing")).toBe(false);
 		expect(first.join("\n")).toContain("… (more in chat)");
@@ -730,7 +749,7 @@ describe("ExtensionUiController tool approval", () => {
 					}
 					expect(prompt.explanation).toEqual({
 						start: mode === "expand" ? 3 : 1,
-						lines: ["Intent: Apply fix", "  Scope: scratch"],
+						lines: ["What this does: No explanation provided by the agent", "Intent: Apply fix", "  Scope: scratch"],
 					});
 					return h.controller.showCollabAwareApproval(prompt);
 				},
@@ -755,18 +774,23 @@ describe("ExtensionUiController tool approval", () => {
 			const mirrored = requestGuestUi.mock.calls[0]![0];
 			if (mirrored.kind !== "select") throw new Error("Expected a collaboration selector");
 			expect(mirrored.title.includes(fake), "guest title credential stays private").toBe(false);
+			expect(mirrored.title).toContain("Scope: scratch");
 			// This is the same selector seam CollabGuest uses for a mirrored approval.
 			guestPending = guest.controller.showHookSelector(mirrored.title, mirrored.options, undefined, { kind: "permission" });
 			for (const rows of [h.screen().split("\n"), guest.screen().split("\n")]) {
 				const screen = rows.join("\n");
 				expect(screen.includes(fake), "rendered credential stays private").toBe(false);
 				expect(screen).toContain("Intent: Apply fix");
-				expect(screen).toContain("Scope: scratch");
+				if (mode === "remove") expect(screen).toContain("Scope: scratch");
 				expect(screen).toContain("Reason: Approval needed");
 				expect(screen).toContain("Reason continuation");
 				expect(screen).toContain("Command:");
 				expect(screen).toContain("? rm -rf scratch (requires approval)");
 				expect(rows.every(row => visibleWidth(row) <= columns)).toBe(true);
+			}
+			if (mode === "expand") {
+				h.press("ctrl+o");
+				expect(h.screen()).toContain("Scope: scratch");
 			}
 			h.press("escape");
 			guest.press("escape");

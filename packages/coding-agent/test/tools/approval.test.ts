@@ -95,6 +95,8 @@ const denied = (match: string) =>
 const prompted = (match: string) =>
 	({ tier: "exec", override: true, policy: "prompt", reason: `Prompt required by bash pattern: ${match}` }) as const;
 
+const NO_DESCRIPTION = "What this does: No explanation provided by the agent";
+
 function recordingUi() {
 	const prompts: ApprovalPrompt[] = [];
 	const ui = {
@@ -225,12 +227,13 @@ describe("approval prompt formatting", () => {
 		expect(formatApprovalPrompt(subject, {}, "Needs confirmation").split("\n")).toEqual([
 			"Allow tool: mcp__server__dangerous",
 			"Origin: MCP server tool",
+			NO_DESCRIPTION,
 			"Reason: Needs confirmation",
 			"Path: /tmp/out",
 			"Content:",
 			"hello",
 		]);
-		expect(formatApprovalPrompt(tool("mcp__server__safe", "read"), {})).toBe("Allow tool: mcp__server__safe");
+		expect(formatApprovalPrompt(tool("mcp__server__safe", "read"), {})).toBe(`Allow tool: mcp__server__safe\n${NO_DESCRIPTION}`);
 	});
 
 	it("the dialog's compact prompt summarizes the details to one row, keeping origin, reason, and appendix", async () => {
@@ -241,6 +244,7 @@ describe("approval prompt formatting", () => {
 		expect(prompts[0]!.compact.split("\n")).toEqual([
 			"Allow tool: mcp__server__write",
 			"Origin: MCP server tool",
+			NO_DESCRIPTION,
 			"Reason: Critical pattern",
 			// A label alone takes its body's first line; `…` marks the lines left out.
 			"Path: /tmp/out · Content: secret …",
@@ -251,7 +255,7 @@ describe("approval prompt formatting", () => {
 		// A detail that fits on its row is shown as is, without an ellipsis.
 		const push = tool("bash", "exec", () => ["Command: git push"]);
 		await requestApproval(ui, push, {});
-		expect(prompts[1]!.compact).toBe("Allow tool: bash\nCommand: git push");
+		expect(prompts[1]!.compact).toBe(`Allow tool: bash\n${NO_DESCRIPTION}\nCommand: git push`);
 	});
 
 	it("shows decoded manifests through MCP registrations and MCP fallback", () => {
@@ -302,7 +306,7 @@ describe("approval prompt formatting", () => {
 		(details, suffix) => {
 			const subject = tool("mcp__server__run", undefined, () => details);
 			expect(formatApprovalPrompt(subject, { hidden: "x" })).toBe(
-				`Allow tool: mcp__server__run\nOrigin: MCP server tool${suffix}`,
+				`Allow tool: mcp__server__run\nOrigin: MCP server tool\n${NO_DESCRIPTION}${suffix}`,
 			);
 		},
 	);
@@ -351,11 +355,12 @@ describe("sloppy edit approval", () => {
 
 	it("shows files from sloppy section headers only", () => {
 		expect(formatApprovalPrompt(editTool, { input: section("src/config.go", "[local://notes]") })).toBe(
-			"Allow tool: edit\nFile: src/config.go",
+			`Allow tool: edit\n${NO_DESCRIPTION}\nFile: src/config.go`,
 		);
 		const input = `${section("local://notes")}\n${section("src/config.go")}`;
 		expect(promptLines(editTool, { input })).toEqual([
 			"Allow tool: edit",
+			NO_DESCRIPTION,
 			"File: local://notes",
 			"File: src/config.go",
 		]);
@@ -1286,6 +1291,7 @@ describe("approval explanations", () => {
 		const expected = [
 			"Allow tool: mcp__deploy",
 			"Origin: MCP server tool",
+			NO_DESCRIPTION,
 			"Intent: Deploy the fix",
 			"  Scope: staging only",
 			"  Risk: reversible",
@@ -1294,21 +1300,81 @@ describe("approval explanations", () => {
 		expect(prompts[0]).toEqual({
 			full: expected,
 			compact: expected,
-			explanation: { start: 2, lines: ["Intent: Deploy the fix", "  Scope: staging only", "  Risk: reversible"] },
+			explanation: { start: 2, lines: [NO_DESCRIPTION, "Intent: Deploy the fix", "  Scope: staging only", "  Risk: reversible"] },
 		});
 	});
 
-	it.each(["", " \t\n\r\n "])("omits a blank explanation %j", async intent => {
+	it.each([undefined, "", " \t\n\r\n ", "\x1b[2J\x07\u202e"])("shows a neutral fallback for a missing or empty summary %j", async approval_summary => {
 		const { ui, prompts } = recordingUi();
-		await requestApproval(ui, tool("test"), {}, { intent });
-		expect(prompts[0]).toEqual({ full: "Allow tool: test", compact: "Allow tool: test" });
+		await requestApproval(ui, tool("bash", "exec", () => ["Command: mystery"]), { approval_summary });
+		expect(prompts[0]!.full.split("\n")).toEqual(["Allow tool: bash", NO_DESCRIPTION, "Command: mystery"]);
+	});
+
+	it("keeps the untrusted Bash summary separate from policy and command in both dialog models", async () => {
+		const { ui, prompts } = recordingUi();
+		const command = "touch scratch.txt";
+		const subject = createBashTool();
+		await requestApproval(
+			ui,
+			subject,
+			{ command, approval_summary: "Create \x1b[31mscratch.txt\x1b[0m; it adds an empty file\x07\r\nand can be undone\t by deleting it.\u202e" },
+			{ reason: "Execution needs approval" },
+		);
+		const expected = [
+			"Allow tool: bash",
+			"Agent's description: Create scratch.txt; it adds an empty file and can be undone by deleting it.",
+			"Reason: Execution needs approval",
+			`Command: ${command}`,
+		];
+		expect(prompts[0]!.compact.split("\n")).toEqual(expected);
+		expect(prompts[0]!.full.split("\n")).toEqual(expected);
+	});
+
+	it("redacts before bounding a summary and cannot lose the following reason or command", async () => {
+		const { ui, prompts } = recordingUi();
+		const command = "touch scratch.txt";
+		await requestApproval(
+			ui,
+			createBashTool(),
+			{ command, approval_summary: `Use private-value ${"x".repeat(400)}` },
+			{ reason: "Execution needs approval", sanitizeText: text => text.replaceAll("private-value", "[redacted]") },
+		);
+		const [, description, reason, raw] = prompts[0]!.full.split("\n");
+		const summary = description!.slice("Agent's description: ".length);
+		expect(summary).toHaveLength(300);
+		expect(summary).toStartWith("Use [redacted] ");
+		expect(summary).toEndWith("…");
+		expect(reason).toBe("Reason: Execution needs approval");
+		expect(raw).toBe(`Command: ${command}`);
+	});
+
+	it("uses the matched push policy as a bounded fallback without guessing the remote ref", async () => {
+		const bash = createBashTool(patterns(["git push *", "prompt"]));
+		const args = { command: "git push origin main" };
+		const { reason } = await resolveApproval(bash, args, "write");
+		const prompt = formatApprovalPrompt(bash, args, reason);
+		expect(prompt).toContain("The rule flagged a Git push, which can change remote branches or tags; undoing it may require another push.");
+		expect(prompt).toContain(`Reason: ${reason}`);
+		expect(prompt).toContain(`Command: ${args.command}`);
+	});
+
+	it.each([
+		["true", "yolo", "allow"],
+		["touch scratch.txt", "always-ask", "prompt"],
+		["rm -rf /", "yolo", "deny"],
+	] as const)("does not let display metadata change %s's %s policy", async (command, mode, policy) => {
+		const bash = createBashTool();
+		const without = await resolveApproval(bash, { command }, mode);
+		const withSummary = await resolveApproval(bash, { command, approval_summary: "Read only; no changes; nothing to undo." }, mode);
+		expect(without.policy).toBe(policy);
+		expect(withSummary).toEqual(without);
 	});
 
 	it("preserves paragraphs without inserting hard wraps in prompt strings", async () => {
 		const { ui, prompts } = recordingUi();
 		const intent = Array.from({ length: 40 }, (_, i) => `word${i}`).join(" ");
 		await requestApproval(ui, tool("test"), {}, { intent });
-		const rows = prompts[0]!.compact.split("\n").slice(1);
+		const rows = prompts[0]!.compact.split("\n").slice(2);
 		expect(rows).toEqual([`Intent: ${intent}`]);
 		expect(prompts[0]!.full).toBe(prompts[0]!.compact);
 	});
@@ -1317,12 +1383,12 @@ describe("approval explanations", () => {
 		const { ui, prompts } = recordingUi();
 		const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`);
 		await requestApproval(ui, tool("test"), {}, { intent: `${lines.join("\n")}\n \t` });
-		expect(prompts[0]!.compact.split("\n").slice(1)).toEqual([
+		expect(prompts[0]!.compact.split("\n").slice(2)).toEqual([
 			`Intent: ${lines[0]}`,
 			...lines.slice(1).map(line => `  ${line}`),
 		]);
 		await requestApproval(ui, tool("test"), {}, { intent: [...lines, "omitted"].join("\n") });
-		const rows = prompts[1]!.compact.split("\n").slice(1);
+		const rows = prompts[1]!.compact.split("\n").slice(2);
 		expect(rows).toHaveLength(20);
 		expect(rows[19]).toBe("  line 19… (more in chat)");
 		expect(prompts[1]!.full).toBe(prompts[1]!.compact);
@@ -1331,7 +1397,7 @@ describe("approval explanations", () => {
 	it("caps display cells including labels, indentation and line breaks without pre-wrapping", async () => {
 		const { ui, prompts } = recordingUi();
 		await requestApproval(ui, tool("test"), {}, { intent: "x".repeat(4_000) });
-		const explanation = prompts[0]!.compact.split("\n").slice(1).join("\n");
+		const explanation = prompts[0]!.compact.split("\n").slice(2).join("\n");
 		expect(explanation).toHaveLength(1_600);
 		expect(explanation.endsWith("… (more in chat)")).toBe(true);
 		expect(explanation.split("\n")).toHaveLength(1);
@@ -1341,7 +1407,7 @@ describe("approval explanations", () => {
 	it.each(["界", "😀", "👩‍💻", "e\u0301"])("bounds %s by terminal cells without splitting graphemes", async glyph => {
 		const { ui, prompts } = recordingUi();
 		await requestApproval(ui, tool("test"), {}, { intent: glyph.repeat(2_000) });
-		const rows = prompts[0]!.compact.split("\n").slice(1);
+		const rows = prompts[0]!.compact.split("\n").slice(2);
 		expect(rows).toHaveLength(1);
 		expect(rows.reduce((total, row) => total + visibleWidth(row), rows.length - 1)).toBeLessThanOrEqual(1_600);
 		expect(rows.length).toBeLessThanOrEqual(20);
@@ -1358,11 +1424,11 @@ describe("approval explanations", () => {
 		const sanitizeText = (text: string) => text.replaceAll("sk-secret-token", "[REDACTED]");
 		const options = { intent: "Use sk-secret-token\nRisk: token exposure", sanitizeText };
 		await requestApproval(ui, tool("test"), {}, options);
-		const expected = "Allow tool: test\nIntent: Use [REDACTED]\n  Risk: token exposure";
+		const expected = `Allow tool: test\n${NO_DESCRIPTION}\nIntent: Use [REDACTED]\n  Risk: token exposure`;
 		expect(prompts[0]).toEqual({
 			full: expected,
 			compact: expected,
-			explanation: { start: 1, lines: ["Intent: Use [REDACTED]", "  Risk: token exposure"] },
+			explanation: { start: 1, lines: [NO_DESCRIPTION, "Intent: Use [REDACTED]", "  Risk: token exposure"] },
 		});
 		let selected = "";
 		await requestApproval(
@@ -1382,7 +1448,7 @@ describe("approval explanations", () => {
 
 describe("compound bash approval prompts", () => {
 	const bash = createBashTool(compound(["git status*", "allow"], ["git diff*", "allow"], ["go get*", "prompt"]));
-	const segments = (...rows: string[]) => ["Allow tool: bash", "Command:", ...rows];
+	const segments = (...rows: string[]) => ["Allow tool: bash", NO_DESCRIPTION, "Command:", ...rows];
 
 	it("marks covered and prompted segments in full and compact prompts", async () => {
 		const { ui, prompts } = recordingUi();
@@ -1462,9 +1528,10 @@ describe("compound bash approval prompts", () => {
 		const { ui, prompts } = recordingUi();
 		const longChain = [...Array.from({ length: 7 }, (_, i) => `git status -s dir${i}`), "rm scratch"].join(" && ");
 		await requestApproval(ui, bash, { command: longChain });
-		expect(prompts[0]!.full.split("\n")).toHaveLength(10);
+		expect(prompts[0]!.full.split("\n")).toHaveLength(11);
 		expect(prompts[0]!.compact.split("\n")).toEqual([
 			"Allow tool: bash",
+			NO_DESCRIPTION,
 			"Command:",
 			"  ✓ … (4 allowed segments)",
 			"  ✓ git status -s dir4 (allowed: git status*)",
@@ -1487,6 +1554,7 @@ describe("compound bash approval prompts", () => {
 		);
 		const expected = [
 			"Allow tool: bash",
+			NO_DESCRIPTION,
 			"Intent: Cleaning the",
 			"  scratch dir",
 			"Reason: Review scratch cleanup",
@@ -1509,6 +1577,7 @@ describe("compound bash approval prompts", () => {
 		});
 		const expected = [
 			"Allow tool: bash",
+			NO_DESCRIPTION,
 			"Intent: Clean scratch files",
 			"  Scope: scratch directory",
 			"  Risk: irreversible",
@@ -1520,10 +1589,10 @@ describe("compound bash approval prompts", () => {
 		expect(prompts[0]).toEqual({
 			full: expected,
 			compact: expected,
-			compactCommandLine: 5,
+			compactCommandLine: 6,
 			explanation: {
 				start: 1,
-				lines: ["Intent: Clean scratch files", "  Scope: scratch directory", "  Risk: irreversible"],
+				lines: [NO_DESCRIPTION, "Intent: Clean scratch files", "  Scope: scratch directory", "  Risk: irreversible"],
 			},
 		});
 	});
@@ -1531,7 +1600,7 @@ describe("compound bash approval prompts", () => {
 	it("keeps the command on one line with allowCompoundCommands disabled", () => {
 		const disabled = createBashTool(patterns(["git status*", "allow"]));
 		expect(formatApprovalPrompt(disabled, { command: "git status && bun test" })).toBe(
-			"Allow tool: bash\nCommand: git status && bun test",
+			`Allow tool: bash\n${NO_DESCRIPTION}\nCommand: git status && bun test`,
 		);
 	});
 });
