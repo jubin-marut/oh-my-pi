@@ -239,8 +239,6 @@ export interface MCPStartupStatus {
 export interface MCPDiscoverOptions {
 	/** Whether to load project-level config (default: true) */
 	enableProjectConfig?: boolean;
-	/** A manager created for a child never discovers parent-only servers. */
-	childSession?: boolean;
 	/** Whether to filter out Exa MCP servers (default: true) */
 	filterExa?: boolean;
 	/** Whether to filter out browser MCP servers when the built-in browser capability is enabled (default: false) */
@@ -2972,7 +2970,7 @@ export async function createMCPManager(
 	manager: MCPManager;
 	result: MCPLoadResult;
 }> {
-	const manager = new MCPManager(cwd, undefined, undefined, undefined, options?.childSession);
+	const manager = new MCPManager(cwd);
 	const result = await manager.discoverAndConnect(options);
 	return { manager, result };
 }
