@@ -99,6 +99,16 @@ describe("BashTool ACP terminal routing", () => {
 		expect((await resolveApproval(tool, { command: "printf hello" }, "yolo")).policy).toBe("prompt");
 	});
 
+	it("lets the client terminal run a command missing on the host without adding an approval prompt", async () => {
+		const { tool, createSpy } = acpTerminal({
+			currentOutput: async () => ({ output: "remote command output\n", truncated: false }),
+		});
+		const input = { command: "omp69_terminal_only_command" };
+		expect((await resolveApproval(tool, input, "yolo")).policy).toBe("allow");
+		expect(textOf(await tool.execute("terminal-only", input))).toContain("remote command output");
+		expect(createSpy).toHaveBeenCalledTimes(1);
+	});
+
 	it("emits a live terminal update but releases it before the completed result", async () => {
 		const { tool, createSpy, releaseSpy } = acpTerminal({
 			terminalId: "term-xyz",

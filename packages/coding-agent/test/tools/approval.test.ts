@@ -27,7 +27,7 @@ import type { ToolSession } from "../../src/tools";
 import * as bashPdp from "../../src/tools/bash-approval-pdp-adapter";
 import { approvalProgramEnvironment } from "../helpers/approval-programs";
 
-const policyProgramEnv = approvalProgramEnvironment("bd", "bun", "cargo", "go", "jq", "npm", "powershell", "rg");
+const policyProgramEnv = approvalProgramEnvironment("bd", "bun", "cargo", "go", "jq", "mcp__durable_send", "npm", "powershell", "rg");
 
 type ApprovalTool = Pick<AgentTool, "name" | "approval" | "formatApprovalDetails">;
 type Policy = "allow" | "prompt" | "deny";
@@ -1180,7 +1180,7 @@ describe("bash compound (&&) approval", () => {
 			"git status --short && go vet GOWORK=off ./...",
 			"git -c alias.x='!touch /tmp/pwn; printf ok' x && git status --short",
 		]) {
-			expect((await resolveApproval(createBashTool(overrides), { command }, "always-ask")).policy).toBe("prompt");
+			expect((await resolveApproval(createBashTool(overrides), { command }, "always-ask")).policy, command).toBe("prompt");
 		}
 	});
 
@@ -1261,14 +1261,21 @@ describe("bash compound (&&) approval", () => {
 		["non-literal words", ['cmp "$BEFORE" after && rm -f a', "cmp *.old after && rm -f a", "cmp a b && echo $(id)"]],
 		["non-literal words", ["cmp a b && echo ~/file", "cmp a b && echo {one,two}", "cmp a b && echo ok # comment"]],
 		["non-literal words", ["cmp a b && echo 'literal\nnewline'", "MODE=quiet cmp a b && rm -f a b"]],
-		["stateful builtins", ["cd /tmp && cmp a b", "chdir /tmp && cmp a b", "noglob cd /tmp && cmp a b"]],
-		["stateful builtins", ["test -v 'BASH_VERSINFO[$(id >&2)0]' && echo approved", "print -v PATH /x && cmp a b"]],
+		["stateful builtins", ["cd /tmp && cmp a b", "test -v 'BASH_VERSINFO[$(id >&2)0]' && echo approved"]],
 		["stateful builtins", ["cmp a b && 'cd' /tmp", "cmp a b && env sh script"]],
 	] satisfies [string, string[]][])("rejects %s compound forms", async (_label, commands) => {
 		for (const command of commands) {
-			expect((await resolveApproval(createBashTool(compound(["*", "allow"])), { command }, "always-ask")).policy).toBe("prompt");
+			expect((await resolveApproval(createBashTool(compound(["*", "allow"])), { command }, "always-ask")).policy, command).toBe("prompt");
 		}
 	});
+
+	it.each(["chdir /tmp && cmp a b", "noglob cd /tmp && cmp a b", "print -v PATH /x && cmp a b"])(
+		"does not auto-allow the zsh command %s",
+		async command => {
+			const bash = createBashTool(compound(["*", "allow"]), "/bin/zsh");
+			expect((await resolveApproval(bash, { command }, "always-ask")).policy).toBe("prompt");
+		},
+	);
 
 	it("does not compose printf variable writes with a retargeted executable", async () => {
 		const bash = createBashTool(compound(["printf *", "allow"], ["whoami", "allow"], ["*", "prompt"]));

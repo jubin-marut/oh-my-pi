@@ -2,12 +2,19 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import * as ompUtils from "@oh-my-pi/pi-utils";
 import * as launchEnv from "@oh-my-pi/pi-utils/env";
 import { Settings } from "../../src/config/settings";
+import { releaseShellSessions } from "../../src/exec/bash-executor";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "../../src/extensibility/extensions/wrapper";
 import * as workerClient from "../../src/subprocess/worker-client";
 import { extractCommandUnits, stripHeredocBodies } from "../../src/tools/bash-approval-guards";
 import * as bashPdp from "../../src/tools/bash-approval-pdp-adapter";
@@ -18,13 +25,14 @@ import {
 	localSemanticBashPdpEvaluator,
 	type BashApprovalPdpEvaluator,
 } from "../../src/tools/bash-approval-pdp-adapter";
+import type { BashToolDetails } from "../../src/tools/details/bash";
 import { approvalProgramEnvironment } from "../helpers/approval-programs";
 
 const policyProgramEnv = approvalProgramEnvironment("gh", "ghx");
 
 function createBashTool(
 	settingsOverrides: Record<string, unknown> = {},
-	opts: { cwd?: string; agentDir?: string; shell?: string; env?: Record<string, string> } = {},
+	opts: { cwd?: string; agentDir?: string; shell?: string; env?: Record<string, string>; sessionId?: string } = {},
 ): BashTool {
 	const settings = Settings.isolated({
 		"async.enabled": false,
@@ -38,7 +46,9 @@ function createBashTool(
 		prefix: undefined,
 	});
 	if (opts.agentDir !== undefined) spyOn(settings, "getAgentDir").mockReturnValue(opts.agentDir);
-	return new BashTool({ settings, cwd: opts.cwd } as unknown as ConstructorParameters<typeof BashTool>[0]);
+	return new BashTool({
+		settings, cwd: opts.cwd, getSessionFile: () => null, getSessionId: () => opts.sessionId,
+	} as unknown as ConstructorParameters<typeof BashTool>[0]);
 }
 
 async function withRole(role: string | undefined, run: () => Promise<void>): Promise<void> {
@@ -91,6 +101,200 @@ function approvalFixtureEnv(home: string, ...programs: string[]): Record<string,
 	}
 	return { HOME: home, PATH: `${bin}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}` };
 }
+
+it("keeps Windows alias and drive PATH lookups inconclusive", async () => {
+	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+	Object.defineProperty(process, "platform", { value: "win32" });
+	try {
+		const bash = createBashTool({}, { shell: "C:\\tools\\bash.exe", env: { PATH: "C:\\tools;D:\\bin" } });
+		expect((await resolveApproval(bash, { command: "omp69_windows_alias" }, "yolo")).policy).toBe("allow");
+		expect((await resolveApproval(bash, { command: "omp69_windows_alias" }, "always-ask")).policy).toBe("prompt");
+	} finally {
+		Object.defineProperty(process, "platform", platform);
+	}
+});
+
+it.each(["command omp69_missing_operand", "builtin omp69_missing_operand", "command -v printf; command omp69_missing_operand"])(
+	"retains the launch prompt without linting the dispatch prefix in %s",
+	async command => {
+		const bash = createBashTool({ "bash.direnv": "off" }, { shell: "/bin/sh", env: { PATH: "/usr/bin:/bin" } });
+		for (const mode of ["yolo", "always-ask"] as const) {
+			const decision = await resolveApproval(bash, { command }, mode);
+			expect(decision.policy).toBe("prompt");
+			expect(decision.reason ?? "").not.toContain("is not a command");
+		}
+	},
+);
+
+describe("unknown Bash command heads at the approval gate", () => {
+	it.skipIf(process.platform === "win32").each(["always-ask", "yolo"] as const)("reports missing heads to the model in %s mode", async mode => {
+		const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-missing-command-")));
+		try {
+			const binary = path.join(cwd, "local-program");
+			fs.writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+			const shell = path.join(cwd, "bash");
+			fs.symlinkSync("/bin/bash", shell);
+			fs.writeFileSync(path.join(cwd, ".bashrc"), "omp69_startup_fn() { printf startup; }\n");
+			const bash = createBashTool({
+				"bashInterceptor.enabled": false,
+				"launch.enabled": true,
+				"bash.allowCompoundCommands": true,
+				"bash.patterns": [
+					{ match: "printf *", approval: "allow" },
+					{ match: "local-program *", approval: "allow" },
+					{ match: "./* *", approval: "allow" },
+					{ match: `${cwd}/*`, approval: "allow" },
+					{ match: "ln *", approval: "allow" },
+					{ match: "echo forbidden", approval: "deny" },
+					{ match: "echo protected", approval: "prompt" },
+				],
+			}, { cwd, shell, env: { HOME: cwd, PATH: `${cwd}:/usr/bin:/bin` }, sessionId: cwd });
+			const prompts: string[] = [];
+			let accept = false;
+			const runner = {
+				cwd,
+				hasHandlers: () => false,
+				hasSessionApproval: () => false,
+				hasUI: () => true,
+				getUIContext: () => ({
+					approve: async ({ full }: { full: string }) => {
+						prompts.push(full);
+						return accept ? "once" as const : "deny" as const;
+					},
+				}),
+				waitForToolApprovalPreview: async () => {},
+				consumeToolCallEmitted: () => false,
+				runScoped: <T>(fn: () => T): T => fn(),
+			} as unknown as ExtensionRunner;
+			const tool = new ExtensionToolWrapper<typeof bash.parameters, BashToolDetails>(bash, runner);
+			const settings = Settings.isolated({ "tools.approvalMode": mode });
+			const restricted = Settings.isolated({ "tools.approvalMode": mode, "tools.restrictedFolders": [cwd] });
+
+			const run = async (command: string, options: { approve?: boolean; restricted?: boolean; pty?: true } = {}) => {
+				accept = options.approve ?? false;
+				prompts.length = 0;
+				const mock = createMockModel({
+					responses: [{
+						content: [{ type: "toolCall", name: "bash", arguments: { command, ...(options.pty && { pty: true }) } }],
+					}, { content: ["Done"] }],
+				});
+				const messages = await agentLoop(
+					[{ role: "user", content: "Run the command", timestamp: Date.now() }],
+					{ systemPrompt: [], messages: [], tools: [tool] },
+					{
+						model: mock.model,
+						convertToLlm: messages => messages as Message[],
+						getToolContext: toolCall => ({ settings: options.restricted ? restricted : settings, toolCall }) as AgentToolContext,
+					},
+					undefined,
+					mock.stream,
+				).result();
+				const result = messages.find(message => message.role === "toolResult");
+				if (!result || result.role !== "toolResult") throw new Error(`Missing Bash result for ${command}`);
+				return {
+					isError: result.isError,
+					text: result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"),
+				};
+			};
+
+			const startup = await run("omp69_startup_fn");
+			expect(startup.isError).toBe(mode === "always-ask");
+			expect(startup.text).not.toContain("is not a command");
+			expect(prompts).toHaveLength(mode === "yolo" ? 0 : 1);
+			expect(prompts.join("\n")).not.toContain("is not a command");
+
+			expect(await run("printf %s 'k=a;b;c'")).toEqual({ isError: false, text: "k=a;b;c" });
+			expect(prompts).toEqual([]);
+			expect(await run("omp69_startup_fn", { approve: true })).toEqual({ isError: false, text: "startup" });
+
+			const pty = await run("omp69_pty_missing", { pty: true });
+			expect(pty.text).not.toContain("Command not run:");
+			expect(prompts).toHaveLength(mode === "yolo" ? 0 : 1);
+			if (mode === "yolo") expect(pty.text).toContain("omp69_pty_missing");
+
+			expect((await run(
+				"omp69_session_fn() { printf 'function:%s' \"$1\"; }; shopt -s expand_aliases; alias omp69_session_alias='printf alias'",
+				{ approve: true },
+			)).isError).toBe(false);
+			expect(await run("omp69_session_fn hello", { approve: true })).toEqual({ isError: false, text: "function:hello" });
+			expect(prompts, prompts.join("\n")).toHaveLength(mode === "yolo" ? 0 : 1);
+			expect(await run("omp69_session_alias", { approve: true })).toEqual({ isError: false, text: "alias" });
+			expect(prompts, prompts.join("\n")).toHaveLength(mode === "yolo" ? 0 : 1);
+
+			const split = await run("printf %s k=a;b;c");
+			expect(split.isError).toBe(true);
+			expect(split.text).toContain("Command not run: `b`, `c` are not commands");
+			expect(split.text).toContain("Quote the whole argument");
+			expect(prompts).toEqual([]);
+
+			const missing = path.join(cwd, "absent-program");
+			for (const command of [
+				`${missing} run`, `${binary} run`, "./missing-program run", "./local-program run",
+				`PATH=${cwd} omp69_scoped_missing`, `PATH=${cwd} local-program run`,
+				`ln -s /bin/true ${missing} && ${missing}`,
+			]) {
+				expect((await run(command, { restricted: true })).isError, command).toBe(true);
+				expect(prompts, command).toHaveLength(1);
+				expect(prompts[0], command).not.toContain("is not a command");
+			}
+			for (const command of ["./missing-program run", "./local-program run", `${binary} run`, `${missing} run`]) {
+				expect((await run(command)).isError, command).toBe(true);
+				expect(prompts, command).toHaveLength(1);
+				expect(prompts[0], command).not.toContain("is not a command");
+			}
+
+			expect((await run(`ln -s /bin/true ${missing} && ${missing}`)).isError).toBe(true);
+			expect(prompts).toHaveLength(1);
+			expect(prompts[0]).toContain("could not bind every invocation");
+			expect(await Bun.file(missing).exists()).toBe(false);
+
+			for (const restrictions of [undefined, { cwd, restrictedFolders: [cwd] }]) {
+				expect(await resolveApproval(bash, { command: "printf %s k=a;b;c" }, "yolo", { bash: "prompt" }, undefined, restrictions))
+					.toMatchObject({ policy: "prompt", reason: expect.stringContaining("`b`, `c` are not commands") });
+			}
+			expect(await resolveApproval(
+				bash, { command: "printf %s k=a;b;c" }, "yolo", {}, undefined, { cwd, restrictedFolders: [cwd] },
+			)).toMatchObject({ policy: "prompt", source: "restriction" });
+
+			expect(await run("b; echo forbidden")).toMatchObject({
+				isError: true,
+				text: expect.stringContaining("Blocked by bash pattern: echo forbidden"),
+			});
+			expect(prompts).toEqual([]);
+
+			for (const command of ["local-program run", "./local-program run", "local-program run; b", "b; local-program run",
+				"b; echo protected", "PATH=.; local-program run"]) {
+				expect((await run(command)).isError, command).toBe(true);
+				expect(prompts, command).toHaveLength(1);
+				if (command.includes("b;") || command.endsWith("; b")) {
+					expect(prompts[0], command).toContain("`b` is not a command");
+				} else {
+					expect(prompts[0], command).not.toContain("is not a command");
+				}
+			}
+
+			for (const command of ["demo_fn() { printf ready; }; demo_fn", "alias demo_alias='printf ready'; demo_alias", "$X args"]) {
+				expect((await run(command)).isError, command).toBe(true);
+				expect(prompts, command).toHaveLength(1);
+				expect(prompts[0], command).toContain("Changing shell command resolution or sourcing another script");
+			}
+
+			const bin = path.join(cwd, "retained-bin");
+			fs.mkdirSync(bin);
+			fs.writeFileSync(path.join(bin, "omp69_retained_exe"), "#!/bin/sh\nprintf retained\n", { mode: 0o700 });
+			expect((await run(`export PATH=${bin}:$PATH`, { approve: true })).isError).toBe(false);
+			const retained = await run("omp69_retained_exe");
+			expect(retained.isError).toBe(mode === "always-ask");
+			expect(retained.text).not.toContain("is not a command");
+			expect(prompts).toHaveLength(mode === "yolo" ? 0 : 1);
+			expect(prompts.join("\n")).not.toContain("is not a command");
+			expect(await run("omp69_retained_exe", { approve: true })).toEqual({ isError: false, text: "retained" });
+		} finally {
+			releaseShellSessions(cwd);
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+});
 
 describe("v19.4.1 semantic bash approval guards", () => {
 	const allowAll = [
@@ -228,11 +432,17 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 
 		it("keeps the generic prompt if the named executable is untrusted", async () => {
-			const bash = createBashTool({ "bash.patterns": genericPrompts }, { env: { PATH: "/usr/bin:/bin" } });
-			expect(await resolveApproval(bash, { command: query }, "yolo")).toMatchObject({
-				policy: "prompt",
-				reason: "Prompt required by bash pattern: gh api * -f*",
-			});
+			const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-untrusted-gh-")));
+			try {
+				fs.writeFileSync(path.join(cwd, "gh"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+				const bash = createBashTool({ "bash.patterns": genericPrompts }, { cwd, env: { HOME: cwd, PATH: cwd } });
+				expect(await resolveApproval(bash, { command: query }, "yolo")).toMatchObject({
+					policy: "prompt",
+					reason: "Prompt required by bash pattern: gh api * -f*",
+				});
+			} finally {
+				fs.rmSync(cwd, { recursive: true, force: true });
+			}
 		});
 
 		it("does not classify another trusted executable invoked under the name gh", async () => {
@@ -351,20 +561,24 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
-	it("prompts when a literal pattern names an executable absent from the trusted view", async () => {
+	it("reports a nonexistent executable even if a literal allow rule matches", async () => {
 		const bash = createBashTool({
 			"bash.patterns": [{ match: "omp-nonexistent-test-program get", approval: "allow" }],
-		}, { env: { PATH: "/usr/bin:/bin" } });
-		expect((await resolveApproval(bash, { command: "omp-nonexistent-test-program get" }, "yolo")).policy).toBe("prompt");
+		}, { shell: "/bin/sh", env: { PATH: "/usr/bin:/bin" } });
+		expect(await resolveApproval(bash, { command: "omp-nonexistent-test-program get" }, "yolo")).toMatchObject({
+			policy: "deny", reason: expect.stringContaining("`omp-nonexistent-test-program` is not a command"),
+		});
 	});
 
 	it("requires what an allow actually launches regardless of the PDP callback path", async () => {
-		const bash = createBashTool({}, { env: { PATH: "/usr/bin:/bin" } });
+		const bash = createBashTool({}, { shell: "/bin/sh", env: { PATH: "/usr/bin:/bin" } });
 		const remote = spyOn(bashPdp, "evaluateBashApprovalViaPdp").mockResolvedValue({ kind: "allow" });
 		try {
 			for (const command of ["omp-nonexistent-test-program get", "printf ready; omp-nonexistent-test-program get",
 				"printf '%s' \"$(omp-nonexistent-test-program get)\""]) {
-				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("prompt");
+				expect(await resolveApproval(bash, { command }, "yolo"), command).toMatchObject({
+					policy: "deny", reason: expect.stringContaining("`omp-nonexistent-test-program` is not a command"),
+				});
 			}
 			for (const command of ["uname -s", "printf '%s' \"$(uname -s)\"", "printf ready"]) {
 				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("allow");
@@ -526,6 +740,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-launch-fallback-")));
 		try {
 			const env = approvalFixtureEnv(home, "bun", "python3", "fm-durable-python");
+			fs.writeFileSync(path.join(home, "python3"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
 			env.PATH = `${home}/.nix-profile/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
 			const allow = (match: string) => ({ match, approval: "allow" });
 			const rules = ["bun *", "nohup *", "exec *", "sudo *", "bash *", "sh *", "zsh *", "dash *", "python3 *"].map(allow);

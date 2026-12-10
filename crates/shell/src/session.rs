@@ -401,6 +401,21 @@ impl Image {
 	pub fn cwd(&self) -> BString {
 		store_cwd(&self.0)
 	}
+
+	/// Whether this name can resolve through persistent shell state, without running any shell code.
+	pub(crate) fn has_command_definition(&self, name: &str) -> bool {
+		let name = BStr::new(name);
+		[Key::Func(name), Key::Alias(name), Key::CmdHash(name)]
+			.into_iter()
+			.any(|key| self.0.record(key).is_some())
+	}
+
+	pub(crate) fn has_command_search_path(&self, path: &str) -> bool {
+		matches!(
+			self.0.record(Key::Var(BStr::new("PATH"))),
+			Some(Record::Var(Var { value: VarValue::Str(value), .. })) if value.as_slice() == path.as_bytes()
+		)
+	}
 }
 
 /// The [`Image`] a [`Session`] published at its last command boundary, with

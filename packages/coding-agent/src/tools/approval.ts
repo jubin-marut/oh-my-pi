@@ -333,7 +333,7 @@ function isToolTier(value: unknown): value is ToolTier {
 	return typeof value === "string" && TIER_VALUES.has(value as ToolTier);
 }
 
-function normalizeDecision(value: unknown): Omit<ResolvedApproval, "policy"> & { policy?: ApprovalPolicy } {
+function normalizeDecision(value: unknown): Omit<ResolvedApproval, "policy"> & { policy?: ApprovalPolicy; inputError?: string } {
 	if (isToolTier(value)) {
 		return { tier: value, override: false };
 	}
@@ -342,12 +342,14 @@ function normalizeDecision(value: unknown): Omit<ResolvedApproval, "policy"> & {
 		const record = value as Record<string, unknown>;
 		const tier = isToolTier(record.tier) ? record.tier : "exec";
 		const reason = typeof record.reason === "string" && record.reason.length > 0 ? record.reason : undefined;
+		const inputError = typeof record.inputError === "string" && record.inputError.length > 0 ? record.inputError : undefined;
 		const policy = normalizePolicy(record.policy);
 		return {
 			tier,
 			override: record.override === true,
 			...(policy ? { policy } : {}),
 			...(reason ? { reason } : {}),
+			...(inputError ? { inputError } : {}),
 		};
 	}
 
@@ -452,14 +454,17 @@ export function resolveApproval(
 ): ResolvedApproval | Promise<ResolvedApproval> {
 	// Yolo honours only a decision's explicit `policy`; every other mode may prompt on it.
 	const decision = getToolDecision(tool, args, mode === "yolo" ? NON_PROMPTING_QUERY : PROMPTING_QUERY, context);
-	if (decision instanceof Promise) {
-		return decision.then(value =>
-			applyRestrictions(resolvePolicy(normalizeDecision(value), tool, args, mode, userConfig, grants), tool, args, restrictions),
-		);
-	}
-	return applyRestrictions(
-		resolvePolicy(normalizeDecision(decision), tool, args, mode, userConfig, grants), tool, args, restrictions,
-	);
+	const resolve = (value: ToolApprovalDecision | undefined): ResolvedApproval => {
+		const normalized = normalizeDecision(value);
+		const resolved = applyRestrictions(resolvePolicy(normalized, tool, args, mode, userConfig, grants), tool, args, restrictions);
+		if (!normalized.inputError || resolved.policy !== "prompt") return resolved;
+		if (resolved.source === "restriction" ||
+			(Object.hasOwn(userConfig, tool.name) && normalizePolicy(userConfig[tool.name]) === "prompt")) {
+			return { ...resolved, reason: resolved.reason ? `${resolved.reason}\n${normalized.inputError}` : normalized.inputError };
+		}
+		return { ...resolved, policy: "deny", reason: `Command not run: ${normalized.inputError}` };
+	};
+	return decision instanceof Promise ? decision.then(resolve) : resolve(decision);
 }
 
 function applyRestrictions(

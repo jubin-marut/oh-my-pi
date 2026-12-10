@@ -108,3 +108,27 @@ export function resolveTrustedApprovalExecutable(
 	}
 	return undefined;
 }
+
+/** Prove absence, not lack of trust. An inaccessible candidate or an unknown cwd is inconclusive. */
+export function isMissingApprovalExecutable(
+	executable: string,
+	searchPath: string | undefined,
+): boolean {
+	// The native VM's Windows drive and PATHEXT lookup is not the POSIX PATH lookup below.
+	if (process.platform === "win32" || /[\\/\0]/u.test(executable) || searchPath === undefined) return false;
+	// Only inspect fixed, operator-configured PATH directories, never the call's cwd.
+	for (const entry of searchPath.split(path.delimiter)) {
+		if (!path.isAbsolute(entry) || entry.includes("://") || !isAbsent(`${entry}/${executable}`)) return false;
+	}
+	return true;
+}
+
+function isAbsent(candidate: string): boolean {
+	try {
+		// Even a non-executable or dangling entry isn't a typo.
+		return fs.lstatSync(candidate, { throwIfNoEntry: false }) === undefined;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "ENOENT" || code === "ENOTDIR";
+	}
+}

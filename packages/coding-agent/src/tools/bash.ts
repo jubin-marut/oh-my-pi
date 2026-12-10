@@ -34,6 +34,7 @@ import {
 	type ShellLiteralOperand,
 	ShellDeadline,
 	shellBuiltins,
+	shellReservedCommandNames,
 } from "@oh-my-pi/pi-natives";
 import {
 	$which,
@@ -69,9 +70,11 @@ import {
 	type BashExecutorOptions,
 	type BashResult,
 	executeBash,
+	inspectShellCommandDefinitions,
 	sessionShellEnv,
 	shellApprovalEnv,
 } from "../exec/bash-executor";
+import { findDirenvCandidate } from "../exec/direnv";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -129,7 +132,7 @@ import {
 	unwrapLauncherIndex,
 } from "./bash-approval-policy";
 import { extractCommandUnits, stripHeredocBodies } from "./bash-approval-guards";
-import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
+import { isMissingApprovalExecutable, resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
@@ -1588,6 +1591,45 @@ function approvalDispatchStart(
 	return start;
 }
 
+let reservedApprovalHeads: Set<string> | undefined;
+
+function findMissingApprovalHeads(
+	analysis: BashApprovalAnalysis,
+	env: Record<string, string>,
+	dialect: "bash" | "zsh",
+	toolCommands: ReadonlySet<string>,
+	o2ctl: boolean,
+	applyPatch: boolean,
+): Map<ApprovalSimpleCommand, string> {
+	const missing = new Map<ApprovalSimpleCommand, string>();
+	if (!analysis.valid || analysis.restrictionIncomplete || analysis.resolutionStateChange) return missing;
+	for (const invocation of analysis.invocations) {
+		const start = approvalDispatchStart(invocation);
+		// Native command/builtin prefixes change lookup and can erase operands.
+		if (start !== 0) return new Map();
+		const { argv, unknownWordIndices, globWordIndices, assignNames } = invocation;
+		const head = argv[start];
+		if (!head || head.startsWith("\x1f") || unknownWordIndices.includes(start) || globWordIndices.includes(start)) continue;
+		// A mixed script must not reveal an arbitrary path by changing from
+		// a prompt to a lint error depending on how another head binds.
+		if (/[\\/]/u.test(head) ||
+			assignNames.some(name => name === "PATH" || name === "path" || name === "PATHEXT") ||
+			unwrapLauncherIndex(argv, undefined, start) !== start) return new Map();
+		if (toolCommands.has(head) || (o2ctl && head === O2CTL_COMMAND) || (applyPatch && head === "apply_patch") ||
+			(reservedApprovalHeads ??= new Set(shellReservedCommandNames())).has(head) ||
+			(dialect === "zsh" && isShellApprovalIntrinsic(head, dialect))) continue;
+		if (isMissingApprovalExecutable(head, env.PATH)) missing.set(invocation, head);
+	}
+	return missing;
+}
+
+function missingApprovalHeadsHint(missing: ReadonlyMap<ApprovalSimpleCommand, string>): string {
+	const heads = [...new Set(missing.values())];
+	const names = heads.map(head => `\`${truncateForPrompt(head)}\``).join(", ");
+	return `${names} ${heads.length === 1 ? "is not a command" : "are not commands"} (not builtins, functions, or on PATH). ` +
+		"An unquoted `;`, `&`, or `|` inside an argument may have split it. Quote the whole argument (e.g. 'k=a;b;c') and retry.";
+}
+
 function hasUnboundShellCode(invocation: ApprovalSimpleCommand, start: number): boolean {
 	const { argv, unknownWordIndices, globWordIndices } = invocation;
 	const name = argv[start];
@@ -1606,15 +1648,13 @@ function bindApprovalInvocations(
 	analysis: BashApprovalAnalysis,
 	programs: Map<string, string>,
 	env: Record<string, string>,
-	cwd: string,
+	lookupCwd: string | undefined,
 	toolCommands: ReadonlySet<string>,
 	canBindDelegation: ((command: string) => boolean) | undefined,
 	sessionEnv: ShellConfig["env"],
+	acceptMissing: (invocation: ApprovalSimpleCommand) => boolean,
 ): boolean {
 	if (!analysis.valid || analysis.restrictionIncomplete) return false;
-	// A relative PATH entry only has one provable cwd for a single
-	// invocation. Compound commands can change it before dispatch.
-	const lookupCwd = analysis.invocations.length === 1 ? cwd : undefined;
 	let builtins: string[] | undefined;
 	let delegated: Set<string> | undefined;
 	for (const invocation of analysis.invocations) {
@@ -1685,7 +1725,10 @@ function bindApprovalInvocations(
 			return false;
 		}
 		const executable = resolveTrustedApprovalExecutable(name, searchPath, lookupCwd, env.HOME);
-		if (!executable) return false;
+		if (!executable) {
+			if (!delegates && !programs.has(name) && acceptMissing(invocation)) continue;
+			return false;
+		}
 		// A Python-looking alias of another trusted executable (such as sh)
 		// is not proof the bound executable is an interpreter we can certify.
 		if (canBindInlinePython && !isPythonApprovalExecutable(executable)) return false;
@@ -1752,6 +1795,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			shellApprovalEnv(config.env),
 			cfgWorktreeClone.get(this.session.settings),
 			cfgBashGitGuard.get(this.session.settings),
+			cfgBashDirenv.get(this.session.settings),
 		]);
 	}
 
@@ -1987,6 +2031,49 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: semantic.reason,
 			};
 		}
+		// A relative spelling or PATH entry only has a provable cwd for a
+		// single invocation. Compound commands can change it before dispatch.
+		const lookupCwd = executionAnalysis.invocations.length === 1 ? plan.cwd : undefined;
+		const requiresSeparateShell =
+			name !== undefined ||
+			input.pty === true ||
+			(input.async !== true &&
+				!(typeof input.notify === "string" && blankToUndefined(input.notify)) &&
+				plan.clientTerminal);
+		let missingHeads: Promise<Map<ApprovalSimpleCommand, string> | undefined> | undefined;
+		const findMissing = () => missingHeads ??= (async () => {
+			if (requiresSeparateShell || (ctx && Object.hasOwn(ctx, "acpApprovedArgs")) || !dialect || !env.PATH ||
+				resolutionStateChange || repairedAnalysis?.resolutionStateChange) return new Map();
+			const leadingCd = extractLeadingCdTarget(script.command);
+			const patchCommand = leadingCd?.rest ?? script.command;
+			const candidates = findMissingApprovalHeads(
+				executionAnalysis, env, dialect, toolCommands, this.#o2ctlNamespaces() !== undefined,
+				this.#applyPatchDispatch(patchCommand) !== undefined,
+			);
+			if (candidates.size === 0) return candidates;
+			if (cfgBashDirenv.get(this.session.settings) !== "off") {
+				// Execution can hoist a leading cd. Don't probe that caller-chosen
+				// directory or guess its environment from the session's cwd.
+				if (leadingCd || !path.isAbsolute(plan.cwd) || await findDirenvCandidate(plan.cwd).catch(() => true)) {
+					return undefined;
+				}
+			}
+			const defined = await inspectShellCommandDefinitions([...new Set(candidates.values())], env.PATH, shellConfig, {
+				sessionKey: this.session.getSessionId?.() ?? undefined,
+				minimize: !nativeShapingOff(this.session),
+				gitGuard: cfgBashGitGuard.get(this.session.settings),
+				ovnfs: ovnfsCommand(this.session.settings),
+			});
+			if (defined === undefined) return undefined;
+			for (const [invocation, head] of candidates) {
+				if (defined.includes(head)) candidates.delete(invocation);
+			}
+			return candidates;
+		})();
+		const withMissingHint = async (reason: string): Promise<string> => {
+			const missing = await findMissing();
+			return missing?.size ? `${reason}\n${missingApprovalHeadsHint(missing)}` : reason;
+		};
 		if (semantic.kind === "prompt") {
 			// An earlier literal allow cannot hide a matching deny rule on a guarded mutation.
 			const restrictionSegments = analysis?.valid
@@ -2015,7 +2102,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				tier: "exec",
 				override: true,
 				policy: "prompt",
-				reason: `Prompt required by bash pattern: ${reasonMatch}`,
+				reason: await withMissingHint(`Prompt required by bash pattern: ${reasonMatch}`),
 			};
 		}
 		let inlinePython = false;
@@ -2043,7 +2130,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				tier: "exec",
 				override: true,
 				policy: "prompt",
-				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
+				reason: await withMissingHint(`Prompt required by bash pattern: ${prompted.rule.match}`),
 			};
 		}
 		if (resolutionStateChange || repairedAnalysis?.resolutionStateChange) return resolutionPrompt;
@@ -2052,17 +2139,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			(decision.kind === "unmatched" && decision.bindExecution) ||
 			(authorityDecision.kind === "unmatched" && authorityDecision.bindExecution);
 		if (guardedProgram || hasPolicyPermit || bindModeFallback || rewrittenAnalysis || shellConfig.prefix ||
-			inlinePython || requiresLaunchBinding) {
-			const requiresSeparateShell =
-				name !== undefined ||
-				input.pty === true ||
-				(input.async !== true &&
-					!(typeof input.notify === "string" && blankToUndefined(input.notify)) &&
-					plan.clientTerminal);
+			inlinePython || requiresLaunchBinding || ((await findMissing())?.size ?? 0) > 0) {
 			// An allow of the original script cannot approve an alternate
 			// launch. The sole exception below is the clone launcher OMP chose
 			// itself, after binding the original script just as if clone were off.
 			let reason: string | undefined;
+			let missingBinding: Map<ApprovalSimpleCommand, string> | undefined;
 			if (requiresSeparateShell) {
 				reason = "This terminal or service cannot use the approved shell resolution";
 			} else if (
@@ -2085,8 +2167,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						(authority === policy ||
 							!findBashApprovalPatternRule(text, standalone, [], authority.rules, authority.allowedEnvVars));
 				};
+				const missing = await findMissing();
 				if (!bindApprovalInvocations(
-					executionAnalysis, programs, env, cwd ?? process.cwd(), toolCommands, canBindDelegation, shellConfig.env,
+					executionAnalysis, programs, env, lookupCwd, toolCommands, canBindDelegation, shellConfig.env,
+					invocation => {
+						if (!missing?.has(invocation)) return false;
+						missingBinding = missing;
+						return true;
+					},
 				)) {
 					reason = "The shell could not bind every invocation to a trusted executable";
 				} else if (
@@ -2101,7 +2189,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					reason = "The command runs through a rewrite or shell prefix that requires explicit approval";
 				}
 			}
-			if (reason) return { tier: "exec", override: true, policy: "prompt", reason };
+			if (reason) return { tier: "exec", override: true, policy: "prompt", reason: await withMissingHint(reason) };
+			if (missingBinding) {
+				return {
+					tier: "exec", override: true, policy: "prompt",
+					reason: "The shell could not bind every invocation to a trusted executable",
+					inputError: missingApprovalHeadsHint(missingBinding),
+				};
+			}
 			plan.resolution = Object.freeze({
 				env: Object.freeze(env),
 				programs: Object.freeze(Object.fromEntries(programs)),
@@ -2315,6 +2410,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		});
 	}
 
+	#o2ctlNamespaces() {
+		const namespaces = { services: this.#launchEnabled, mcp: this.#mcpEnabled };
+		return namespaces.services || namespaces.mcp ? namespaces : undefined;
+	}
+
+	#applyPatchDispatch(command: string) {
+		const input = applyPatchShellInput(command);
+		if (input === undefined || $which("apply_patch")) return undefined;
+		const tool = this.session.getToolForEvalBridge?.("apply_patch");
+		if (tool?.customWireName !== "apply_patch") return undefined;
+		return { tool, input };
+	}
+
 	/**
 	 * Session tool commands for one embedded shell run, plus `o2ctl` while services can launch or
 	 * the session has MCP; undefined when there are none. The handler lives as long as the run:
@@ -2335,8 +2443,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		},
 	): ShellCommands | undefined {
 		// A mounted tool of that name keeps it.
-		const namespaces = { services: this.#launchEnabled, mcp: this.#mcpEnabled };
-		const o2ctl = (namespaces.services || namespaces.mcp) && !names.includes(O2CTL_COMMAND);
+		const namespaces = this.#o2ctlNamespaces();
+		const o2ctl = namespaces !== undefined && !names.includes(O2CTL_COMMAND);
 		if (names.length === 0 && !o2ctl) return undefined;
 		const { recorder, onChange, deadline } = options;
 		const tools = createToolCommandHandler({
@@ -2933,6 +3041,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						env: options.sessionEnv,
 						approvedResolution: options.approvedResolution,
 						approvedShellConfig: options.approvedShellConfig,
+						direnvSetting: cfgBashDirenv.get(this.session.settings),
 						minimize: !nativeShapingOff(this.session),
 						// A call that starts in the foreground runs in the session's
 						// persistent shell, like the direct path, so its variables,
@@ -3330,7 +3439,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const rechecked = await this.approval({ ...input }, ctx, { prompts: false });
 			if (typeof rechecked !== "string") {
 				if (rechecked.policy === "deny") throw new ToolError(rechecked.reason ?? "Blocked by Bash policy");
-				if (rechecked.policy === "prompt") await gate.request(rechecked.reason);
+				if (rechecked.policy === "prompt" && rechecked.inputError === undefined) await gate.request(rechecked.reason);
 			}
 			if (approval.identity !== this.#executionIdentity(input, ctx)) {
 				throw new ToolError("Bash execution inputs changed after approval; submit the command for approval again.");
@@ -3338,16 +3447,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		// Models trained on Codex call the apply_patch tool as a shell command; omp ships no such
 		// program, so a patch given that way goes to the tool (through its own approval).
-		const shellPatch = applyPatchShellInput(command);
-		if (shellPatch !== undefined && !$which("apply_patch")) {
-			const applyPatch = this.session.getToolForEvalBridge?.("apply_patch");
-			if (applyPatch?.customWireName === "apply_patch") {
-				if (shellPatch === null) {
-					throw new ToolError("apply_patch is a tool, not a shell command: call it with the patch text.");
-				}
-				const patched = await applyPatch.execute(toolCallId, { input: shellPatch }, signal, undefined, ctx);
-				return { content: patched.content, isError: patched.isError, details: {} };
+		const shellPatch = this.#applyPatchDispatch(command);
+		if (shellPatch) {
+			if (shellPatch.input === null) {
+				throw new ToolError("apply_patch is a tool, not a shell command: call it with the patch text.");
 			}
+			const patched = await shellPatch.tool.execute(toolCallId, { input: shellPatch.input }, signal, undefined, ctx);
+			return { content: patched.content, isError: patched.isError, details: {} };
 		}
 
 		if (approval.script.repaired !== null) pendingNotices.push("[dropped stray `\\` after `<<EOF &&`]");
@@ -3989,6 +4095,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					env: sessionEnv,
 					approvedResolution,
 					approvedShellConfig: approval.shellConfig,
+					direnvSetting: cfgBashDirenv.get(this.session.settings),
 					sessionKey: sessionId,
 					minimize: !nativeShapingOff(this.session),
 					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,
