@@ -26,7 +26,7 @@ const KEY_VERDICTS: Readonly<Record<string, Verdict>> = {
 };
 
 /** Keys that bring the last decided card back. */
-const UNDO_KEYS: Readonly<Record<string, true>> = { down: true, j: true, backspace: true, u: true };
+const UNDO_KEYS: Readonly<Record<string, true>> = { j: true, backspace: true, u: true };
 
 /** The top card's node key in the native deck: a throw from it names its card. */
 const THROWN_CARD = /(?:^|\/)k(\d+)$/;
@@ -61,6 +61,7 @@ export class SwipeDeckModel {
 	/** The card an undo just brought back, with the verdict it had: the terminal flies it back in. */
 	readonly undone = signal<Decision | undefined>(undefined);
 	readonly hidden = signal(false);
+	readonly actionSelected = signal<"undo" | "cancel" | undefined>(undefined);
 	readonly focused: Signal<boolean>;
 	/** Whether Tern draws the deck: it sits in the transcript there, hiding nothing, so it never hides. */
 	readonly #native: () => boolean;
@@ -173,11 +174,13 @@ export class SwipeDeckModel {
 		if (key.kind === "release") return false;
 		const keybindings = getKeybindings();
 		if (keybindings.matches(key, "app.ask.hide")) {
+			this.actionSelected.set(undefined);
 			if (!this.#native()) this.hidden.set(!untrack(this.hidden));
 			return true;
 		}
-		// Esc hands the keys to the composer, where Esc cancels the ask (by interrupting the turn, when one runs).
+		// Esc moves to the composer; use the Cancel action to dismiss the deck.
 		if (matchesSelectCancel(key)) {
+			this.actionSelected.set(undefined);
 			this.#callbacks.releaseKeys?.();
 			return true;
 		}
@@ -187,8 +190,26 @@ export class SwipeDeckModel {
 			return true;
 		}
 		const id = listKeyId(key);
+		const action = untrack(this.actionSelected);
 		if (id === "tab") {
+			this.actionSelected.set(undefined);
 			this.#callbacks.releaseKeys?.();
+			return true;
+		}
+		if (id === "down" || (!id && key.id === "down" && keybindings.keysFor("tui.select.down").length === 0)) {
+			// The first step selects Undo, never a destructive action.
+			if (key.kind === "press") this.actionSelected.set(action === undefined ? "undo" : "cancel");
+			return true;
+		}
+		if (action !== undefined) {
+			if (id === "enter") {
+				if (key.kind !== "press") return true;
+				this.actionSelected.set(undefined);
+				if (action === "cancel") this.cancel();
+				else this.undo();
+			} else if (id === "up" || id === "shift+tab") {
+				this.actionSelected.set(action === "cancel" ? "undo" : undefined);
+			} else return false;
 			return true;
 		}
 		if (id === "enter") {

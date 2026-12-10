@@ -73,7 +73,7 @@ export interface HtmlFormAction {
 	readonly label: string;
 }
 
-/** The form's own Cancel button as a Submit-row entry: once a form has actions, ←/→ reaches it too. */
+/** The form's own Cancel button, selectable with ←/→ on the Submit row. */
 export const CANCEL_ENTRY: HtmlFormAction = { id: "cancel", label: "Cancel" };
 
 /** How the host hears from the dialog. */
@@ -214,8 +214,8 @@ export class HtmlFormModel {
 			/** Whether Tern draws the form (reactive); a plain terminal when omitted. */
 			native?: () => boolean;
 			/**
-			 * Buttons beside Cancel and Submit that end the form without submitting it. With any, ←/→ on
-			 * the Submit row picks among Submit, them and Cancel, and Enter presses the one picked.
+			 * Buttons beside Cancel and Submit that end the form without submitting it. On the
+			 * Submit row, ←/→ picks a button and Enter presses it.
 			 */
 			actions?: readonly HtmlFormAction[];
 		} = {},
@@ -797,7 +797,7 @@ export class HtmlFormModel {
 			if (untrack(this.note)) return this.#noteKey(key);
 			if (untrack(this.dropdown) !== undefined) return this.#dropdownKey(key);
 		}
-		// Esc hands the keys to the composer, where Esc cancels the ask (by interrupting the turn, when one runs).
+		// Esc moves to the composer; use the Cancel action to dismiss the form.
 		if (matchesSelectCancel(key)) {
 			this.#callbacks.releaseKeys?.();
 			return true;
@@ -829,7 +829,7 @@ export class HtmlFormModel {
 
 	#submitKey(key: KeyEvent): boolean {
 		const id = listKeyId(key);
-		if (this.actions.length > 0 && (id === "left" || id === "right")) {
+		if (id === "left" || id === "right") {
 			const row = [undefined, ...this.actions, CANCEL_ENTRY];
 			const at = row.indexOf(untrack(this.pressed));
 			this.pressed.set(row[(at + (id === "right" ? 1 : row.length - 1)) % row.length]);
@@ -851,9 +851,6 @@ export class HtmlFormModel {
 				return true;
 			case "up":
 				this.#move(-1);
-				return true;
-			case "left":
-				this.jumpQuestion(-1);
 				return true;
 		}
 		return false;

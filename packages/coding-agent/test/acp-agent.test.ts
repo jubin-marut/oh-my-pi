@@ -1885,14 +1885,14 @@ describe("ACP agent", () => {
 
 	it("aborts an autonomous run when cancel arrives with no client promptTurn", async () => {
 		const { harness, sessionId, session } = await openSession();
-		const abortReasons: Array<string | undefined> = [];
+		const aborts: unknown[] = [];
 		session.abort = async options => {
-			abortReasons.push(options?.reason);
+			aborts.push(options);
 			session.isStreaming = false;
 		};
 		session.isStreaming = true;
 		await harness.agent.cancel({ sessionId });
-		expect(abortReasons).toEqual([USER_INTERRUPT_LABEL]);
+		expect(aborts).toEqual([{ reason: USER_INTERRUPT_LABEL, source: "acp-client" }]);
 		expect(session.isStreaming).toBe(false);
 	});
 

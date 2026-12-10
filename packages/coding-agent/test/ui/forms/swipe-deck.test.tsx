@@ -4,12 +4,13 @@
  * drawn in the terminal.
  */
 import { describe, expect, it, vi } from "bun:test";
-import { createRoot, resolveChildren } from "@oh-my-pi/pi-tui";
+import { createRoot, resolveChildren, type UiNode } from "@oh-my-pi/pi-tui";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { HtmlFormData } from "../../../src/tools/html-form/data";
 import { parseHtmlForm } from "../../../src/tools/html-form/parse";
+import { singleNode } from "../../../src/ui/extensions/render-output";
 import { SwipeDeckDialog, SwipeDeckModel } from "../../../src/ui/forms/html-form";
 import "../../../src/ui/styles/panels/ask-dialog";
 import { keyEvent } from "../../helpers/input-harness";
@@ -86,6 +87,29 @@ describe("swipe deck in Tern", () => {
 		expect(ui.node("col", "done").p.role).toBe("omp.swipe.done");
 		ui.click("button", "submit");
 		expect(onSubmit).toHaveBeenCalledWith({ run: "r7", n_plus_one: true, stale_badge: false });
+	});
+
+	it("shows Enter only on the selected action after the deck is finished", async () => {
+		await using ui = await nativeShell();
+		const onSubmit = vi.fn();
+		const onCancel = vi.fn();
+		const model = new SwipeDeckModel(parseHtmlForm(DECK), { onSubmit, onCancel });
+		let card: UiNode | undefined;
+		ui.shell.dock.slot("ask").set(() => (card = singleNode(SwipeDeckDialog({ model }))));
+		ui.shell.focus(card!);
+		ui.type("\x1b[C\x1b[D\x1b[A");
+		expect(ui.node("button", "submit").p.keys).toEqual(["enter"]);
+		ui.type("\x1b[B");
+		expect(ui.node("button", "undo").p.keys).toEqual(["enter"]);
+		expect(ui.node("button", "submit").p.keys).toBeUndefined();
+		ui.type("\x1b[B");
+		expect(ui.node("button", "cancel").p.keys).toEqual(["enter"]);
+		expect(ui.node("button", "submit").p.keys).toBeUndefined();
+		expect(ui.node("button", "undo").p.keys).toBeUndefined();
+		expect(JSON.stringify(ui.tree(ui.node("col", "done").id))).not.toContain("sends your answers");
+		ui.type("\r");
+		expect(onCancel).toHaveBeenCalledTimes(1);
+		expect(onSubmit).not.toHaveBeenCalled();
 	});
 });
 

@@ -947,7 +947,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return appInterruptKeys(this.keybindings)[0] ?? "escape";
 	}
 	interruptFromPointer(): void {
-		this.#inputController.handleInterrupt();
+		this.#inputController.handleInterrupt("stop-action");
 	}
 
 	/** Feed the native HUD pills: running agents and background jobs (the jobs a running agent owns count as its). */

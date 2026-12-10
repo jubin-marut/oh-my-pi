@@ -1,5 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { logger } from "@oh-my-pi/pi-utils";
+import { cfgTuiMotion, cfgTuiMouse } from "../src/modes/settings";
+import { AskTool } from "../src/tools/ask";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 
@@ -13,6 +17,247 @@ describe("libkitty end-to-end", () => {
 
 	const buffer = (): string[] => [...fixture.term.scrollback(), ...fixture.term.screen()];
 	const viewport = (): string[] => fixture.term.screen();
+
+	async function startAsk(deckQuestion?: string) {
+		const { mode, term, session } = fixture;
+		cfgTuiMouse.set(session.settings, false);
+		cfgTuiMotion.set(session.settings, "none");
+		await mode.init({ suppressWelcomeIntro: true });
+		const html = deckQuestion
+			? `<form><booldeck><card name="keep">${deckQuestion}</card></booldeck></form>`
+			: '<form><label>Release note <input name="note"></label></form>';
+		const mock = createMockModel({
+			responses: [
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "ask",
+							name: "ask",
+							arguments: { html },
+						},
+					],
+				},
+				{ content: ["Noted."] },
+				{ content: ["Follow-up received."] },
+			],
+		});
+		const tool = new AskTool({
+			hasUI: true,
+			cwd: session.sessionManager.getCwd(),
+			getSessionFile: () => session.sessionManager.getSessionFile() ?? null,
+			getSessionSpawns: () => null,
+			settings: session.settings,
+			getAgentSession: () => session,
+		});
+		const execute = tool.execute.bind(tool);
+		const context = session.buildAskReanswerContext(mode.getToolUIContext()!);
+		tool.execute = (id, params, signal, onUpdate) => execute(id, params, signal, onUpdate, context);
+		session.agent.getApiKey = () => "test-key";
+		session.agent.streamFn = mock.stream;
+		session.agent.setTools([tool]);
+		const turn = session.agent.prompt("Please ask me for the release note.");
+		await term.waitFor(rows => rows.some(row => row.includes(deckQuestion ?? "Release note")));
+		if (!deckQuestion) {
+			term.type("keep this draft");
+			await term.waitFor(rows => rows.some(row => row.includes("keep this draft")));
+		}
+		return { turn };
+	}
+
+	function askResult(): ToolResultMessage {
+		const result = fixture.session.messages.findLast(
+			message => message.role === "toolResult" && message.toolName === "ask",
+		);
+		if (result?.role !== "toolResult") throw new Error("ask did not finish");
+		return result;
+	}
+
+	it("returns composer Escape to the pending ask without cancelling its draft", async () => {
+		const { turn } = await startAsk();
+		const { mode, term, session } = fixture;
+		await session.sendCustomMessage(
+			{ customType: "mail-notice", content: "New inbox mail.", display: true, attribution: "agent" },
+			{ triggerTurn: true, deliverAs: "followUp" },
+		);
+		term.press("escape");
+		await term.settle();
+		expect(mode.shell.focused()).toBe(mode.composer.field);
+		term.press("escape");
+		await term.settle();
+		expect(session.isStreaming).toBe(true);
+		expect(mode.shell.focused()).not.toBe(mode.composer.field);
+		const isNotice = (message: (typeof session.messages)[number]) =>
+			message.role === "custom" && message.customType === "mail-notice";
+		expect(session.messages.some(isNotice)).toBe(false);
+		term.press("enter");
+		await turn;
+		expect(askResult().isError).toBe(false);
+		expect(JSON.stringify(askResult().content)).toContain("keep this draft");
+		expect(session.messages.findIndex(isNotice)).toBeGreaterThan(session.messages.indexOf(askResult()));
+	});
+
+	it("discards unsubmitted input after an explicit stop and records its source", async () => {
+		const info = spyOn(logger, "info");
+		try {
+			const { turn } = await startAsk();
+			const { mode, session } = fixture;
+			mode.interruptFromPointer();
+			await turn;
+			await session.waitForIdle();
+			expect(session.isStreaming).toBe(false);
+			expect(info).toHaveBeenCalledWith(
+				"Turn abort requested",
+				expect.objectContaining({ source: "stop-action", askPending: true }),
+			);
+			const result = askResult();
+			expect(result.isError).toBe(true);
+			expect(JSON.stringify(result.content)).not.toContain("keep this draft");
+		} finally {
+			info.mockRestore();
+		}
+	});
+
+	it("explicitly cancels a running ask from the terminal's Cancel entry", async () => {
+		const { turn } = await startAsk();
+		const { term, session } = fixture;
+		expect(term.text()).toMatch(/Submit\s+Cancel/);
+		term.press("tab");
+		term.press("right");
+		term.press("enter");
+		await turn;
+		const result = askResult();
+		expect(session.isStreaming).toBe(false);
+		expect(result.isError).toBe(true);
+		expect(result.content).toEqual([{ type: "text", text: "Ask tool was cancelled by the user" }]);
+		expect(JSON.stringify(result)).not.toContain("keep this draft");
+	});
+
+	it("honors a custom interrupt binding without refocusing an ask", async () => {
+		const info = spyOn(logger, "info");
+		try {
+			const { turn } = await startAsk();
+			const { mode, term } = fixture;
+			mode.keybindings.setUserBindings({ "app.interrupt": ["escape", "alt+z"] });
+			term.press("escape");
+			await term.settle();
+			expect(mode.shell.focused()).toBe(mode.composer.field);
+			term.press("alt+z");
+			await term.settle();
+			expect(mode.shell.dock.slot("ask").occupied()).toBe(false);
+			await turn;
+			expect(askResult().isError).toBe(true);
+			expect(info).toHaveBeenCalledWith(
+				"Turn abort requested",
+				expect.objectContaining({ source: "interrupt-binding", askPending: true }),
+			);
+		} finally {
+			info.mockRestore();
+		}
+	});
+
+	it.each(["swipe deck", "legacy ask"] as const)("cancels a non-turn %s with legacy Alt+X bytes", async kind => {
+		const { mode, term } = fixture;
+		cfgTuiMouse.set(mode.settings, false);
+		await mode.init({ suppressWelcomeIntro: true });
+		const ui = mode.getToolUIContext()!;
+		const question = "Keep the keyboard shortcut?";
+		const pending =
+			kind === "swipe deck"
+				? ui.formDialog!(`<form><booldeck><card name="keep">${question}</card></booldeck></form>`)
+				: ui.askDialog!([{ id: "keep", question, options: [{ label: "Yes" }, { label: "No" }] }]);
+		await term.waitFor(rows => rows.some(row => row.includes(question)));
+		term.feed("\x1bx");
+		await term.settle();
+		expect(mode.shell.dock.slot("ask").occupied()).toBe(false);
+		expect(await pending).toBeUndefined();
+	});
+
+	it.each([
+		["swipe deck", "down"],
+		["swipe deck", "tab"],
+		["legacy ask", "down"],
+		["legacy ask", "tab"],
+	] as const)("navigates to %s Cancel with select-down bound to %s", async (kind, key) => {
+		const { mode, term } = fixture;
+		cfgTuiMouse.set(mode.settings, false);
+		await mode.init({ suppressWelcomeIntro: true });
+		mode.keybindings.setUserBindings({ "app.ask.cancel": [], "tui.select.down": key });
+		const ui = mode.getToolUIContext()!;
+		const question = "Cancel without a shortcut?";
+		const pending =
+			kind === "swipe deck"
+				? ui.formDialog!(`<form><booldeck><card name="keep">${question}</card></booldeck></form>`)
+				: ui.askDialog!([{ id: "keep", question, options: [{ label: "Yes" }, { label: "No" }] }]);
+		await term.waitFor(rows => rows.some(row => row.includes(question)), 1000);
+		const hint = kind === "swipe deck" ? "for Undo and Cancel" : "past the last option to Cancel";
+		expect(term.text()).toContain(`${key === "tab" ? "⇥" : "↓"} ${hint}`);
+		if (key === "down") {
+			term.press("tab");
+			term.press("enter");
+			await term.settle();
+			expect(mode.shell.dock.slot("ask").occupied()).toBe(true);
+			term.press("escape");
+			await term.settle();
+		}
+		// The legacy dialog walks the option rows (including Other) before Cancel.
+		for (let i = 0; i < (kind === "swipe deck" ? 2 : 3); i++) term.press(key);
+		await term.waitFor(rows => rows.some(row => row.includes("⏎ Cancel")), 1000);
+		term.press("enter");
+		await term.settle();
+		expect(mode.shell.dock.slot("ask").occupied()).toBe(false);
+		expect(await pending).toBeUndefined();
+	});
+
+	it("does not stop a running swipe ask on one Tab and Enter even when Tab moves down", async () => {
+		const { turn } = await startAsk("Keep running?");
+		const { mode, session, term } = fixture;
+		mode.keybindings.setUserBindings({ "app.ask.cancel": [], "tui.select.down": "tab" });
+		term.press("tab");
+		term.press("enter");
+		await term.settle();
+		expect(session.isStreaming).toBe(true);
+		expect(mode.shell.dock.slot("ask").occupied()).toBe(true);
+		term.press("tab");
+		term.press("tab");
+		await term.waitFor(rows => rows.some(row => row.includes("⏎ Cancel")), 1000);
+		term.press("enter");
+		await turn;
+		expect(askResult().isError).toBe(true);
+	});
+
+	it("shows only Cancel's Enter hint once chosen on a finished swipe deck", async () => {
+		const { turn } = await startAsk("Submit or cancel?");
+		const { term } = fixture;
+		term.press("right");
+		await term.waitFor(
+			rows => rows.some(row => row.includes("That's every card")) && rows.some(row => row.includes("⏎ send")),
+			1000,
+		);
+		term.press("down");
+		term.press("down");
+		await term.waitFor(rows => rows.some(row => row.includes("⏎ Cancel")), 1000);
+		expect(term.screen().join("\n")).not.toContain("⏎ send");
+		term.press("enter");
+		await turn;
+		expect(askResult().isError).toBe(true);
+	});
+
+	it("does not show an Enter hint for a swipe deck when confirmation is unbound", async () => {
+		const { turn } = await startAsk("No confirm key?");
+		const { mode, term } = fixture;
+		mode.keybindings.setUserBindings({ "tui.select.confirm": [] });
+		term.press("right");
+		await term.waitFor(rows => rows.some(row => row.includes("That's every card")), 1000);
+		expect(term.screen().join("\n")).not.toContain("⏎ send");
+		term.press("down");
+		term.press("down");
+		await term.waitFor(rows => rows.some(row => row.includes("Cancel selected")), 1000);
+		expect(term.screen().join("\n")).not.toContain("⏎ Cancel");
+		term.feed("\x1bx");
+		await turn;
+		expect(askResult().isError).toBe(true);
+	});
 
 	async function draft(text: string) {
 		await fixture.mode.init({ suppressWelcomeIntro: true });

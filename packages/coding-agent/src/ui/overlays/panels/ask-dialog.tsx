@@ -31,6 +31,7 @@ import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../../uti
 import "../../styles/panels/ask-dialog";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { actionKeyId, confirmKbd } from "../../keys/hints";
 import { ActionButton } from "./common";
 
 /** Label of the free-text row in the terminal. */
@@ -212,6 +213,7 @@ export class AskDialogModel {
 	revealable = false;
 	/** The terminal's one-line hidden form. */
 	hidden = false;
+	cancelSelected = false;
 	/** PgUp/PgDn paging of the terminal body (rows, the painter clamps). */
 	pageOffset: number | undefined;
 	/** Where the terminal body was last scrolled (it moves as little as it can). */
@@ -369,10 +371,13 @@ export class AskDialogModel {
 		if (this.closed || this.#promptActive) return true;
 		this.resetCountdown();
 		if (matchesSelectCancel(id)) {
+			this.cancelSelected = false;
+			this.touch();
 			this.options.releaseKeys?.();
 			return true;
 		}
 		if (getKeybindings().matchesId(id, "app.ask.hide")) {
+			this.cancelSelected = false;
 			this.hidden = !this.hidden;
 			this.touch();
 			return true;
@@ -384,10 +389,20 @@ export class AskDialogModel {
 			this.touch();
 			return true;
 		}
-		const nav = selectKeyId(id);
+		const bindings = getKeybindings();
+		const nav = selectKeyId(id, bindings) || (id === "down" && bindings.keysFor("tui.select.down").length === 0 ? "down" : "");
 		if (this.hidden) {
 			if (nav !== "enter") return false;
 			this.hidden = false;
+			this.touch();
+			return true;
+		}
+		if (this.cancelSelected) {
+			if (nav === "enter") this.finishCancel();
+			else if (nav === "down") return true;
+			else if (nav === "tab") this.options.releaseKeys?.();
+			else if (nav !== "shift+tab" && nav !== "left" && nav !== "up") return false;
+			this.cancelSelected = false;
 			this.touch();
 			return true;
 		}
@@ -413,12 +428,13 @@ export class AskDialogModel {
 			case "down":
 				if (state.cursor < last) state.cursor += 1;
 				else if (index + 1 < this.questions.length) this.openAt(index + 1, "first");
+				else this.cancelSelected = true;
 				this.pageOffset = undefined;
 				this.touch();
 				return true;
 			case "tab":
 			case "right":
-				if (id === "tab" && index + 1 >= this.questions.length) {
+				if (nav === "tab" && index + 1 >= this.questions.length) {
 					this.options.releaseKeys?.();
 					return true;
 				}
@@ -448,6 +464,7 @@ export class AskDialogModel {
 	action(act: string, keypath: string): void {
 		if (this.closed || this.#promptActive) return;
 		this.options.claimKeys?.();
+		this.cancelSelected = false;
 		if (act === "cancel") return this.finishCancel();
 		if (act === "submit") {
 			this.resetCountdown();
@@ -476,6 +493,7 @@ export class AskDialogModel {
 		const rows = this.rows(question);
 		const at = rows.findIndex(row => row.key === item);
 		if (at < 0) return;
+		this.cancelSelected = false;
 		this.resetCountdown();
 		state.cursor = at;
 		this.pageOffset = undefined;
@@ -743,7 +761,7 @@ function OpenQuestion(props: { readonly model: AskDialogModel; readonly index: n
 		>
 			{header && <text role="omp.ask.header" spans={[{ s: "muted", t: replaceTabs(header) }]} />}
 			<md key="question" role="omp.ask.question" text={replaceTabs(sanitizeCarriageReturns(question.question))} />
-			<list key={`q${index}`} role="omp.ask.options" selected={highlighted?.key ?? null}>
+			<list key={`q${index}`} role="omp.ask.options" selected={model.cancelSelected ? null : highlighted?.key ?? null}>
 				{rows.map(row => {
 					const option = row.kind === "option" ? question.options[row.optionIndex ?? -1] : undefined;
 					const checked =
@@ -822,7 +840,7 @@ export function AskDialog(props: AskDialogProps): JSXNode {
 			transition="layout"
 			reveal="start"
 			term={() => (model.rev(), { model })}
-			onKey={key => model.key(key.id, key.text)}
+			onKey={key => key.kind !== "release" && model.key(key.id, key.text)}
 			onAction={(act, event) => model.action(act, event.key)}
 			onSelect={(item, event) => model.rowEvent("select", event.key, item)}
 			onActivate={(item, event) => model.rowEvent("activate", event.key, item)}
@@ -875,7 +893,18 @@ export function AskDialog(props: AskDialogProps): JSXNode {
 				)}
 				<spacer grow={1} />
 				<ActionButton id="note" label="Note" title="Add a note to the highlighted answer  n" keys={["n"]} />
-				<ActionButton id="cancel" label="Cancel" title="Cancel without answering" />
+				{() => {
+					model.rev();
+					return (
+						<ActionButton
+							id="cancel"
+							label="Cancel"
+							title="Move down past the last option to select Cancel"
+							keys={model.cancelSelected ? confirmKbd() : [actionKeyId("tui.select.down", "down")]}
+							mark={model.cancelSelected ? "pick" : undefined}
+						/>
+					);
+				}}
 				<ActionButton id="submit" label="Submit" title="Submit the answers" tone="accent" />
 			</row>
 		</col>

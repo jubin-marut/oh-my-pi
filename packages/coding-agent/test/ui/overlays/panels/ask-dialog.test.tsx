@@ -1,12 +1,14 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { expect, test } from "bun:test";
-import { signal } from "@oh-my-pi/pi-tui";
+import { expect, test, vi } from "bun:test";
+import { signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,
 } from "../../../../src/modes/view-model/overlays/ask-dialog";
 import { AskDialog, AskDialogModel, type AskDialogOptions } from "../../../../src/ui/overlays/panels/ask-dialog";
+import { singleNode } from "../../../../src/ui/extensions/render-output";
+import { nativeShell } from "../../../helpers/native-shell";
 import { type Driver, panelSuite } from "./harness";
 
 const LONG_Q = `Which **approach** should we take for the \`migration\`? ${"This question is long and keeps going. ".repeat(12)}`;
@@ -106,6 +108,29 @@ panelSuite({
 			},
 		};
 	},
+});
+
+test("a native option click takes Enter back from the keyboard-selected Cancel", async () => {
+	await using ui = await nativeShell();
+	const onSubmit = vi.fn();
+	const onCancel = vi.fn();
+	const model = new AskDialogModel(
+		[{ id: "items", question: "Which?", multi: true, options: [{ label: "A" }, { label: "B" }] }],
+		{ onSubmit, onCancel, onPrompt: async () => undefined },
+		{},
+	);
+	let card: UiNode | undefined;
+	ui.shell.dock.slot("ask").set(() => (card = singleNode(AskDialog({ model }))));
+	ui.shell.focus(card!);
+	ui.type("\x1b[B\x1b[B\x1b[B");
+	expect(ui.node("button", "cancel").p.keys).toEqual(["enter"]);
+	ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "q0").id, item: ui.node("item", "option:1").id });
+	expect(ui.node("button", "cancel").p.keys).not.toContain("enter");
+	ui.type("\r");
+	expect(onCancel).not.toHaveBeenCalled();
+	expect(onSubmit).toHaveBeenCalledWith(
+		expect.objectContaining({ results: [expect.objectContaining({ selectedOptions: ["B"] })] }),
+	);
 });
 
 test("Submit sends with an earlier multi-select left empty instead of reopening it", () => {

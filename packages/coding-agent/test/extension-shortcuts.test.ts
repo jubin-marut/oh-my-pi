@@ -88,9 +88,9 @@ describe("extension shortcuts", () => {
 		const {
 			runner,
 			apis: [, second],
-		} = await loadRunner(undefined, keys("ctrl+C", "alt+X"), noop);
-		expect([...runner.getShortcuts().keys()]).toEqual(["alt+x"]);
-		expect(second!.getShortcutConflict("alt+x")).toEqual({ kind: "extension", extensionPath: "ext-0" });
+		} = await loadRunner(undefined, keys("ctrl+C", "alt+Z"), noop);
+		expect([...runner.getShortcuts().keys()]).toEqual(["alt+z"]);
+		expect(second!.getShortcutConflict("alt+z")).toEqual({ kind: "extension", extensionPath: "ext-0" });
 	});
 
 	it("binds only the last registration of a chord in any spelling, and reports that one", async () => {

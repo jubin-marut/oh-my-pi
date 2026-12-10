@@ -1,4 +1,4 @@
-{% if interrupted %}Ask interrupted by message. Answers the user gave before it:{% else %}{% if timedOut %}No answer before the timeout; submitted the form's current values:{% else %}User answers:{% endif %}{% endif %}
+{% if timedOut %}No answer before the timeout; submitted the form's current values:{% else %}User answers:{% endif %}
 {{json}}
 {% if notes %}
 Option notes:

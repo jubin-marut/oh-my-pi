@@ -459,7 +459,7 @@ function Actions(props: {
 			: undefined;
 	// Enter on the Submit row presses its picked button: Submit, one of the form's actions, or Cancel.
 	const pressed = active === "submit" ? model.pressed() : undefined;
-	const enterSubmits = (active === "submit" && !pressed) || model.sole;
+	const enterSubmits = model.focused() && (active === "submit" ? !pressed : model.sole && field?.kind === "text");
 	const enterTitle = (label: string): string => `${label}  ${keyTitle(actionKeyId("tui.select.confirm", "enter"))}`;
 	// A button Enter presses while picked on the Submit row.
 	const pickableButton = (id: string, entry: HtmlFormAction): JSXNode => {

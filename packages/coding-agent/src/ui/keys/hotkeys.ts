@@ -110,6 +110,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 					keys: [act("app.links.hint")],
 					action: "Pick an extension link on screen by its tag; press again to browse the whole transcript",
 				},
+				{ keys: [act("app.ask.cancel")], action: "Cancel the focused ask without submitting" },
 				{ keys: [act("app.ask.hide")], action: "Hide/show a pending ask question" },
 				{ keys: [act("app.ask.note")], action: "Add or edit a note on an ask option" },
 				{ keys: [act("app.approval.approve")], action: "Approve a pending tool call" },

@@ -19,6 +19,7 @@ interface AppKeybindings {
 	"app.model.selectTemporary": true;
 	"app.tools.expand": true;
 	"app.tools.toggleVisibility": true;
+	"app.ask.cancel": true;
 	"app.ask.hide": true;
 	"app.ask.note": true;
 	"app.approval.approve": true;
@@ -142,6 +143,10 @@ export const KEYBINDINGS = {
 	"app.tools.toggleVisibility": {
 		defaultKeys: "ctrl+shift+o",
 		description: "Cycle tool activity: detailed, concise, hidden",
+	},
+	"app.ask.cancel": {
+		defaultKeys: "alt+x",
+		description: "Cancel the focused ask without submitting",
 	},
 	"app.ask.hide": {
 		defaultKeys: "alt+h",

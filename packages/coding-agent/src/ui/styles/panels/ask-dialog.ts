@@ -28,7 +28,7 @@ import { bindingGlyph, boxRows, termOf } from "./common";
 
 const DIALOG_HEIGHT_RATIO = 0.7;
 const MIN_DIALOG_ROWS = 10;
-const PANEL_CHROME_ROWS = 2;
+const PANEL_CHROME_ROWS = 3; // Two borders and the keyboard Cancel hint.
 const MIN_BODY_ROWS = 5;
 /** Rows an ask leaves to the composer and status line under it. */
 const RESERVED_ROWS = 8;
@@ -189,7 +189,7 @@ function openLines(theme: Theme, model: AskDialogModel, width: number): { lines:
 	const starts: number[] = [];
 	model.rows(question).forEach((row, i) => {
 		starts.push(lines.length);
-		lines.push(...rowLines(theme, model, row, i === state.cursor, width));
+		lines.push(...rowLines(theme, model, row, !model.cancelSelected && i === state.cursor, width));
 	});
 	starts.push(lines.length);
 	return { lines, starts };
@@ -316,6 +316,10 @@ function paintAskCard(node: UiNode, cx: PaintContext): Block {
 			content.push(`${padTo(truncate(line, inner - 1, ""), inner - 1)}${bar}`);
 		}
 	}
+	const cancel = model.cancelSelected
+		? `${bindingGlyph("tui.select.confirm", "enter")} Cancel`
+		: `${bindingGlyph("tui.select.down", "down")} past the last option to Cancel`;
+	content.push(theme.fg(model.cancelSelected ? "accent" : "dim", truncate(cancel, inner, "…")));
 	if (skip)
 		content.push(theme.fg("warning", truncate(`${theme.symbols.symbol("status.warning")} ${skip}`, inner, "…")));
 	return { rows: boxRows(theme, title(model), content, cx.width) };
