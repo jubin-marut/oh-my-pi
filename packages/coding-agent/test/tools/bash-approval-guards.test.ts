@@ -407,6 +407,36 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
+	it("does not use the unbound yolo fallback for rejected prefixes or wrapped shells and timeouts", async () => {
+		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-dispatch-fallback-")));
+		try {
+			const env = approvalFixtureEnv(home, "bun", "python3");
+			env.PATH = `${home}/.nix-profile/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
+			const tool = createBashTool({ "bash.patterns": [] }, { cwd: home, env });
+			for (const command of [
+				'command "$flag" sh -c "echo hi"',
+				'command -x sh -c "echo hi"',
+				'command "$flag" python3 -c "print(1)"',
+				'command "$flag" timeout 35 nohup bun --version',
+				'nohup sh -c "echo hi"',
+				'exec sh -c "echo hi"',
+				'env sh -c "echo hi"',
+				"env timeout 35 nohup bun --version",
+				"nohup timeout 35 sudo bun --version",
+				'env -S "sh -c true"',
+			]) {
+				expect(await resolveApproval(tool, { command }, "yolo"), command).toMatchObject({
+					policy: "prompt", source: "tool",
+				});
+			}
+			for (const command of ["timeout 35 bun --version", 'python3 -c "print(1)"', "command -v sh"]) {
+				expect((await resolveApproval(tool, { command }, "yolo")).policy, command).toBe("allow");
+			}
+		} finally {
+			fs.rmSync(home, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["env uname -s", "/usr/bin/env uname -s", "xargs uname", "find . -exec uname \\;", "sh -c 'uname -s'"])(
 		"prompts before crossing a second resolution boundary: %s",
 		async command => {

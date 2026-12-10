@@ -1527,11 +1527,15 @@ function approvalDispatchStart(
 	return start;
 }
 
+function isTimeoutLauncher(executable: string): boolean {
+	return /^g?timeout(?:\.exe)?$/iu.test(path.win32.basename(executable));
+}
+
 /** Launches that need a certificate even when the approval mode allows exec. */
 function needsBashLaunchBinding(invocation: ApprovalSimpleCommand, start: number): boolean {
 	const { argv, unknownWordIndices, globWordIndices } = invocation;
 	const name = argv[start] ?? "";
-	if (/^g?timeout(?:\.exe)?$/iu.test(path.posix.basename(name))) {
+	if (isTimeoutLauncher(name)) {
 		// A timeout launch consumes a duration and a child. One expanded
 		// word could supply both, so absence of literal operands isn't proof.
 		return argv.length > start + 2 || unknownWordIndices.some(index => index > start) ||
@@ -1947,12 +1951,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let inlinePython = false;
 		let requiresLaunchBinding = false;
 		for (const invocation of executionAnalysis.invocations) {
-			const start = approvalDispatchStart(invocation, true);
-			if (typeof start !== "number" || toolCommands.has(invocation.argv[start] ?? "")) continue;
-			requiresLaunchBinding ||= needsBashLaunchBinding(invocation, start);
+			const dispatch = approvalDispatchStart(invocation, true);
+			if (dispatch === "reject") {
+				requiresLaunchBinding = true;
+				continue;
+			}
+			if (dispatch === "query" || toolCommands.has(invocation.argv[dispatch] ?? "")) continue;
+			const globs = invocation.globWordIndices.length > 0 ? new Set(invocation.globWordIndices) : undefined;
+			// Stop at timeout: scanning past it would hide the wrapper's own
+			// dispatch boundary even when its eventual child looks harmless.
+			const offset = unwrapLauncherIndex(invocation.argv, globs, { start: dispatch, stopAt: isTimeoutLauncher });
+			if (offset === "reject") {
+				requiresLaunchBinding = true;
+				continue;
+			}
+			requiresLaunchBinding ||= needsBashLaunchBinding(invocation, offset);
 			// Inline Python stays exec-tier; the mode can allow it only with a binding.
-			const offset = unwrapLauncherIndex(invocation.argv);
-			inlinePython = offset !== "reject" && !toolCommands.has(invocation.argv[offset] ?? "") &&
+			inlinePython = !toolCommands.has(invocation.argv[offset] ?? "") &&
 				classifyInlinePythonExecution(invocation.argv, offset, invocation) !== undefined;
 			if (inlinePython) break;
 		}

@@ -449,11 +449,16 @@ export function shellCommandPayload(argv: readonly string[], startIndex: number)
 	return inline ? argv[i] : undefined;
 }
 
-export function unwrapLauncherIndex(argv: readonly string[], globIndices?: ReadonlySet<number>): number | "reject" {
-	let offset = 0;
+export function unwrapLauncherIndex(
+	argv: readonly string[],
+	globIndices?: ReadonlySet<number>,
+	{ start = 0, stopAt }: { start?: number; stopAt?: (name: string) => boolean } = {},
+): number | "reject" {
+	let offset = start;
 	for (let depth = 0; depth < 8 && offset < argv.length; depth++) {
 		if (globIndices?.has(offset)) return "reject";
 		const name = commandBasename(argv[offset]!).toLowerCase();
+		if (stopAt?.(name)) return offset;
 		const spec = Object.hasOwn(LAUNCHERS, name) ? LAUNCHERS[name] : undefined;
 		if (!spec) return offset;
 		let i = offset + 1;
@@ -490,8 +495,10 @@ export function unwrapLauncherIndex(argv: readonly string[], globIndices?: Reado
 		}
 		offset = i;
 	}
-	if (offset < argv.length && Object.hasOwn(LAUNCHERS, commandBasename(argv[offset]!).toLowerCase())) {
-		return "reject";
+	if (offset < argv.length) {
+		if (globIndices?.has(offset)) return "reject";
+		const name = commandBasename(argv[offset]!).toLowerCase();
+		if (!stopAt?.(name) && Object.hasOwn(LAUNCHERS, name)) return "reject";
 	}
 	return offset;
 }
