@@ -1174,17 +1174,13 @@ describe("bash compound (&&) approval", () => {
 			"GOWORK=off : && go vet ./...",
 			"GOWORK=off cd /tmp && go vet ./...",
 			"GOWORK=off env go vet ./... && git status --short",
+			"'GOWORK'=off go vet ./... && git status --short",
 			"'BASH_CMDS[go]'=/tmp/evil go vet ./... && git status --short",
 			"git status --short && go vet GOWORK=off ./...",
 			"git -c alias.x='!touch /tmp/pwn; printf ok' x && git status --short",
 		]) {
 			expect((await resolveApproval(createBashTool(overrides), { command }, "always-ask")).policy, command).toBe("prompt");
 		}
-		const quotedName = "'GOWORK'=off go vet ./... && git status --short";
-		expect(await resolveApproval(createBashTool(overrides), { command: quotedName }, "always-ask")).toMatchObject({
-			policy: "deny",
-			reason: expect.stringContaining("`GOWORK=off` is not a command"),
-		});
 	});
 
 	it("inherits standalone approval fallback when any literal && segment is unmatched", async () => {

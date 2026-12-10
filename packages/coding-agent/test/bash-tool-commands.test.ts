@@ -13,6 +13,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/types";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
@@ -25,6 +26,7 @@ import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
@@ -618,11 +620,12 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		});
 		try {
 			await waitFor(async () => (await Bun.file(output).text()).includes("latest"), "service output", 1_000);
-			const tool = new BashTool(
-				bashSession([], {
-					settings: Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false }),
-				}),
-			);
+			const settings = Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false });
+			spyOn(settings, "getShellConfig").mockReturnValue({
+				shell: "/bin/sh", args: ["-c"], env: { PATH: "/usr/bin:/bin" }, prefix: undefined,
+			});
+			const tool = new BashTool(bashSession([], { settings }));
+			expect((await resolveApproval(tool, { command: "o2ctl services list" }, "yolo")).policy).toBe("allow");
 
 			const added = await run(tool, `o2ctl services add adopted ${child.pid}`);
 			expect(added.text).toContain(`pid ${child.pid}`);
@@ -832,6 +835,21 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		const { text } = await run(tool, "fake --flag v");
 		expect(text).toContain("fake:v");
 		expect(createTerminal).toHaveBeenCalledTimes(1);
+	});
+
+	it.skipIf(process.platform === "win32")("routes a quoted apply_patch heredoc to the enabled edit tool", async () => {
+		const settings = Settings.isolated({ "bashInterceptor.enabled": false });
+		spyOn(settings, "getShellConfig").mockReturnValue({
+			shell: "/bin/sh", args: ["-c"], env: { HOME: cwd, PATH: "/usr/bin:/bin" }, prefix: undefined,
+		});
+		const session = bashSession([], { settings });
+		const edit = new EditTool(session, "apply_patch");
+		session.getToolForEvalBridge = name => name === "apply_patch" ? edit as Tool : undefined;
+		const tool = new BashTool(session);
+		const input = { command: "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: patched.txt\n+patched through edit\n*** End Patch\nEOF" };
+		expect((await resolveApproval(tool, input, "yolo")).policy).toBe("allow");
+		expect((await tool.execute("apply-patch-heredoc", input)).isError).not.toBe(true);
+		expect(await Bun.file(path.join(cwd, "patched.txt")).text()).toBe("patched through edit\n");
 	});
 
 	it("waits on a plan proposal's verdict in the foreground past the auto-background threshold (#21296)", async () => {

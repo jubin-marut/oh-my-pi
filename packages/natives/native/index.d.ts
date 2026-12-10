@@ -863,6 +863,11 @@ export declare class Shell {
    */
   fork(): Shell
   /**
+   * Filter names to functions, aliases or hashed commands in the last published session state.
+   * Returns `null` if state is unavailable or absence cannot be checked against this search path.
+   */
+  definedCommandNames(names: Array<string>, path: string): Array<string> | null
+  /**
    * Carry what `fork` (a `fork()` of this shell whose `run` settled)
    * changed, its variables, functions, aliases, options and traps, into
    * this shell's session: at the end of the command it runs now, or at

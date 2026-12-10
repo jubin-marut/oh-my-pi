@@ -37,7 +37,7 @@ import {
 	resolveOutputSinkHeadBytes,
 } from "../tools/output-meta";
 import { quotePosixArgv } from "../utils/shell-quote";
-import { getOrCreateSnapshot } from "../utils/shell-snapshot";
+import { cachedShellSnapshot, getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
@@ -360,6 +360,33 @@ export async function applyDirenvPreflight(
 const shellSessions = new Map<string, Shell>();
 /** Session keys with a command currently in flight on the persistent Shell. */
 const shellSessionsInUse = new Set<string>();
+
+/**
+ * Read definitions from the same persistent shell that execution will use.
+ * Do not start a shell or run a probe; an uninitialized startup snapshot or busy shell is inconclusive.
+ */
+export async function inspectShellCommandDefinitions(
+	names: string[],
+	searchPath: string,
+	config: ShellConfig,
+	options: Pick<BashExecutorOptions, "sessionKey" | "minimize" | "gitGuard" | "ovnfs">,
+): Promise<string[] | undefined> {
+	const { shell, prefix, env } = config;
+	const settings = await Settings.init();
+	const minimizer = options.minimize === false ? undefined : buildMinimizerOptions(cfgShellMinimizer.get(settings));
+	const snapshotPath = isBashShell(shell) ? cachedShellSnapshot(shell, env) : null;
+	if (snapshotPath === undefined) return undefined;
+	const key = buildSessionKey(shell, prefix, snapshotPath, shellSessionEnv(env, options), options.sessionKey, minimizer);
+	if (shellSessionsInUse.has(key)) return undefined;
+	const session = shellSessions.get(key);
+	// A new shell with no startup script has no functions or aliases.
+	if (!session) return snapshotPath === null ? [] : undefined;
+	return session.definedCommandNames?.(names, searchPath) ?? undefined;
+}
+
+function shellSessionEnv(env: ShellConfig["env"], options?: Pick<BashExecutorOptions, "gitGuard" | "ovnfs">) {
+	return options?.gitGuard ? { ...env, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" } : env;
+}
 
 /**
  * Shells retained past their turn because a background (`nohup`/`&`) job is
@@ -950,9 +977,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	// The embedded shell reads its builtin switches from the session env; a
 	// different env also keys a separate persistent session.
-	const sessionEnv = options?.gitGuard
-		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
-		: shellEnv;
+	const sessionEnv = shellSessionEnv(shellEnv, options);
 	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
 	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
 	const touchTracked = Boolean(options?.filesystem?.onFileChange);

@@ -401,6 +401,16 @@ impl Shell {
 		fork
 	}
 
+	/// Filter names to those defined in the shell's last command-boundary image.
+	/// `None` means no image was published, or absence cannot be checked against this search path.
+	#[must_use]
+	pub fn defined_command_names(&self, mut names: Vec<String>, path: &str) -> Option<Vec<String>> {
+		let image = self.active.lock().as_ref()?.image.get();
+		let candidate_count = names.len();
+		names.retain(|name| image.has_command_definition(name));
+		(names.len() == candidate_count || image.has_command_search_path(path)).then_some(names)
+	}
+
 	/// Carry what `fork`, a [`Shell::fork`] of this shell whose command
 	/// ended, changed (variables, functions, aliases, options, traps) into
 	/// this shell's session: at the end of the command it runs now, or at

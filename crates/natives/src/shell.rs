@@ -799,6 +799,13 @@ impl Shell {
 		Self { inner: Arc::new(self.inner.fork()) }
 	}
 
+	/// Filter names to functions, aliases or hashed commands in the last published session state.
+	/// Returns `null` if state is unavailable or absence cannot be checked against this search path.
+	#[napi]
+	pub fn defined_command_names(&self, names: Vec<String>, path: String) -> Option<Vec<String>> {
+		self.inner.defined_command_names(names, &path)
+	}
+
 	/// Carry what `fork` (a `fork()` of this shell whose `run` settled)
 	/// changed, its variables, functions, aliases, options and traps, into
 	/// this shell's session: at the end of the command it runs now, or at

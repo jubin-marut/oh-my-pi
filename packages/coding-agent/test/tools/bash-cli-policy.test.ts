@@ -91,10 +91,7 @@ describe("bash.cliPolicies argv-level approval matcher", () => {
 		const bash = makeBash({
 			"omp-nonexistent-test-program": { subcommands: { config: { allow: ["get"], default: "prompt" } } },
 		});
-		expect(await decision(bash, "omp-nonexistent-test-program config get")).toMatchObject({
-			policy: "deny",
-			reason: expect.stringContaining("`omp-nonexistent-test-program` is not a command"),
-		});
+		expect((await decision(bash, "omp-nonexistent-test-program config get")).policy).toBe("prompt");
 	});
 
 	it("allows a certifiable marut GET pipeline, but prompts when a filter executes code or the request can write", async () => {

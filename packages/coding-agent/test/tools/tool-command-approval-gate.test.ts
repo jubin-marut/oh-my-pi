@@ -95,11 +95,8 @@ describe("bash gate for tool-command lines", () => {
 		}
 	});
 
-	it("reports an unmounted command name that is not on PATH", async () => {
-		expect(await bashApproval("unmounted_tool body=hi")).toMatchObject({
-			policy: "deny",
-			reason: expect.stringContaining("`unmounted_tool` is not a command"),
-		});
+	it("does not grant the read tier to an unmounted command name", async () => {
+		expect(await bashApproval("unmounted_tool body=hi")).toMatchObject({ tier: "exec", policy: "prompt" });
 	});
 });
 

@@ -1052,6 +1052,8 @@ export type ToolApprovalDecision =
 			reason?: string;
 			override?: boolean;
 			policy?: "allow" | "deny" | "prompt";
+			/** A preflight failure that may replace a generic prompt, never an explicit approval rule. */
+			inputError?: string;
 	  };
 export type ToolApproval<Result = ToolApprovalDecision | Promise<ToolApprovalDecision>> =
 	| ToolApprovalDecision

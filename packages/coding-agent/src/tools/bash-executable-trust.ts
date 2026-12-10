@@ -113,32 +113,12 @@ export function resolveTrustedApprovalExecutable(
 export function isMissingApprovalExecutable(
 	executable: string,
 	searchPath: string | undefined,
-	cwd: string | undefined,
-	pathExt: string | undefined,
 ): boolean {
-	if (executable.includes("\0") || executable.includes("://")) return false;
-	const windows = process.platform === "win32";
-	const extensions = windows
-		? (pathExt ?? "").split(";").map(ext => ext.trim().toLowerCase()).filter(Boolean)
-			.map(ext => ext.startsWith(".") ? ext : `.${ext}`)
-		: [];
-	if (windows && extensions.length === 0) extensions.push(".com", ".exe", ".bat", ".cmd");
-	const lower = windows ? executable.toLowerCase() : executable;
-	const hasSuffix = extensions.some(ext => lower.endsWith(ext));
-	const missing = (candidate: string): boolean =>
-		isAbsent(candidate) && (hasSuffix || extensions.every(ext => isAbsent(candidate + ext)));
-	if (path.isAbsolute(executable)) return missing(executable);
-	const localCwd = cwd && path.isAbsolute(cwd) ? cwd : undefined;
-	if (executable.includes("/") || (windows && /[\\:]/u.test(executable))) {
-		return localCwd !== undefined && missing(`${localCwd}/${executable}`);
-	}
-	if (searchPath === undefined) return false;
+	// The native VM's Windows drive and PATHEXT lookup is not the POSIX PATH lookup below.
+	if (process.platform === "win32" || /[\\/\0]/u.test(executable) || searchPath === undefined) return false;
+	// Only inspect fixed, operator-configured PATH directories, never the call's cwd.
 	for (const entry of searchPath.split(path.delimiter)) {
-		if (!path.isAbsolute(entry) && localCwd === undefined) return false;
-		// Do not normalize away symlink traversals or treat virtual paths as absent.
-		if (entry.includes("://")) return false;
-		const directory = path.isAbsolute(entry) ? entry : `${localCwd}/${entry || "."}`;
-		if (!missing(`${directory}/${executable}`)) return false;
+		if (!path.isAbsolute(entry) || entry.includes("://") || !isAbsent(`${entry}/${executable}`)) return false;
 	}
 	return true;
 }

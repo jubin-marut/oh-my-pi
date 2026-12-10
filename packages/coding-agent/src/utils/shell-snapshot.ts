@@ -184,6 +184,18 @@ function rcFileStamp(rcFile: string): string {
 	}
 }
 
+/** Cached startup state only: approval must not source the user's rc file. */
+export function cachedShellSnapshot(shell: string, env: Record<string, string | undefined>): string | null | undefined {
+	if (process.platform === "win32") return null;
+	const cached = cachedSnapshots.get(shell);
+	if (cached && fs.existsSync(cached)) return cached;
+	const failure = failedSnapshots.get(shell);
+	if (failure && performance.now() < failure.retryAt &&
+		rcFileStamp(getShellConfigFile(shell, env)) === failure.rcStamp &&
+		Bun.hash(JSON.stringify(env)) === failure.envStamp) return null;
+	return undefined;
+}
+
 /**
  * Create a shell snapshot, caching the result.
  * Returns the path to the snapshot file, or null if creation failed.
@@ -201,34 +213,17 @@ export async function getOrCreateSnapshot(
 	env: Record<string, string | undefined>,
 	timeoutMs = SNAPSHOT_TIMEOUT_MS,
 ): Promise<string | null> {
-	// Skip on Windows (no .bashrc in standard location)
-	if (process.platform === "win32") {
-		return null;
-	}
-
+	const cached = cachedShellSnapshot(shell, env);
+	if (cached !== undefined) return cached;
 	const cacheKey = shell;
-	const cached = cachedSnapshots.get(cacheKey);
-	if (cached) {
-		// A cleaned-up snapshot must be recreated, never handed to the shell.
-		if (fs.existsSync(cached)) return cached;
-		cachedSnapshots.delete(cacheKey);
-	}
+	// A cleaned-up snapshot must be recreated, never handed to the shell.
+	cachedSnapshots.delete(cacheKey);
 
 	const inflight = inflightSnapshots.get(cacheKey);
 	if (inflight) return inflight;
 
 	const rcFile = getShellConfigFile(shell, env);
-	const failure = failedSnapshots.get(cacheKey);
-	if (failure) {
-		if (
-			performance.now() < failure.retryAt &&
-			rcFileStamp(rcFile) === failure.rcStamp &&
-			Bun.hash(JSON.stringify(env)) === failure.envStamp
-		) {
-			return null;
-		}
-		failedSnapshots.delete(cacheKey);
-	}
+	failedSnapshots.delete(cacheKey);
 
 	// Snapshot creation is best-effort: an unexpected throw counts as a failure.
 	const attempt = createSnapshot(shell, env, rcFile, timeoutMs).catch(() => null);
