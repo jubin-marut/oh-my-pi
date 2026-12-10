@@ -5,7 +5,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getLaunchEnvValue } from "@oh-my-pi/pi-utils/env";
 import type { FuzzyClassificationInput, FuzzyClassificationResult } from "./bash-approval-fuzzy-classifier";
-import { isExactPinnedGithubMerge, MUTATION_REASON } from "./bash-approval-github-guard";
 import {
 	evaluateSemanticBashGuards,
 	extractCommandUnits,
@@ -13,7 +12,6 @@ import {
 	type SemanticBashGuardInput,
 	type SemanticBashGuardResult,
 } from "./bash-approval-guards";
-import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 
 export interface AuthzenSubject {
 	type: "durable_role" | "omp_session";
@@ -202,27 +200,7 @@ export async function evaluateBashApprovalViaPdp(
 	if (disposition === "deny") {
 		return { kind: "deny", reason: reason ?? "Denied by PDP policy" };
 	}
-	// Only the exact, trusted Inbox merge may supersede the PR mutation floor.
-	// Keep other PDP prompts (including an unavailable PDP) and narrower operator rules.
 	if (request.subject.type === "durable_role" && request.subject.id === "inbox" && hasGithubPrMutation(input)) {
-		const genericPrompt =
-			disposition === "prompt" &&
-			reason_codes.length === 1 &&
-			(reason_codes[0] === "prompt-gh-mutation" ||
-				(reason_codes[0] === "semantic_guard_prompt" && reason === MUTATION_REASON));
-		const localPatternAllow =
-			disposition === "unknown" && reason_codes.includes("no_semantic_override") && input.baseKind === "allow";
-		if (
-			input.baseKind !== "deny" &&
-			(input.baseKind !== "prompt" ||
-				input.basePromptMatch === "gh pr merge*" ||
-				input.basePromptMatch === "gh pr merge *") &&
-			(genericPrompt || localPatternAllow || (response.decision && disposition === "allow")) &&
-			isExactPinnedGithubMerge(input.analysis) &&
-			resolveTrustedApprovalExecutable("gh", input.searchPath, input.cwd)
-		) {
-			return { kind: "allow" };
-		}
 		return { kind: "prompt", reason: "Inbox pull request mutations require approval" };
 	}
 	if (disposition === "prompt") {
