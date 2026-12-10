@@ -31,7 +31,7 @@ import {
 } from "../../../src/tools/approval";
 import type { ToolSession } from "../../../src/tools";
 import { AskTool } from "../../../src/tools/ask";
-import { cfgToolsApprovalTimeout } from "../../../src/tools/settings";
+import { cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox } from "../../../src/tools/settings";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -1013,6 +1013,28 @@ describe("ExtensionUiController tool approval", () => {
 		}
 		for (const value of [0, 0.001, 0.02, 60, 2_147_483]) {
 			expect(cfgToolsApprovalTimeout.get(Settings.isolated({ "tools.approvalTimeout": value }))).toBe(value);
+		}
+	});
+
+	it("keeps an Inbox approval open past the routing default when routing is off", async () => {
+		const h = makeHarness();
+		Object.defineProperty(h.ctx.session, "extensionRunner", { value: { hasHandlers: () => true } });
+		cfgToolsApprovalTimeoutRouteToInbox.override(h.ctx.settings, false);
+		const abort = new AbortController();
+		vi.useFakeTimers();
+		const pending = h.controller.showCollabAwareApproval(prompt, { signal: abort.signal });
+		void pending.catch(() => {});
+		try {
+			now += 120_001;
+			vi.advanceTimersByTime(120_001);
+			await flushMicrotasks();
+			expect(h.approvalSlot()).toBe(true);
+			h.press("enter");
+			expect(await pending).toBe("once");
+		} finally {
+			abort.abort();
+			h.term.dispose();
+			vi.useRealTimers();
 		}
 	});
 

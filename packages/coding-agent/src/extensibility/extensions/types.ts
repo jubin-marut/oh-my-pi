@@ -242,6 +242,8 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
 export interface ExtensionUIDialogOptions {
 	signal?: AbortSignal;
 	timeout?: number;
+	/** The approval caller owns the deadline; the host may render its countdown but must not install a second gate. */
+	approvalDeadlineManaged?: boolean;
 	/** Close a timed-out form without submitting its current values. */
 	discardFormOnTimeout?: boolean;
 	/** Invoked when the UI times out while waiting for a selection/input */

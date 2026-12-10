@@ -23,6 +23,7 @@ import {
 	resolveApprovalFromContext,
 	sessionApprovalScope,
 	truncateForPrompt,
+	toolApprovalTimeoutMs,
 	ToolApprovalTimeoutError,
 } from "../../tools/approval";
 import { getApprovalGrants } from "../../tools/approval-cache";
@@ -632,6 +633,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						sessionSubject: offerGrants ? sessionScope?.subject : undefined,
 						grants: offerGrants && cacheTargets,
 						signal,
+						...(approvalSettings ? {
+							timeoutMs: toolApprovalTimeoutMs(approvalSettings, this.runner.hasHandlers("prompt_timeout")),
+						} : {}),
 					}),
 				);
 				approved = answer !== "deny";
@@ -647,6 +651,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				);
 				if (
 					err instanceof ToolApprovalTimeoutError &&
+					!privateApproval &&
+					!signal?.aborted &&
 					sessionId &&
 					approvalSettings &&
 					cfgToolsApprovalTimeoutRouteToInbox.get(approvalSettings) &&
@@ -663,11 +669,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						toolCallId,
 						toolName,
 						cwd: this.runner.cwd ?? process.cwd(),
-						question: privateApproval
-							? `Approval for ${toolName} timed out; private arguments are not transferable.`
-							: clean(formatApprovalPrompt(this.tool, observableArgs, reason)),
+						question: clean(formatApprovalPrompt(this.tool, observableArgs, reason)),
 						...(intent ? { intent: clean(intent) } : {}),
-						...(!privateApproval && typeof command === "string" && clean(command) === command ? { command } : {}),
+						...(typeof command === "string" && clean(command) === command ? { command } : {}),
 					});
 				}
 				cancelPreflight();

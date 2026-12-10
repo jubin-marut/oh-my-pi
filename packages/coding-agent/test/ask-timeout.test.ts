@@ -30,19 +30,22 @@ async function drainMicrotasks(): Promise<void> {
 function createAskTool(options: {
 	routeToInbox?: boolean;
 	planMode?: boolean;
+	timeout?: number | null;
 	sink?: PromptSink;
+	origin?: { id: string; generation: number; sink: PromptSink };
 } = {}): AskTool {
 	return new AskTool({
 		hasUI: true,
 		settings: Settings.isolated({
-			"ask.timeout": 0.01,
+			...(options.timeout === null ? {} : { "ask.timeout": options.timeout ?? 0.01 }),
 			"ask.timeoutRouteToInbox": options.routeToInbox ?? false,
 			"ask.notify": "off",
 			"speech.enabled": false,
 		}),
 		getPlanModeState: () => ({ enabled: options.planMode ?? false }),
-		getSessionId: () => "native",
-		getExtensionRunner: () => options.sink,
+		getSessionId: () => options.origin?.id ?? "native",
+		getSessionGeneration: () => options.origin?.generation,
+		getExtensionRunner: () => options.origin?.sink ?? options.sink,
 	} as unknown as ToolSession);
 }
 
@@ -185,6 +188,73 @@ describe("AskTool timeout", () => {
 		expect(result.details).toEqual({ answers: [], timedOut: true });
 		expect(sink.emit).toHaveBeenCalledTimes(1);
 	});
+
+	it.each([
+		{ planMode: false, timeout: null },
+		{ planMode: true, timeout: null },
+		{ planMode: true, timeout: 0.01 },
+	])("keeps routed-out forms open (planMode=$planMode, timeout=$timeout)", async ({ planMode, timeout }) => {
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: false, planMode, timeout, sink });
+		const answer = Promise.withResolvers<{ data: { db: string } }>();
+		const formDialog = vi.fn((_html: string, _options: ExtensionUIDialogOptions) => answer.promise);
+		const { context } = selectContext(vi.fn(), { formDialog });
+		const pending = tool.execute("ask-local", { html: DB_FORM }, undefined, undefined, context);
+		await drainMicrotasks();
+		expect(formDialog).toHaveBeenCalledWith(DB_FORM, expect.objectContaining({
+			timeout: undefined, discardFormOnTimeout: false,
+		}));
+		answer.resolve({ data: { db: "sqlite" } });
+		expect((await pending).details?.answers[0]?.answer).toBe("SQLite");
+		expect(sink.emit).not.toHaveBeenCalled();
+	});
+
+	it("keeps locally submitted values when a configured non-routing timeout expires", async () => {
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: false, sink });
+		const { context } = selectContext(vi.fn(), {
+			formDialog: async () => ({ data: { db: "sqlite" }, timedOut: true }),
+		});
+		const result = await tool.execute("ask-local-timeout", { html: DB_FORM }, undefined, undefined, context);
+		expect(result.details?.answers[0]?.answer).toBe("SQLite");
+		expect(sink.emit).not.toHaveBeenCalled();
+	});
+
+	it.each(["id", "generation", "runner"])("does not route a stale Ask after the origin %s changes", async change => {
+		const sink = promptSink();
+		const origin = { id: "native", generation: 2, sink };
+		const tool = createAskTool({ routeToInbox: true, origin });
+		const answer = Promise.withResolvers<{ data: { db: string }; timedOut: boolean }>();
+		const { context } = selectContext(vi.fn(), { formDialog: () => answer.promise });
+		const pending = tool.execute("ask-stale", { html: DB_FORM }, undefined, undefined, context);
+		await drainMicrotasks();
+		if (change === "id") origin.id = "another";
+		else if (change === "generation") origin.generation++;
+		else origin.sink = promptSink();
+		answer.resolve({ data: { db: "sqlite" }, timedOut: true });
+		expect((await pending).details).toEqual({ answers: [], timedOut: true });
+		expect(sink.emit).not.toHaveBeenCalled();
+		expect(origin.sink.emit).not.toHaveBeenCalled();
+	});
+
+	it.each(["apiKey", "api_key", "API-KEY", "api.key", "accessToken", "refresh_secret"])(
+		"keeps credential defaults and options for %s out of Ask recovery",
+		async name => {
+			const sink = promptSink();
+			const tool = createAskTool({ routeToInbox: true, sink });
+			const { context } = selectContext(vi.fn(), {
+				formDialog: async () => ({ data: {}, timedOut: true }),
+			});
+			const result = await tool.execute("ask-credential", {
+				html: `<form><label>Key <input name="${name}" value="private-default" placeholder="private-prefill"></label>
+					<select name="${name}Choice"><option selected>private-option</option></select></form>`,
+			}, undefined, undefined, context);
+			const block = result.content[0];
+			expect(block?.type).toBe("text");
+			if (block?.type === "text") expect(block.text).not.toContain("private-");
+			expect(sink.emit).not.toHaveBeenCalled();
+		},
+	);
 
 	it.each([false, true])("accepts an explicit answer normally (plan mode: %s)", async planMode => {
 		const sink = promptSink();

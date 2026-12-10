@@ -45,9 +45,9 @@ import {
 	approvalAnswerForChoice,
 	approvalChoiceLabels,
 	approvalOnceLabel,
+	toolApprovalTimeoutMs,
 	ToolApprovalTimeoutError,
 } from "../../tools/approval";
-import { cfgToolsApprovalTimeout } from "../../tools/settings";
 import {
 	cardQuestion,
 	choiceValue,
@@ -594,14 +594,9 @@ export class ExtensionUiController {
 				knownSteering = new Set(current);
 			}
 		});
-		const rawTimeoutSec = !cfgToolsApprovalTimeout.isConfigured(this.ctx.settings)
-			&& session.extensionRunner?.hasHandlers("prompt_timeout")
-			? 120
-			: cfgToolsApprovalTimeout.get(this.ctx.settings);
-		const configuredTimeoutMs =
-			typeof rawTimeoutSec === "number" && Number.isFinite(rawTimeoutSec) && rawTimeoutSec > 0
-				? Math.round(rawTimeoutSec * 1000)
-				: 0;
+		const configuredTimeoutMs = dialogOptions?.approvalDeadlineManaged
+			? 0
+			: toolApprovalTimeoutMs(this.ctx.settings, session.extensionRunner?.hasHandlers("prompt_timeout") ?? false);
 		const deadline = new AbortController();
 		let timedOut = false;
 		const deadlineTimer =
@@ -692,13 +687,14 @@ export class ExtensionUiController {
 					};
 				}),
 			);
-			if (timedOut && !dialogOptions?.signal?.aborted && !steered.signal.aborted) {
+			const callerTimedOut = dialogOptions?.signal?.reason instanceof ToolApprovalTimeoutError;
+			if ((callerTimedOut || (timedOut && !dialogOptions?.signal?.aborted)) && !steered.signal.aborted) {
 				promptTimeoutRecovery.queue(
 					session,
 					APPROVAL_TIMEOUT_STOP_STEER,
 					() => this.ctx.showWarning("Tool approval timeout recovery could not be queued."),
 				);
-				throw new ToolApprovalTimeoutError();
+				throw callerTimedOut ? dialogOptions?.signal?.reason : new ToolApprovalTimeoutError();
 			}
 			if (choice !== undefined) {
 				promptTimeoutRecovery.reset(session);

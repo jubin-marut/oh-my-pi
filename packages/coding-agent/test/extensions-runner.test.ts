@@ -1895,6 +1895,75 @@ describe("ExtensionRunner", () => {
 			expect(cancelled).toBe(1);
 		});
 
+		it.each(["deadline", "host timeout", "abort"])("bounds select-only approval (%s)", async outcome => {
+			const settings = Settings.isolated({
+				"tools.approvalMode": "always-ask",
+				"tools.approvalTimeoutRouteToInbox": true,
+			});
+			const { runner } = await setup({ "prompt-timeout.ts": ext(`pi.on("prompt_timeout", () => {});`) }, { settings });
+			const emit = vi.spyOn(runner, "emit");
+			const answer = Promise.withResolvers<string>();
+			const shown = Promise.withResolvers<Parameters<ExtensionUIContext["select"]>[2]>();
+			init(runner, { ui: uiWith(runner, {
+				select: (_title, _choices, options) => {
+					shown.resolve(options);
+					return answer.promise;
+				},
+			}) });
+			const abort = new AbortController();
+			const executed: unknown[] = [];
+			vi.useFakeTimers();
+			const pending = wrap(promptTool(executed), runner).execute("rpc-approval", { command: "printf test" },
+				abort.signal, undefined, toolContext("always-ask", { settings })).catch(error => error);
+			const options = await shown.promise;
+			expect(options?.timeout).toBe(120_000);
+			if (outcome === "abort") abort.abort();
+			if (outcome !== "deadline") options?.onTimeout?.();
+			else vi.advanceTimersByTime(120_001);
+			const error = await pending;
+			if (outcome === "abort") expect(error).not.toBeInstanceOf(ToolApprovalTimeoutError);
+			else expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
+			expect(options?.signal?.aborted).toBe(true);
+			answer.resolve("Approve");
+			expect(executed).toEqual([]);
+			expect(emit.mock.calls.filter(([event]) => event.type === "prompt_timeout")).toHaveLength(outcome === "abort" ? 0 : 1);
+		});
+
+		it("keeps a timed-out private non-shell approval out of the timeout hook", async () => {
+			const secret = "private-edit-content";
+			const obfuscator = new SecretObfuscator([], "private-timeout-test");
+			obfuscator.registerNamedSecret("edit_content", secret);
+			const token = obfuscator.placeholderForNamedSecret("edit_content");
+			if (!token) throw new Error("named secret was not registered");
+			const settings = Settings.isolated({
+				"tools.approvalMode": "always-ask",
+				"tools.approvalTimeoutRouteToInbox": true,
+			});
+			const { runner } = await setup({ "prompt-timeout.ts": ext(`pi.on("prompt_timeout", () => {});`) }, { settings });
+			const emit = vi.spyOn(runner, "emit");
+			const approve = vi.fn(async () => {
+				throw new ToolApprovalTimeoutError();
+			});
+			init(runner, { ui: uiWith(runner, { approve }) });
+			const executed: unknown[] = [];
+			const tool = promptTool(executed);
+			const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
+				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+				transformResult: result => obfuscateToolResult(obfuscator, result),
+				sanitizeText: text => obfuscator.obfuscate(text),
+			};
+			await expect(
+				exec(tool, runner, { command: token }, toolContext("always-ask", {
+					settings, toolSecrets,
+					toolCall: { batchId: "private", index: 0, total: 1, toolCalls: [], intent: "Edit private material" },
+				})),
+			).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
+			expect(approve).toHaveBeenCalledTimes(1);
+			expect(executed).toEqual([]);
+			expect(emit).not.toHaveBeenCalledWith(expect.objectContaining({ type: "prompt_timeout" }));
+		});
+
 		it("real controller timeout preserves typed denial, cancels preflight, records no grants, and never dispatches", async () => {
 			initTheme();
 			const settings = Settings.isolated({

@@ -417,7 +417,8 @@ const ASK_TIMEOUT_CONTINUE =
 	"Do not choose a default, repeat the question, or send a second request. Continue independent work.";
 
 function sensitiveAskField(field: { name?: string; type?: string }): boolean {
-	return field.type === "password" || /password|passphrase|secret|token|api[_-]?key|credential/i.test(field.name ?? "");
+	const normalized = (field.name ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+	return field.type === "password" || /password|passphrase|secret|token|apikey|credential/.test(normalized);
 }
 
 function unansweredFormText(form: HtmlForm): string {
@@ -430,7 +431,12 @@ function unansweredFormText(form: HtmlForm): string {
 		const question = questions.get(field) ?? field.name;
 		const requirement = field.required ? "required" : "optional";
 		const heading = `- ${question} (${field.name}, ${requirement})`;
+		const sensitive = sensitiveAskField(field);
 		if (field.kind === "choice") {
+			if (sensitive) {
+				lines.push(`- Credential field (${field.name}, ${requirement}) — choices redacted.`);
+				continue;
+			}
 			const options: string[] = [];
 			const selected: string[] = [];
 			for (const option of field.options) {
@@ -445,7 +451,6 @@ function unansweredFormText(form: HtmlForm): string {
 			lines.push(`${heading} — Options${selection}: ${options.join(" / ")}; preselected: ${recommendation}.`);
 			continue;
 		}
-		const sensitive = sensitiveAskField(field);
 		const constraints = [`type: ${field.type}`];
 		if (!sensitive && field.placeholder) constraints.push(`placeholder: ${JSON.stringify(field.placeholder)}`);
 		if (field.min !== undefined) constraints.push(`min: ${field.min}`);
@@ -681,13 +686,16 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		const routeEnabled = cfgAskTimeoutRouteToInbox.isConfigured(this.session.settings)
 			? cfgAskTimeoutRouteToInbox.get(this.session.settings)
 			: hasHandler;
+		const activeRouting = hasHandler && routeEnabled;
+		const nativeId = activeRouting ? this.session.getSessionId?.() : undefined;
+		const generation = activeRouting ? this.session.getSessionGeneration?.() : undefined;
 		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
-		const timeout = planModeEnabled && !hasHandler
+		const timeout = planModeEnabled && !activeRouting
 			? undefined
-			: hasHandler && !cfgAskTimeout.isConfigured(this.session.settings)
+			: activeRouting && !cfgAskTimeout.isConfigured(this.session.settings)
 				? 120_000
 				: askTimeoutMs(this.session.settings);
-		const discardOnTimeout = timeout !== undefined && (routeEnabled || hasHandler);
+		const discardOnTimeout = timeout !== undefined && routeEnabled;
 		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
 		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
 		// not the user's answer, so the dialog stays open for it.
@@ -740,14 +748,18 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		}
 		if (!answered) return cancelAsk();
 		if (discardOnTimeout && answered.timedOut) {
-			const sessionId = this.session.getSessionId?.();
 			const text = unansweredFormText(form);
 			// Never route a credential form or a partially entered answer to another surface.
-			if (routeEnabled && sessionId && hasHandler && !named.some(sensitiveAskField)) {
+			if (
+				activeRouting && nativeId && !named.some(sensitiveAskField) &&
+				this.session.getExtensionRunner?.() === runner &&
+				this.session.getSessionId?.() === nativeId &&
+				this.session.getSessionGeneration?.() === generation
+			) {
 				void runner?.emit({
 					type: "prompt_timeout",
 					kind: "ask",
-					sessionId,
+					sessionId: nativeId,
 					toolCallId,
 					question: text,
 				});
