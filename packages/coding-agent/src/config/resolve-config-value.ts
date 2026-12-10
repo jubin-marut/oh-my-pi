@@ -1,8 +1,11 @@
+import { jwtExpiryMs } from "@oh-my-pi/pi-ai/registry/engine/common";
 import { executeShell } from "@oh-my-pi/pi-natives";
 import { $envExact, directoryIsEnterable, getProjectDir, logger, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 
 const COMMAND_FAILURE_RETRY_MS = 30_000;
-const commandResultCache = new Map<string, string>();
+const COMMAND_JWT_EXPIRY_SKEW_MS = 60_000;
+const MAX_DATE_MS = 8.64e15;
+const commandResultCache = new Map<string, string | { value: string; expiresAt: number }>();
 const commandFailureRetryAt = new Map<string, number>();
 const commandInFlight = new Map<string, Promise<string | undefined>>();
 const commandGeneration = new Map<string, number>();
@@ -52,11 +55,24 @@ export function invalidateAllCommandConfigs(): void {
 	commandInFlight.clear();
 }
 
+function commandResultExpiry(value: string): number | undefined {
+	const token = value.replace(/^Bearer +/i, "");
+	const parts = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(token);
+	// The shared decoder accepts non-base64url characters and truncated groups.
+	if (!parts || parts[1].length % 4 === 1 || parts[2].length % 4 === 1 || parts[3].length % 4 === 1) return undefined;
+	const expiresAt = jwtExpiryMs(token, COMMAND_JWT_EXPIRY_SKEW_MS);
+	return expiresAt !== undefined && Math.abs(expiresAt) <= MAX_DATE_MS ? expiresAt : undefined;
+}
+
 async function executeCommand(valueConfig: string): Promise<string | undefined> {
 	const command = commandKey(valueConfig);
 
 	const cached = commandResultCache.get(command);
-	if (cached !== undefined) return cached;
+	if (typeof cached === "string") return cached;
+	if (cached !== undefined) {
+		if (Date.now() < cached.expiresAt) return cached.value;
+		commandResultCache.delete(command);
+	}
 	const retryAt = commandFailureRetryAt.get(command);
 	if (retryAt !== undefined && Date.now() < retryAt) return undefined;
 
@@ -75,7 +91,8 @@ async function executeCommand(valueConfig: string): Promise<string | undefined> 
 				commandFailureRetryAt.set(command, Date.now() + COMMAND_FAILURE_RETRY_MS);
 			} else {
 				commandFailureRetryAt.delete(command);
-				commandResultCache.set(command, result);
+				const expiresAt = commandResultExpiry(result);
+				commandResultCache.set(command, expiresAt === undefined ? result : { value: result, expiresAt });
 			}
 			return result;
 		})
@@ -109,7 +126,8 @@ export function setCommandConfigValuesEnabled(enabled: boolean): void {
 
 /**
  * Resolve a configuration value. Command values execute asynchronously and
- * successful stdout is cached; environment-backed and literal values stay live.
+ * successful stdout is cached (JWTs with `exp` refresh one minute early);
+ * environment-backed and literal values stay live.
  */
 export async function resolveConfigValue(valueConfig: string): Promise<string | undefined> {
 	if (isCommandConfigValue(valueConfig)) return commandValuesEnabled ? await executeCommand(valueConfig) : undefined;
