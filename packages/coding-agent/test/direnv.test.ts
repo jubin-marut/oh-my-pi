@@ -12,6 +12,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import type { ExtensionRunner } from "../src/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "../src/extensibility/extensions/wrapper";
 import type { BashToolDetails } from "../src/tools/details/bash";
+import { TestDaemon } from "./fixtures/daemon-proc-harness";
 
 const savedEnv = new Map<string, string | undefined>();
 const tmpDirs: TempDir[] = [];
@@ -119,6 +120,11 @@ it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
 			} as unknown as ConstructorParameters<typeof BashTool>[0]);
 			return { tool, settings };
 		};
+		// Bash tracks filesystem changes through the daemon even on a read-only command.
+		// Without a daemon, each call waits out the startup budget in an isolated HOME.
+		const { daemon } = await TestDaemon.start();
+		setEnv("OMP_DAEMON_DIR", daemon.dir);
+		setEnv("OMP_DAEMON_TCP", undefined);
 		try {
 			const { tool, settings } = makeTool(cwd, "auto", cwd);
 			const prompts: string[] = [];
@@ -148,7 +154,10 @@ it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
 				expect(prompts, phase).toHaveLength(mode === "yolo" ? 0 : 1);
 				expect(prompts.join("\n"), phase).not.toContain("is not a command");
 				expect(result.isError, phase).not.toBe(true);
-				expect(result.content, phase).toContainEqual({ type: "text", text: "direnv executable\n" });
+				expect(result.content, phase).toContainEqual({
+					type: "text",
+					text: expect.stringMatching(/^direnv executable\n(?:\n\n\[took \d+\.\d{2}s\])?$/u),
+				});
 			}
 			expect(await Bun.file(marker).text()).toBe("loaded");
 
@@ -161,6 +170,7 @@ it.skipIf(process.platform === "win32").each(["yolo", "always-ask"] as const)(
 			}
 		} finally {
 			releaseShellSessions(cwd);
+			await daemon.dispose();
 		}
 	},
 );

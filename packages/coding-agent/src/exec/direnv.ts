@@ -6,6 +6,9 @@ import { Shell } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { cfgBashDirenvLoadTimeoutMs } from "./settings";
 
+// Bun's Temporal runtime predates its type declarations.
+declare const Temporal: { Now: { instant(): { epochNanoseconds: bigint } } };
+
 let zlibCache: typeof Zlib | undefined;
 
 const CACHE_MAX = 512;
@@ -282,7 +285,8 @@ export async function loadDirenvEnv(
 		if (!envrc) return null;
 		const dir = path.dirname(envrc);
 		const rc = await statWatch(envrc);
-		const loadStartedNs = BigInt(Math.trunc((performance.timeOrigin + performance.now()) * 1e6));
+		// Filesystem ctime is realtime, not the process's monotonic clock projected onto its startup epoch.
+		const loadStartedNs = Temporal.Now.instant().epochNanoseconds;
 		const { exitCode, stdout } = await runBuiltin(shell, "export json", dir, signal, base);
 		if (signal.aborted || exitCode !== 0 || !stdout.trim()) return null;
 		const diff = parseDirenvExport(stdout);
