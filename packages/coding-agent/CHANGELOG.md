@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Unsupported MCP form requests are declined with an explanation instead of interrupting the tool call or showing an incomplete form.
 - MCP OAuth consent now identifies newly registered clients as `omp` instead of Codex.
 - MCP tool calls, including those run from Bash, no longer wait indefinitely. Calls that were never sent can reconnect and try once against the same tool and endpoint before their original deadline; calls that may have run are not replayed.
 - After a stateless MCP stdio server crashes, you can call its tool again on a fresh child if the definition still matches. The crashed call is never replayed.

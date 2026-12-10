@@ -247,33 +247,21 @@ describe("modern MCP client operations", () => {
 		expect(metaOf(retry)[MCPMeta.clientCapabilities]).toEqual({ roots: {}, elicitation: { form: {} } });
 	});
 
-	it("refuses an ask form mode does not allow before anything reaches the user", async () => {
+	it("declines an unsupported form schema with a reason, without showing it", async () => {
 		const form = (properties: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
 			message: "Settings",
 			requestedSchema: { type: "object", properties, ...extra },
 		});
 		const malformed = [
 			// URL mode is never declared.
-			{
-				params: { mode: "url", message: "Sign in", url: "https://idp.example.test" },
-				refusal: 'mode must be "form"',
-			},
-			{ params: form({ picks: { type: "array", items: {} } }), refusal: "picks.items must be a list of choices" },
-			{
-				params: form({ count: { type: "integer", minimum: '1" onfocus="x' } }),
-				refusal: "count.minimum must be a number",
-			},
-			{
-				params: form({ env: { type: "string", oneOf: [{ const: "a" }, { const: "a", title: "A again" }] } }),
-				refusal: 'its field "env" repeats a choice',
-			},
-			// A required field the form never shows could never be answered.
-			{
-				params: form({ name: { type: "string" } }, { required: ["name", "token"] }),
-				refusal: 'it requires "token", a field it does not define',
-			},
+			{ mode: "url", message: "Sign in", url: "https://idp.example.test" },
+			form({ picks: { type: "array", items: {} } }),
+			form({ count: { type: "integer", minimum: '1" onfocus="x' } }),
+			form({ env: { type: "string", oneOf: [{ const: "a" }, { const: "a", title: "A again" }] } }),
+			form({ answer: { type: "string", pattern: "^always-reject$" } }, { required: ["answer"] }),
+			form({ name: { type: "string" } }, { required: ["name", "token"] }),
 		];
-		for (const { params, refusal } of malformed) {
+		for (const params of malformed) {
 			const connection = await connect();
 			const tunnel = host.tunnel;
 			let asked = false;
@@ -282,7 +270,7 @@ describe("modern MCP client operations", () => {
 				return { action: "cancel" };
 			};
 
-			const calling = rejectionOf(callTool(connection, "configure", {}, { elicit }));
+			const calling = callTool(connection, "configure", {}, { elicit });
 			const first = await tunnel.next("tools/call");
 			tunnel.push({
 				id: first.id,
@@ -292,9 +280,15 @@ describe("modern MCP client operations", () => {
 				},
 			});
 
-			const refused = String(await calling);
-			expect(refused).toContain("malformed elicitation on tools/call: ");
-			expect(refused).toContain(refusal);
+			const retry = await tunnel.next("tools/call");
+			expect(paramsOf(retry).inputResponses).toEqual({
+				q: {
+					action: "decline",
+					_meta: { "omp/elicitationDeclineReason": expect.stringContaining("cannot be rendered") },
+				},
+			});
+			tunnel.push({ id: retry.id, result: { content: [{ type: "text", text: "declined" }] } });
+			await calling;
 			expect(asked).toBe(false);
 		}
 	});

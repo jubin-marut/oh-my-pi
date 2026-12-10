@@ -128,8 +128,8 @@ export interface MCPInputRequiredResult extends MCPResult {
 }
 
 /** A titled choice: an entry of a field's `oneOf` or `items.anyOf`. */
-const ElicitChoice = type({ "+": "delete", const: "string", "title?": "string" });
-const ELICIT_FIELD_COMMON = { "+": "delete", "title?": "string", "description?": "string" } as const;
+const ElicitChoice = type({ "+": "reject", const: "string", "title?": "string" });
+const ELICIT_FIELD_COMMON = { "+": "reject", "title?": "string", "description?": "string" } as const;
 const ELICIT_NUMBER_FIELD = {
 	...ELICIT_FIELD_COMMON,
 	"minimum?": "number",
@@ -139,8 +139,8 @@ const ELICIT_NUMBER_FIELD = {
 
 /**
  * Params of a form-mode `elicitation/create` ask: the flat primitive fields
- * form mode allows. Decoding drops every key form mode does not define and
- * rejects a value of the wrong type, so nothing else a server sends reaches the form.
+ * form mode allows. Decode before rendering, rejecting unsupported constraints
+ * rather than showing a form that could accept an answer outside the schema.
  */
 export const MCPElicitRequest = type({
 	"+": "delete",
@@ -148,8 +148,12 @@ export const MCPElicitRequest = type({
 	/** What the server asks and why, shown to the user. */
 	message: "string",
 	requestedSchema: {
-		"+": "delete",
+		"+": "reject",
 		type: "'object'",
+		"$schema?": "string",
+		"title?": "string",
+		"description?": "string",
+		"additionalProperties?": "boolean",
 		properties: {
 			"[string]": type({
 				...ELICIT_FIELD_COMMON,
@@ -173,7 +177,7 @@ export const MCPElicitRequest = type({
 					"minItems?": "number",
 					"maxItems?": "number",
 					items: type({
-						"+": "delete",
+						"+": "reject",
 						"type?": "'string'",
 						"enum?": "string[]",
 						"enumNames?": "string[]",

@@ -581,7 +581,6 @@ type AskResolver = (params: unknown) => unknown;
 /** The asks a request can answer, by method: roots always, form elicitations only when `options.elicit` can ask the user. */
 function askResolvers(
 	connection: MCPServerConnection,
-	method: string,
 	options: MCPInputRequestOptions | undefined,
 ): Partial<Record<MCPAskMethod, AskResolver>> {
 	const roots: AskResolver = () => ({ roots: connection.roots?.() ?? projectRoots(getProjectDir()) });
@@ -589,8 +588,16 @@ function askResolvers(
 	if (!elicit) return { "roots/list": roots };
 	return {
 		"roots/list": roots,
-		"elicitation/create": params =>
-			elicit(connection.name, elicitRequestOf(connection, method, params), options?.signal),
+		"elicitation/create": params => {
+			const request = elicitRequestOf(params);
+			if (!request) {
+				return {
+					action: "decline",
+					_meta: { "omp/elicitationDeclineReason": "The requested schema cannot be rendered as a native form" },
+				};
+			}
+			return elicit(connection.name, request, options?.signal);
+		},
 	};
 }
 
@@ -607,7 +614,7 @@ async function requestWithInput<T>(
 	params: Record<string, unknown>,
 	options: MCPInputRequestOptions | undefined,
 ): Promise<T> {
-	const resolvers = askResolvers(connection, method, options);
+	const resolvers = askResolvers(connection, options);
 	const capabilities: MCPClientCapabilities = {};
 	for (const ask of Object.keys(resolvers) as MCPAskMethod[]) Object.assign(capabilities, MCP_ASK_CAPABILITIES[ask]);
 	let attempt = params;
@@ -693,26 +700,18 @@ async function requestWithInput<T>(
 	);
 }
 
-/**
- * Decode the params of an `elicitation/create` ask into a form-mode request.
- *
- * @throws when the ask is URL mode (never declared), lacks a message, has a field form mode does not allow, or requires a field it does not define.
- */
-function elicitRequestOf(connection: MCPServerConnection, method: string, params: unknown): MCPElicitRequest {
-	const fail = (why: string): never => {
-		throw new Error(`MCP server "${connection.name}" sent a malformed elicitation on ${method}: ${why}`);
-	};
+/** Decode a form-mode ask, or refuse it before a misleading form can be displayed. */
+function elicitRequestOf(params: unknown): MCPElicitRequest | undefined {
 	const request = MCPElicitRequest(params);
-	if (request instanceof type.errors) return fail(request.summary);
+	if (request instanceof type.errors) return undefined;
 	const { properties, required } = request.requestedSchema;
 	// A required field the form never shows could never be answered.
-	const missing = required?.find(name => !Object.hasOwn(properties, name));
-	if (missing !== undefined) return fail(`it requires "${missing}", a field it does not define`);
+	if (required?.some(name => !Object.hasOwn(properties, name))) return undefined;
 	// `oneOf` matches exactly one entry: a repeated choice could never be picked.
 	for (const name of Object.keys(properties)) {
 		const field = properties[name];
 		if (field.type === "string" && field.oneOf && new Set(field.oneOf.map(c => c.const)).size < field.oneOf.length) {
-			return fail(`its field "${name}" repeats a choice`);
+			return undefined;
 		}
 	}
 	return request;

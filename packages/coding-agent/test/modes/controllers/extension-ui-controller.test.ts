@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
+import * as path from "node:path";
 import { Agent, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
@@ -8,12 +9,16 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, Settings } from "../../../src/config/settings";
+import type { CustomToolContext, CustomToolResult } from "../../../src/extensibility/custom-tools/types";
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionOverlayHandle,
 	ExtensionUIContext,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
+import { holdSharedMcp, mcpHostAccess } from "../../../src/mcp/host/access";
+import { disposeLocalMcpHost } from "../../../src/mcp/host/local";
+import { MCPManager } from "../../../src/mcp/manager";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
@@ -37,6 +42,8 @@ import {
 	setRunStatus,
 } from "../../../src/utils/run-status";
 import * as titleGenerator from "../../../src/utils/title-generator";
+import { IsolatedDaemon, waitFor } from "../../fixtures/daemon-harness";
+import { CAPTAIN_FORM_ENV } from "../../fixtures/modern-mcp";
 import { attachTerminal, createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 
 beforeAll(() => initTheme());
@@ -146,6 +153,81 @@ describe("ExtensionUiController form dialog", () => {
 		harness.term.press("enter");
 		expect(await cancelled).toBe("cancel");
 	});
+
+	it.each([
+		{ shared: false, hostType: "in-process" },
+		{ shared: true, hostType: "daemon v2" },
+	])("$hostType forwards only the user's Captain form decision", async ({ shared }) => {
+		const isolated = await IsolatedDaemon.create();
+		const host = holdSharedMcp(shared);
+		const manager = new MCPManager(isolated.dir);
+		try {
+			expect((await mcpHostAccess()).shared).toBe(shared);
+			await manager.connectServers(
+				{
+					durable: {
+						type: "stdio",
+						command: process.execPath,
+						args: [path.join(import.meta.dir, "..", "..", "fixtures", "modern-mcp.ts")],
+						env: { [CAPTAIN_FORM_ENV]: "1" },
+						stateful: true,
+					},
+				},
+				{},
+			);
+			expect((await manager.waitForStartup(0)).connected).toEqual(["durable"]);
+			const tool = manager.getTools().find(tool => tool.mcpToolName === "captain_answer")!;
+			const h = makeHarness();
+			const ctx = { hasUI: true, ui: await h.init() } as CustomToolContext;
+			const call = (tag: string, extra = {}, context = ctx) => tool.execute(tag, { tag, ...extra }, undefined, context);
+			const getText = (result: CustomToolResult) => {
+				const item = result.content[0];
+				expect(item.type).toBe("text");
+				return item.type === "text" ? item.text : "";
+			};
+
+			const headless = await call("headless", {}, { ...ctx, hasUI: false });
+			expect(getText(headless)).toContain('needs the client capability "elicitation"');
+			const injected = await call("injected", { answer: "Preview only" });
+			expect(getText(injected)).toContain("requires only the tag");
+			expect(h.askSlot()).toBe(false);
+
+			let settled = false;
+			const accept = call("preview-A").finally(() => {
+				settled = true;
+			});
+			await waitFor(() => h.screen().includes("Preview preview-A?"), "first Captain form", 3_000);
+			const decline = call("preview-B");
+			expect(settled).toBe(false);
+			h.press("escape");
+			expect(h.askSlot()).toBe(true);
+			expect(settled).toBe(false);
+			expect(h.controller.focusAsk()).toBe(true);
+			h.press("right"); // Select the first registered answer, without submitting.
+			expect(h.screen()).toContain("Preview only");
+			expect(settled).toBe(false);
+			h.press("tab", "enter");
+			expect(JSON.parse(getText(await accept))).toEqual({
+				tag: "preview-A",
+				action: "accept",
+				content: { answer: "Preview only" },
+			});
+
+			await waitFor(() => h.screen().includes("Preview preview-B?"), "second Captain form", 3_000);
+			h.press("tab", "right", "enter");
+			expect(JSON.parse(getText(await decline))).toEqual({ tag: "preview-B", action: "decline" });
+			const cancel = call("preview-C");
+			await waitFor(() => h.screen().includes("Preview preview-C?"), "third Captain form", 3_000);
+			h.press("tab", "left", "enter");
+			expect(JSON.parse(getText(await cancel))).toEqual({ tag: "preview-C", action: "cancel" });
+			expect(h.askSlot()).toBe(false);
+		} finally {
+			await manager.disconnectAll();
+			host.release();
+			await disposeLocalMcpHost();
+			await isolated.dispose();
+		}
+	}, 15_000);
 
 	it("gives the form's text boxes the app's Vim mode: Esc leaves Insert before handing the keys back", async () => {
 		const h = makeHarness();
