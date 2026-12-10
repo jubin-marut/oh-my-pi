@@ -13,6 +13,7 @@ import type { Settings } from "../config/settings";
 import { EditTool } from "../edit";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
+import type { ExtensionRunner } from "../extensibility/extensions/runner";
 import type {
 	BeforeSubagentSpawnEvent,
 	BeforeSubagentSpawnEventResult,
@@ -376,6 +377,8 @@ export interface ToolSession {
 	getAgentId?: () => string | null;
 	/** Owning session identity for operations that change a live agent's state. */
 	getAgentSession?: () => AgentSessionHandle | undefined;
+	getExtensionRunner?: () => ExtensionRunner | undefined;
+	getSessionGeneration?: () => number | undefined;
 	/** Parent cache identity for sibling sharing; the child stores it independently of its initial model, and each request consumes it only when its own model opts in. */
 	getPromptCacheKey?: () => string | undefined;
 	/** Prompt cache entry the session's latest main-loop request wrote, while still current (see `AgentSession.promptCacheEntry`). */

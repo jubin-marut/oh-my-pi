@@ -2857,6 +2857,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
 			getAgentId: () => resolvedAgentId,
 			getAgentSession: () => session,
+			getExtensionRunner: () => session?.extensionRunner,
+			getSessionGeneration: () => session?.sessionGeneration,
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
 				const model = session.agent.state.model;

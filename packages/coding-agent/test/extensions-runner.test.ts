@@ -65,7 +65,6 @@ import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-ag
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import {
-	APPROVAL_TIMEOUT_INBOX_STEER,
 	APPROVAL_TIMEOUT_STOP_STEER,
 	ToolApprovalTimeoutError,
 } from "@oh-my-pi/pi-coding-agent/tools/approval";
@@ -1896,6 +1895,75 @@ describe("ExtensionRunner", () => {
 			expect(cancelled).toBe(1);
 		});
 
+		it.each(["deadline", "host timeout", "abort"])("bounds select-only approval (%s)", async outcome => {
+			const settings = Settings.isolated({
+				"tools.approvalMode": "always-ask",
+				"tools.approvalTimeoutRouteToInbox": true,
+			});
+			const { runner } = await setup({ "prompt-timeout.ts": ext(`pi.on("prompt_timeout", () => {});`) }, { settings });
+			const emit = vi.spyOn(runner, "emit");
+			const answer = Promise.withResolvers<string>();
+			const shown = Promise.withResolvers<Parameters<ExtensionUIContext["select"]>[2]>();
+			init(runner, { ui: uiWith(runner, {
+				select: (_title, _choices, options) => {
+					shown.resolve(options);
+					return answer.promise;
+				},
+			}) });
+			const abort = new AbortController();
+			const executed: unknown[] = [];
+			vi.useFakeTimers();
+			const pending = wrap(promptTool(executed), runner).execute("rpc-approval", { command: "printf test" },
+				abort.signal, undefined, toolContext("always-ask", { settings })).catch(error => error);
+			const options = await shown.promise;
+			expect(options?.timeout).toBe(120_000);
+			if (outcome === "abort") abort.abort();
+			if (outcome !== "deadline") options?.onTimeout?.();
+			else vi.advanceTimersByTime(120_001);
+			const error = await pending;
+			if (outcome === "abort") expect(error).not.toBeInstanceOf(ToolApprovalTimeoutError);
+			else expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
+			expect(options?.signal?.aborted).toBe(true);
+			answer.resolve("Approve");
+			expect(executed).toEqual([]);
+			expect(emit.mock.calls.filter(([event]) => event.type === "prompt_timeout")).toHaveLength(outcome === "abort" ? 0 : 1);
+		});
+
+		it("keeps a timed-out private non-shell approval out of the timeout hook", async () => {
+			const secret = "private-edit-content";
+			const obfuscator = new SecretObfuscator([], "private-timeout-test");
+			obfuscator.registerNamedSecret("edit_content", secret);
+			const token = obfuscator.placeholderForNamedSecret("edit_content");
+			if (!token) throw new Error("named secret was not registered");
+			const settings = Settings.isolated({
+				"tools.approvalMode": "always-ask",
+				"tools.approvalTimeoutRouteToInbox": true,
+			});
+			const { runner } = await setup({ "prompt-timeout.ts": ext(`pi.on("prompt_timeout", () => {});`) }, { settings });
+			const emit = vi.spyOn(runner, "emit");
+			const approve = vi.fn(async () => {
+				throw new ToolApprovalTimeoutError();
+			});
+			init(runner, { ui: uiWith(runner, { approve }) });
+			const executed: unknown[] = [];
+			const tool = promptTool(executed);
+			const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
+				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+				transformResult: result => obfuscateToolResult(obfuscator, result),
+				sanitizeText: text => obfuscator.obfuscate(text),
+			};
+			await expect(
+				exec(tool, runner, { command: token }, toolContext("always-ask", {
+					settings, toolSecrets,
+					toolCall: { batchId: "private", index: 0, total: 1, toolCalls: [], intent: "Edit private material" },
+				})),
+			).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
+			expect(approve).toHaveBeenCalledTimes(1);
+			expect(executed).toEqual([]);
+			expect(emit).not.toHaveBeenCalledWith(expect.objectContaining({ type: "prompt_timeout" }));
+		});
+
 		it("real controller timeout preserves typed denial, cancels preflight, records no grants, and never dispatches", async () => {
 			initTheme();
 			const settings = Settings.isolated({
@@ -1903,7 +1971,11 @@ describe("ExtensionRunner", () => {
 				"tools.approvalTimeout": 0.02,
 			});
 			vi.spyOn(settings, "getAgentDir").mockReturnValue(tempDir.path());
-			const { runner } = await setup({ "approval-events.ts": approvalEvents }, { settings });
+			const { runner } = await setup({
+				"approval-events.ts": approvalEvents,
+				"prompt-timeout.ts": ext(`pi.on("prompt_timeout", () => {});`),
+			}, { settings });
+			const emit = vi.spyOn(runner, "emit");
 			const cancel = vi.fn();
 			runner.setToolCallPreflight({ before: async () => undefined, cancel });
 			const grantSessionSpy = vi.spyOn(runner, "grantSessionApproval");
@@ -1936,6 +2008,10 @@ describe("ExtensionRunner", () => {
 					.catch(error => error);
 				expect(error).toBeInstanceOf(ToolApprovalTimeoutError);
 				expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
+				expect(emit.mock.calls.filter(([event]) => event.type === "prompt_timeout")).toHaveLength(call);
+				expect(emit).toHaveBeenCalledWith(expect.objectContaining({
+					type: "prompt_timeout", kind: "approval", toolCallId: `call-timeout-${call}`,
+				}));
 				expect(rec.slice((call - 1) * 2)).toEqual([
 					expect.objectContaining({ type: "tool_approval_requested" }),
 					expect.objectContaining({
@@ -2021,7 +2097,7 @@ describe("ExtensionRunner", () => {
 			expect(error.code).toBe("TOOL_APPROVAL_TIMEOUT");
 			expect(approve.mock.calls[0]![0].full).toContain(secret);
 			expect(steer).toHaveBeenCalledTimes(1);
-			expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_INBOX_STEER, undefined, { attribution: "agent" });
+			expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_STOP_STEER, undefined, { attribution: "agent" });
 			expect(cancel).toHaveBeenCalledTimes(1);
 			expect(cancel).toHaveBeenCalledWith("call-profile-timeout");
 			expect(execute).not.toHaveBeenCalled();
@@ -2123,7 +2199,6 @@ describe("ExtensionRunner", () => {
 			expect(approve.mock.calls[0]![0].full).toContain(secret);
 			expect(steer).toHaveBeenCalledTimes(1);
 			expect(steer).toHaveBeenCalledWith(APPROVAL_TIMEOUT_STOP_STEER, undefined, { attribution: "agent" });
-			expect(steer).not.toHaveBeenCalledWith(APPROVAL_TIMEOUT_INBOX_STEER, undefined, { attribution: "agent" });
 			const recovery = agent.peekSteeringQueue();
 			expect(recovery).toMatchObject([{ role: "user", content: APPROVAL_TIMEOUT_STOP_STEER, attribution: "agent" }]);
 			expect(cancel).toHaveBeenCalledTimes(1);

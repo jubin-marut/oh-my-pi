@@ -1,15 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AgentMessage, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
+import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AskToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/ask";
 import { Settings } from "../src/config/settings";
 import type { ExtensionUIDialogOptions, ExtensionUISelectItem } from "../src/extensibility/extensions";
-import type { AgentSessionHandle } from "../src/session/agent-session-handle";
 import type { ToolSession } from "../src/tools";
 import { AskTool } from "../src/tools/ask";
 import { HookSelector } from "../src/ui/overlays/pickers/hook-selector";
 import { mountLayer } from "./helpers/layer-terminal";
 
 type AskExecutionResult = AgentToolResult<AskToolDetails>;
+type PromptSink = { hasHandlers(): boolean; emit: Mock<(event: unknown) => Promise<void>> };
 type AskSelect = (
 	title: string,
 	options: ExtensionUISelectItem[],
@@ -30,27 +30,27 @@ async function drainMicrotasks(): Promise<void> {
 function createAskTool(options: {
 	routeToInbox?: boolean;
 	planMode?: boolean;
-	session?: Pick<AgentSessionHandle, "messages" | "steer">;
+	timeout?: number | null;
+	sink?: PromptSink;
+	origin?: { id: string; generation: number; sink: PromptSink };
 } = {}): AskTool {
 	return new AskTool({
 		hasUI: true,
 		settings: Settings.isolated({
-			"ask.timeout": 0.01,
+			...(options.timeout === null ? {} : { "ask.timeout": options.timeout ?? 0.01 }),
 			"ask.timeoutRouteToInbox": options.routeToInbox ?? false,
 			"ask.notify": "off",
 			"speech.enabled": false,
 		}),
 		getPlanModeState: () => ({ enabled: options.planMode ?? false }),
-		getAgentSession: () => options.session,
+		getSessionId: () => options.origin?.id ?? "native",
+		getSessionGeneration: () => options.origin?.generation,
+		getExtensionRunner: () => options.origin?.sink ?? options.sink,
 	} as unknown as ToolSession);
 }
 
-function recoverySession() {
-	const messages: AgentMessage[] = [{ role: "user", content: "Proceed", timestamp: 1 }];
-	const steer = vi.fn(async (text: string) => {
-		messages.push({ role: "user", content: text, attribution: "agent", timestamp: 2 });
-	});
-	return { messages, steer };
+function promptSink(): PromptSink {
+	return { hasHandlers: () => true, emit: vi.fn(async (_event: unknown) => {}) };
 }
 
 function selectContext(select: AskSelect, extra: Record<string, unknown> = {}) {
@@ -151,8 +151,8 @@ describe("AskTool timeout", () => {
 	});
 
 	it("returns every question and recommendation without applying either partial answers or defaults", async () => {
-		const session = recoverySession();
-		const tool = createAskTool({ routeToInbox: true, session });
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: true, sink });
 		const { abort, context } = selectContext(async title =>
 			title === "Which database?" ? "SQLite" : Promise.withResolvers<string | undefined>().promise,
 		);
@@ -169,35 +169,96 @@ describe("AskTool timeout", () => {
 		expect(result.content[0]).toMatchObject({
 			text: expect.stringMatching(/Not answered in time[\s\S]*Which database\?[\s\S]*SQLite \/ Postgres[\s\S]*preselected: Postgres[\s\S]*Which authentication\?[\s\S]*preselected: JWT/),
 		});
-		expect(session.steer).toHaveBeenCalledTimes(1);
-		expect(session.steer).toHaveBeenCalledWith(
-			expect.stringContaining("Send Inbox ONE decision-ready durable ask"),
-			undefined,
-			{ attribution: "agent" },
-		);
+		expect(sink.emit).toHaveBeenCalledTimes(1);
+		expect(sink.emit).toHaveBeenCalledWith({
+			type: "prompt_timeout", kind: "ask", toolCallId: "ask-multi", sessionId: "native",
+			question: expect.stringContaining("Which authentication?"),
+		});
 		expect(abort).not.toHaveBeenCalled();
 	});
 
-	it("steers only once across timed-out asks until a genuine user turn arrives", async () => {
-		const session = recoverySession();
+	it("releases the Ask without waiting for a slow timeout handler", async () => {
+		const sink = promptSink();
+		sink.emit.mockImplementationOnce(() => new Promise(() => {}));
 		const { context } = selectContext(vi.fn(), {
 			formDialog: async () => ({ data: { db: "postgres" }, timedOut: true }),
 		});
-		for (let count = 0; count < 2; count++) {
-			const tool = createAskTool({ routeToInbox: true, session });
-			const result = await tool.execute(`ask-${count}`, { html: DB_FORM }, undefined, undefined, context);
-			expect(result.details).toEqual({ answers: [], timedOut: true });
-		}
-		expect(session.steer).toHaveBeenCalledTimes(1);
-		session.messages.push({ role: "user", content: "Proceed", timestamp: 1 });
-		const tool = createAskTool({ routeToInbox: true, session });
-		await tool.execute("ask-next", { html: DB_FORM }, undefined, undefined, context);
-		expect(session.steer).toHaveBeenCalledTimes(2);
+		const tool = createAskTool({ routeToInbox: true, sink });
+		const result = await tool.execute("ask-wait", { html: DB_FORM }, undefined, undefined, context);
+		expect(result.details).toEqual({ answers: [], timedOut: true });
+		expect(sink.emit).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		{ planMode: false, timeout: null },
+		{ planMode: true, timeout: null },
+		{ planMode: true, timeout: 0.01 },
+	])("keeps routed-out forms open (planMode=$planMode, timeout=$timeout)", async ({ planMode, timeout }) => {
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: false, planMode, timeout, sink });
+		const answer = Promise.withResolvers<{ data: { db: string } }>();
+		const formDialog = vi.fn((_html: string, _options: ExtensionUIDialogOptions) => answer.promise);
+		const { context } = selectContext(vi.fn(), { formDialog });
+		const pending = tool.execute("ask-local", { html: DB_FORM }, undefined, undefined, context);
+		await drainMicrotasks();
+		expect(formDialog).toHaveBeenCalledWith(DB_FORM, expect.objectContaining({
+			timeout: undefined, discardFormOnTimeout: false,
+		}));
+		answer.resolve({ data: { db: "sqlite" } });
+		expect((await pending).details?.answers[0]?.answer).toBe("SQLite");
+		expect(sink.emit).not.toHaveBeenCalled();
+	});
+
+	it("keeps locally submitted values when a configured non-routing timeout expires", async () => {
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: false, sink });
+		const { context } = selectContext(vi.fn(), {
+			formDialog: async () => ({ data: { db: "sqlite" }, timedOut: true }),
+		});
+		const result = await tool.execute("ask-local-timeout", { html: DB_FORM }, undefined, undefined, context);
+		expect(result.details?.answers[0]?.answer).toBe("SQLite");
+		expect(sink.emit).not.toHaveBeenCalled();
+	});
+
+	it.each(["id", "generation", "runner"])("does not route a stale Ask after the origin %s changes", async change => {
+		const sink = promptSink();
+		const origin = { id: "native", generation: 2, sink };
+		const tool = createAskTool({ routeToInbox: true, origin });
+		const answer = Promise.withResolvers<{ data: { db: string }; timedOut: boolean }>();
+		const { context } = selectContext(vi.fn(), { formDialog: () => answer.promise });
+		const pending = tool.execute("ask-stale", { html: DB_FORM }, undefined, undefined, context);
+		await drainMicrotasks();
+		if (change === "id") origin.id = "another";
+		else if (change === "generation") origin.generation++;
+		else origin.sink = promptSink();
+		answer.resolve({ data: { db: "sqlite" }, timedOut: true });
+		expect((await pending).details).toEqual({ answers: [], timedOut: true });
+		expect(sink.emit).not.toHaveBeenCalled();
+		expect(origin.sink.emit).not.toHaveBeenCalled();
+	});
+
+	it.each(["apiKey", "api_key", "API-KEY", "api.key", "accessToken", "refresh_secret"])(
+		"keeps credential defaults and options for %s out of Ask recovery",
+		async name => {
+			const sink = promptSink();
+			const tool = createAskTool({ routeToInbox: true, sink });
+			const { context } = selectContext(vi.fn(), {
+				formDialog: async () => ({ data: {}, timedOut: true }),
+			});
+			const result = await tool.execute("ask-credential", {
+				html: `<form><label>Key <input name="${name}" value="private-default" placeholder="private-prefill"></label>
+					<select name="${name}Choice"><option selected>private-option</option></select></form>`,
+			}, undefined, undefined, context);
+			const block = result.content[0];
+			expect(block?.type).toBe("text");
+			if (block?.type === "text") expect(block.text).not.toContain("private-");
+			expect(sink.emit).not.toHaveBeenCalled();
+		},
+	);
+
 	it.each([false, true])("accepts an explicit answer normally (plan mode: %s)", async planMode => {
-		const session = recoverySession();
-		const tool = createAskTool({ routeToInbox: true, planMode, session });
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: true, planMode, sink });
 		const choice = Promise.withResolvers<string>();
 		const { context } = selectContext(() => choice.promise);
 		let settled = false;
@@ -206,7 +267,7 @@ describe("AskTool timeout", () => {
 			return result;
 		});
 		await drainMicrotasks();
-		vi.advanceTimersByTime(planMode ? 50 : 9);
+		vi.advanceTimersByTime(9);
 		await drainMicrotasks();
 		expect(settled).toBe(false);
 		choice.resolve("SQLite");
@@ -214,12 +275,12 @@ describe("AskTool timeout", () => {
 		expect(result.details).toEqual({
 			answers: [{ name: "db", question: "Which database?", answer: "SQLite" }],
 		});
-		expect(session.steer).not.toHaveBeenCalled();
+		expect(sink.emit).not.toHaveBeenCalled();
 	});
 
 	it("bounds a fallback editor when Inbox routing is enabled", async () => {
-		const session = recoverySession();
-		const tool = createAskTool({ routeToInbox: true, session });
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: true, sink });
 		const { context } = selectContext(vi.fn(), {
 			editor: () => Promise.withResolvers<string>().promise,
 		});
@@ -235,12 +296,12 @@ describe("AskTool timeout", () => {
 		const result = await pending;
 		expect(result.details).toEqual({ answers: [], timedOut: true });
 		expect(result.content[0]).toMatchObject({ text: expect.stringContaining('preselected: "Draft"') });
-		expect(session.steer).toHaveBeenCalledTimes(1);
+		expect(sink.emit).toHaveBeenCalledTimes(1);
 	});
 
 	it("returns swipe card choices without accepting any verdict when the deck times out", async () => {
-		const session = recoverySession();
-		const tool = createAskTool({ routeToInbox: true, session });
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: true, sink });
 		const { context } = selectContext(vi.fn(), {
 			formDialog: async () => ({ data: { ship: true }, timedOut: true }),
 		});
@@ -255,12 +316,12 @@ describe("AskTool timeout", () => {
 		expect(result.content[0]).toMatchObject({
 			text: expect.stringContaining("Ready? (ship) — Options: Ship / Hold / Skip; preselected: none."),
 		});
-		expect(session.steer).toHaveBeenCalledTimes(1);
+		expect(sink.emit).toHaveBeenCalledTimes(1);
 	});
 
 	it("preserves field constraints and checkbox defaults without exposing secret values", async () => {
-		const session = recoverySession();
-		const tool = createAskTool({ routeToInbox: true, session });
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: true, sink });
 		const html = `<form>
 			<label>Replicas <input type="number" name="replicas" placeholder="2 to 5" required min="2" max="5" value="3"></label>
 			<label>Region <input name="region" pattern="[a-z]+" minlength="2" maxlength="8"></label>
@@ -287,17 +348,18 @@ describe("AskTool timeout", () => {
 		expect(text).toContain("preselected: []");
 		expect(text).toContain("Password (pass, required) — type: password; preselected: redacted");
 		expect(text).not.toContain("-sample");
+		expect(sink.emit).not.toHaveBeenCalled();
 	});
 
 	it("cannot auto-answer with Inbox routing enabled when there is no UI", async () => {
-		const session = recoverySession();
-		const tool = createAskTool({ routeToInbox: true, session });
+		const sink = promptSink();
+		const tool = createAskTool({ routeToInbox: true, sink });
 		const abort = vi.fn();
 		await expect(
-			tool.execute("ask-headless", { html: DB_FORM }, undefined, undefined, { hasUI: false, abort } as AgentToolContext),
+			tool.execute("ask-headless", { html: DB_FORM }, undefined, undefined, { hasUI: false, abort } as unknown as AgentToolContext),
 		).rejects.toThrow("Ask tool requires interactive mode");
 		expect(abort).toHaveBeenCalledTimes(1);
-		expect(session.steer).not.toHaveBeenCalled();
+		expect(sink.emit).not.toHaveBeenCalled();
 	});
 
 	it("notifies callers when the selector countdown starts and resets", () => {

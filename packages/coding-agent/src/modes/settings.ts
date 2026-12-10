@@ -1699,7 +1699,7 @@ export const cfgAskTimeoutRouteToInbox = register({
 		tab: "interaction",
 		group: "Notifications",
 		label: "Route Ask Timeouts to Inbox",
-		description: "Leave timed-out ask forms unanswered and steer the agent to send Inbox a durable ask.",
+		description: "Leave timed-out ask forms unanswered and notify the configured timeout handler.",
 	},
 });
 

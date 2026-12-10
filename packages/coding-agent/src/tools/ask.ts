@@ -6,7 +6,7 @@
  * at a time through `select`/`input`/`editor`, each prompt
  * titled with the form text around its field and then its question. The model
  * receives the submitted form data as JSON. Outside plan mode a configurable
- * timeout either submits the form's current values or leaves it unanswered for Inbox.
+ * timeout either submits the form's current values or leaves it unanswered and notifies extensions.
  */
 
 import { type as arkType } from "@oh-my-pi/omptype";
@@ -49,13 +49,12 @@ import type {
 	ExtensionUISelectItem,
 } from "../extensibility/extensions";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
-import { askTimeoutMs, cfgAskNotify, cfgAskTimeoutRouteToInbox } from "../modes/settings";
+import { askTimeoutMs, cfgAskNotify, cfgAskTimeout, cfgAskTimeoutRouteToInbox } from "../modes/settings";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
 import askSplitRadioGroupsTemplate from "../prompts/tools/ask-split-radio-groups.md" with { type: "text" };
 import askBooldeckInvalidTemplate from "../prompts/tools/ask-booldeck-invalid.md" with { type: "text" };
-import { promptTimeoutRecovery } from "../session/prompt-timeout-recovery";
 import { renderAttachmentSourceNotice } from "../session/attachment-source-notice";
 import { cfgSpeechEnabled } from "../tts/settings";
 import { vocalizer } from "../tts/vocalizer";
@@ -414,8 +413,13 @@ async function askText(
 	}
 }
 
-const ASK_TIMEOUT_INBOX_STEER =
-	"Not answered in time. Do not pick an answer yourself or work around it. Send Inbox ONE decision-ready durable ask with the exact questions, options and recommendation from the ask tool result, then continue other work.";
+const ASK_TIMEOUT_CONTINUE =
+	"Do not choose a default, repeat the question, or send a second request. Continue independent work.";
+
+function sensitiveAskField(field: { name?: string; type?: string }): boolean {
+	const normalized = (field.name ?? "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+	return field.type === "password" || /password|passphrase|secret|token|apikey|credential/.test(normalized);
+}
 
 function unansweredFormText(form: HtmlForm): string {
 	const lines = ["Not answered in time. No form values were submitted."];
@@ -427,7 +431,12 @@ function unansweredFormText(form: HtmlForm): string {
 		const question = questions.get(field) ?? field.name;
 		const requirement = field.required ? "required" : "optional";
 		const heading = `- ${question} (${field.name}, ${requirement})`;
+		const sensitive = sensitiveAskField(field);
 		if (field.kind === "choice") {
+			if (sensitive) {
+				lines.push(`- Credential field (${field.name}, ${requirement}) — choices redacted.`);
+				continue;
+			}
 			const options: string[] = [];
 			const selected: string[] = [];
 			for (const option of field.options) {
@@ -442,7 +451,6 @@ function unansweredFormText(form: HtmlForm): string {
 			lines.push(`${heading} — Options${selection}: ${options.join(" / ")}; preselected: ${recommendation}.`);
 			continue;
 		}
-		const sensitive = field.type === "password" || /password|passphrase|secret|token|api[_-]?key|credential/i.test(field.name);
 		const constraints = [`type: ${field.type}`];
 		if (!sensitive && field.placeholder) constraints.push(`placeholder: ${JSON.stringify(field.placeholder)}`);
 		if (field.min !== undefined) constraints.push(`min: ${field.min}`);
@@ -627,7 +635,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: AskParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
@@ -673,9 +681,21 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 
 		const extensionUi = context.ui;
 
+		const runner = this.session.getExtensionRunner?.();
+		const hasHandler = runner?.hasHandlers("prompt_timeout") ?? false;
+		const routeEnabled = cfgAskTimeoutRouteToInbox.isConfigured(this.session.settings)
+			? cfgAskTimeoutRouteToInbox.get(this.session.settings)
+			: hasHandler;
+		const activeRouting = hasHandler && routeEnabled;
+		const nativeId = activeRouting ? this.session.getSessionId?.() : undefined;
+		const generation = activeRouting ? this.session.getSessionGeneration?.() : undefined;
 		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
-		const timeout = planModeEnabled ? undefined : askTimeoutMs(this.session.settings);
-		const routeToInbox = timeout !== undefined && cfgAskTimeoutRouteToInbox.get(this.session.settings);
+		const timeout = planModeEnabled && !activeRouting
+			? undefined
+			: activeRouting && !cfgAskTimeout.isConfigured(this.session.settings)
+				? 120_000
+				: askTimeoutMs(this.session.settings);
+		const discardOnTimeout = timeout !== undefined && routeEnabled;
 		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
 		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
 		// not the user's answer, so the dialog stays open for it.
@@ -714,35 +734,40 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 				answered = await untilAborted(dialogSignal, () =>
 					formDialog(html, {
 						timeout,
-						discardFormOnTimeout: routeToInbox,
+						discardFormOnTimeout: discardOnTimeout,
 						signal: dialogSignal,
 						acceptImages: true,
 					}),
 				);
 			} else {
-				answered = await askFieldByField(extensionUi, form, timeout, dialogSignal, routeToInbox);
+				answered = await askFieldByField(extensionUi, form, timeout, dialogSignal, discardOnTimeout);
 			}
 		} catch (error) {
 			if (error instanceof Error && error.name === "AbortError") throw abortError();
 			throw error;
 		}
 		if (!answered) return cancelAsk();
-		if (routeToInbox && answered.timedOut) {
-			const session = this.session.getAgentSession?.();
-			if (session) {
-				promptTimeoutRecovery.queue(session, ASK_TIMEOUT_INBOX_STEER, error => {
-					logger.warn("Ask timeout recovery could not be queued.", { error });
+		if (discardOnTimeout && answered.timedOut) {
+			const text = unansweredFormText(form);
+			// Never route a credential form or a partially entered answer to another surface.
+			if (
+				activeRouting && nativeId && !named.some(sensitiveAskField) &&
+				this.session.getExtensionRunner?.() === runner &&
+				this.session.getSessionId?.() === nativeId &&
+				this.session.getSessionGeneration?.() === generation
+			) {
+				void runner?.emit({
+					type: "prompt_timeout",
+					kind: "ask",
+					sessionId: nativeId,
+					toolCallId,
+					question: text,
 				});
 			}
-			const text = unansweredFormText(form);
 			return {
-				content: [{ type: "text", text: session ? text : `${text}\n${ASK_TIMEOUT_INBOX_STEER}` }],
+				content: [{ type: "text", text: `${text}\n${ASK_TIMEOUT_CONTINUE}` }],
 				details: { answers: [], timedOut: true },
 			};
-		}
-		if (!answered.timedOut) {
-			const session = this.session.getAgentSession?.();
-			if (session) promptTimeoutRecovery.reset(session);
 		}
 		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
 		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {

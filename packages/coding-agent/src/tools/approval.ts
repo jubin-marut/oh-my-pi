@@ -7,7 +7,7 @@
  * - format the generic approval prompt body.
  */
 import { sliceCells, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
 import approvalFolderTemplate from "../prompts/tools/approval-folder.md" with { type: "text" };
@@ -35,7 +35,10 @@ import {
 	approvalCacheKeyForPath,
 	approvalGrantKey,
 } from "./approval-cache";
-import { cfgToolsApproval, cfgToolsApprovalMode, cfgToolsRestrictedFolders } from "./settings";
+import {
+	cfgToolsApproval, cfgToolsApprovalMode, cfgToolsApprovalTimeout, cfgToolsApprovalTimeoutRouteToInbox,
+	cfgToolsRestrictedFolders,
+} from "./settings";
 import {
 	approvalFolderListing,
 	type ApprovalFolderListing,
@@ -48,11 +51,8 @@ export type { ToolApproval, ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-
 
 export type ApprovalPolicy = "allow" | "deny" | "prompt";
 
-export const APPROVAL_TIMEOUT_INBOX_STEER =
-	"Not approved in time. Do not work around it. Send Inbox a durable ask with the exact command and why, then continue other work.";
-
 export const APPROVAL_TIMEOUT_STOP_STEER =
-	"Not approved in time. STOP — do not repeat, work around, or send another ask for the timed-out action.";
+	"Not approved in time. Do not repeat, work around, or send another ask for the timed-out action. Continue independent work.";
 
 /** Typed denial thrown when `tools.approvalTimeout` expires before a human answers. */
 export class ToolApprovalTimeoutError extends Error {
@@ -62,6 +62,14 @@ export class ToolApprovalTimeoutError extends Error {
 		super(message);
 		this.name = "ToolApprovalTimeoutError";
 	}
+}
+
+/** A configured deadline always wins; the default applies only to actively routed approvals. */
+export function toolApprovalTimeoutMs(settings: Settings, hasTimeoutHandler: boolean): number {
+	if (!cfgToolsApprovalTimeout.isConfigured(settings) && hasTimeoutHandler && cfgToolsApprovalTimeoutRouteToInbox.get(settings)) {
+		return 120_000;
+	}
+	return Math.round(cfgToolsApprovalTimeout.get(settings) * 1000);
 }
 
 /** Every approval mode: the type below and `isApprovalMode` read from one list. */
@@ -1050,6 +1058,7 @@ export async function requestApproval(
 		grants?: boolean;
 		sanitizeText?: (text: string) => string;
 		signal?: AbortSignal;
+		timeoutMs?: number;
 	} = {},
 ): Promise<ExtensionApprovalAnswer> {
 	const { reason, intent, appendix = [], sessionSubject, sanitizeText, signal } = options;
@@ -1068,38 +1077,57 @@ export async function requestApproval(
 		...(folderBlock ? [sanitizeApprovalText(folderBlock, sanitizeText)] : []),
 		...safeAppendix,
 	].join("\n");
-	const dialogOptions = signal ? { signal } : undefined;
-	if (ui.approve) {
-		const summary = approvalSummary(details);
-		const compactBlock = approvalFolderPromptBlock(folder?.label, listing, APPROVAL_FOLDER_COMPACT_LISTING);
-		const compact = [
-			...header,
-			...(summary ? [summary] : []),
-			...(compactBlock ? [sanitizeApprovalText(compactBlock, sanitizeText)] : []),
-			...safeAppendix,
-		].join("\n");
-		const answer = await ui.approve(
-			{
-				full: sanitizeText?.(full) ?? full,
-				compact: sanitizeText?.(compact) ?? compact,
-				...(explanation ? { explanation } : {}),
-				...(summary?.startsWith("Command:") ? { compactCommandLine: header.length } : {}),
-				...(session ? { session } : {}),
-				...(grants.length > 0 ? { grants } : {}),
-			},
-			dialogOptions,
-		);
-		if (answer === "once" || (answer === "session" && session)) return answer;
-		if (typeof answer === "object" && answer !== null && grants.some(grant => grant.scope === answer.grant)) {
-			return { grant: answer.grant, always: answer.always === true };
+	const { timeoutMs } = options;
+	const deadline = timeoutMs ? new AbortController() : undefined;
+	const timeoutError = deadline ? new ToolApprovalTimeoutError() : undefined;
+	const dialogSignal = signal && deadline ? AbortSignal.any([signal, deadline.signal]) : deadline?.signal ?? signal;
+	const timeout = () => {
+		if (!signal?.aborted) deadline?.abort(timeoutError);
+	};
+	const timer = deadline ? setTimeout(timeout, timeoutMs) : undefined;
+	const dialogOptions = deadline
+		? { signal: dialogSignal, approvalDeadlineManaged: true, timeout: timeoutMs, onTimeout: timeout }
+		: timeoutMs !== undefined && ui.approve
+			? { signal, approvalDeadlineManaged: true }
+			: signal ? { signal } : undefined;
+	try {
+		const approve = ui.approve;
+		if (approve) {
+			const summary = approvalSummary(details);
+			const compactBlock = approvalFolderPromptBlock(folder?.label, listing, APPROVAL_FOLDER_COMPACT_LISTING);
+			const compact = [
+				...header,
+				...(summary ? [summary] : []),
+				...(compactBlock ? [sanitizeApprovalText(compactBlock, sanitizeText)] : []),
+				...safeAppendix,
+			].join("\n");
+			const answer = await untilAborted(dialogSignal, () =>
+				approve.call(ui, {
+					full: sanitizeText?.(full) ?? full,
+					compact: sanitizeText?.(compact) ?? compact,
+					...(explanation ? { explanation } : {}),
+					...(summary?.startsWith("Command:") ? { compactCommandLine: header.length } : {}),
+					...(session ? { session } : {}),
+					...(grants.length > 0 ? { grants } : {}),
+				}, dialogOptions),
+			);
+			if (answer === "once" || (answer === "session" && session)) return answer;
+			if (typeof answer === "object" && answer !== null && grants.some(grant => grant.scope === answer.grant)) {
+				return { grant: answer.grant, always: answer.always === true };
+			}
+			return "deny";
 		}
-		return "deny";
+		const choices = { ...(session ? { session } : {}), ...(grants.length > 0 ? { grants } : {}) };
+		const choice = await untilAborted(dialogSignal, () =>
+			ui.select(sanitizeText?.(full) ?? full, approvalChoiceLabels(choices), dialogOptions),
+		);
+		return approvalAnswerForChoice(choices, choice);
+	} catch (error) {
+		if (deadline?.signal.aborted && !signal?.aborted) throw timeoutError;
+		throw error;
+	} finally {
+		clearTimeout(timer);
 	}
-	const choices = { ...(session ? { session } : {}), ...(grants.length > 0 ? { grants } : {}) };
-	return approvalAnswerForChoice(
-		choices,
-		await ui.select(sanitizeText?.(full) ?? full, approvalChoiceLabels(choices), dialogOptions),
-	);
 }
 
 /** The approve-this-call-only label: "Approve", or "Approve Once" beside grants that remember more. */

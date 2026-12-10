@@ -242,6 +242,8 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
 export interface ExtensionUIDialogOptions {
 	signal?: AbortSignal;
 	timeout?: number;
+	/** The approval caller owns the deadline; the host may render its countdown but must not install a second gate. */
+	approvalDeadlineManaged?: boolean;
 	/** Close a timed-out form without submitting its current values. */
 	discardFormOnTimeout?: boolean;
 	/** Invoked when the UI times out while waiting for a selection/input */
@@ -1548,6 +1550,24 @@ export interface ToolApprovalResolvedEvent {
 	outcome?: "timed_out";
 }
 
+/** Notification of an unanswered native prompt. This is not an authorization hook. */
+export type PromptTimeoutEvent = {
+	type: "prompt_timeout";
+	sessionId: string;
+	toolCallId: string;
+	/** Model-authored prompt text; never contains an unsubmitted form response. */
+	question: string;
+} & (
+	| { kind: "ask" }
+	| {
+			kind: "approval";
+			toolName: string;
+			cwd: string;
+			intent?: string;
+			command?: string;
+	  }
+);
+
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
 export type PlanReviewChoice = "execute" | "compact" | "keep" | "refine" | "save";
 /**
@@ -1796,6 +1816,7 @@ export type ExtensionEvent =
 	| ToolCallEvent
 	| ToolResultEvent
 	| ToolApprovalRequestedEvent
+	| PromptTimeoutEvent
 	| ToolApprovalResolvedEvent
 	| PlanReviewRequestedEvent
 	| PlanReviewResolvedEvent
@@ -2079,6 +2100,7 @@ export interface ExtensionAPI {
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): void;
 	on(event: "tool_approval_requested", handler: ExtensionHandler<ToolApprovalRequestedEvent>): void;
 	on(event: "tool_approval_resolved", handler: ExtensionHandler<ToolApprovalResolvedEvent>): void;
+	on(event: "prompt_timeout", handler: ExtensionHandler<PromptTimeoutEvent>): void;
 	on(event: "plan_review_requested", handler: ExtensionHandler<PlanReviewRequestedEvent>): void;
 	on(event: "plan_review_resolved", handler: ExtensionHandler<PlanReviewResolvedEvent>): void;
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
