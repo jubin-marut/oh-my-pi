@@ -721,12 +721,6 @@ function createSummarizationError(prefix: string, response: AssistantMessage): E
 		: new AIError.ProviderHttpError(text, response.errorStatus);
 }
 
-function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
-	if (response.errorStatus !== 400) return false;
-	const message = response.errorMessage ?? "";
-	return /\btool_choice\b/i.test(message) && /\bauto\b/i.test(message) && /\bsupported\b/i.test(message);
-}
-
 /**
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
@@ -1205,15 +1199,7 @@ export function renderHandoffPrompt(customInstructions?: string): string {
 }
 
 export interface HandoffFromContextOptions {
-	/**
-	 * Stream options mirrored from the live agent turn: `apiKey`, `signal`, the
-	 * `sessionId`/`promptCacheKey` cache-routing pair, `serviceTier`, and the
-	 * session's payload/response hooks. Sending the same routing + payload shape
-	 * the main loop uses is what lets the handoff oneshot READ the provider
-	 * prompt cache the live turn populated instead of cold-missing the whole
-	 * prefix. `maxTokens`, `reasoning` and `toolChoice` are set internally and
-	 * override anything provided here.
-	 */
+	/** Live-turn options, including cache routing, tool choice, and reasoning. Only the output cap is replaced. */
 	streamOptions: SimpleStreamOptions;
 	/** Optional completion transport override for host-level request wrappers. */
 	completeImpl?: <TApi extends Api>(
@@ -1223,8 +1209,6 @@ export interface HandoffFromContextOptions {
 	) => Promise<AssistantMessage>;
 	/** See {@link HandoffOptions.telemetry}. */
 	telemetry?: AgentTelemetry;
-	/** See {@link HandoffOptions.thinkingLevel}. */
-	thinkingLevel?: ThinkingLevel;
 }
 
 /**
@@ -1233,12 +1217,8 @@ export interface HandoffFromContextOptions {
  * The caller assembles `context` exactly like a live agent turn — same system
  * prompt, normalized tools, transformed + obfuscated message history, with the
  * trailing handoff-prompt message already appended — and supplies
- * `streamOptions` that mirror the live turn's cache routing. That keeps the
- * cache-preserving context construction in the host (which owns the transform
- * pipeline) while this function centralizes the handoff request contract:
- * cache-first `toolChoice: "none"`, clamped reasoning effort, one retry for
- * auto-only `tool_choice` providers, oneshot telemetry, text-only extraction,
- * and provider-error mapping.
+ * `streamOptions` that mirror the live turn. Any tool calls in the reply
+ * are ignored: handoff has no tool execution loop.
  */
 export async function generateHandoffFromContext(
 	context: Context,
@@ -1259,23 +1239,13 @@ export async function generateHandoffFromContext(
 		// runaway stream never ends and maintenance never reaches its next method.
 		// Hitting the cap ends with `stopReason: "length"`, rejected below.
 		maxTokens: MAX_SUMMARY_TOKENS,
-		reasoning: resolveCompactionEffort(model, options.thinkingLevel),
-		toolChoice: "none" as const,
 	};
-	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
+	const response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
 		oneshotKind: "handoff",
 		completeImpl: options.completeImpl,
 		retry: {},
 	});
-	if (response.stopReason === "error" && shouldRetryHandoffWithAutoToolChoice(response)) {
-		response = await instrumentedCompleteSimple(
-			model,
-			context,
-			{ ...requestOptions, toolChoice: "auto" },
-			{ telemetry: options.telemetry, oneshotKind: "handoff", completeImpl: options.completeImpl, retry: {} },
-		);
-	}
 
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Handoff generation failed", response);
@@ -1314,9 +1284,9 @@ export async function generateHandoff(
 				signal,
 				initiatorOverride: options.initiatorOverride,
 				metadata: options.metadata,
+				reasoning: resolveCompactionEffort(model, options.thinkingLevel),
 			},
 			telemetry: options.telemetry,
-			thinkingLevel: options.thinkingLevel,
 		},
 	);
 }

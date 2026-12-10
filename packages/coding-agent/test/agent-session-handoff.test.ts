@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type FetchImpl, type Message, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -213,6 +213,7 @@ describe("AgentSession handoff", () => {
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
+		authStorage.keys.setRuntime("google-vertex", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 		model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 	});
@@ -656,7 +657,7 @@ describe("AgentSession handoff", () => {
 		},
 	);
 
-	it("generates the handoff from the base system prompt with the agent's prompt-cache key", async () => {
+	it("generates the handoff from the last primary system prompt with the agent's prompt-cache key", async () => {
 		// The live loop routes on the agent's promptCacheKey, so handoff must reuse it rather
 		// than this.sessionId — otherwise sessions built with a distinct key cold-miss the cache.
 		await rebuild({
@@ -678,11 +679,106 @@ describe("AgentSession handoff", () => {
 		expect(emitBeforeAgentStart).toHaveBeenCalledTimes(1);
 		expect(mock.calls.map(c => c.context.systemPrompt?.join("\n\n") ?? "")).toEqual(["Hook override"]);
 		const [context, , { streamOptions }] = spy.mock.calls[0]!;
-		expect(context.systemPrompt).toEqual(["Test"]);
+		expect(context.systemPrompt).toEqual(["Hook override"]);
 		expect(streamOptions.promptCacheKey).toBe("shared-cache-key");
 		// Side-request lineage stays unique so append-only provider state never mixes.
 		expect(streamOptions.sessionId).toContain(":side:");
 	});
+
+	it.each([
+		["openai", "gpt-5-mini", "input", "max_output_tokens"],
+		["openai", "gpt-6.2-sol", "input", "max_output_tokens"],
+		["google-vertex", "gemini-4-neon", "contents", "maxOutputTokens"],
+	] as const)("preserves the serialized %s/%s live prompt prefix for handoff", async (provider, id, historyKey, limit) => {
+		const wireModel = getBundledModel(provider, id);
+		const requests: Record<string, unknown>[] = [];
+		const fetch: FetchImpl = async (url, init) => {
+			expect(String(url)).toMatch(provider === "openai" ? /\/responses$/ : /:streamGenerateContent\?alt=sse$/);
+			requests.push(JSON.parse(String(init?.body)));
+			const text = requests.length === 1 ? "Live turn answer" : HANDOFF_TEXT;
+			const item = { type: "message", id: "msg_test", role: "assistant" };
+			const events =
+				provider === "openai"
+					? [
+							{ type: "response.output_item.added", item: { ...item, status: "in_progress", content: [] } },
+							{ type: "response.output_text.delta", delta: text },
+							{ type: "response.output_item.done", item: { ...item, content: [{ type: "output_text", text }] } },
+							{
+								type: "response.completed",
+								response: { status: "completed", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } },
+							},
+						]
+					: [
+							{
+								candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }],
+								usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+							},
+						];
+			return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+				headers: { "content-type": "text/event-stream" },
+			});
+		};
+		const stream: StreamFn = (model, context, options) =>
+			streamSimple(model, context, { ...options, fetch, preferWebsockets: false });
+		await rebuild({
+			agent: {
+				initialState: {
+					model: wireModel,
+					disableReasoning: true,
+					tools: [
+						{
+							name: "lookup",
+							label: "Lookup",
+							description: "Look up a value",
+							parameters: type({ query: "string" }),
+							execute: async () => {
+								throw new Error("Handoff must not execute tools");
+							},
+						},
+					],
+				},
+				temperature: 0.25,
+				streamFn: stream,
+				getApiKey: () => "test-key",
+				sessionId: "provider-session-id",
+				promptCacheKey: "shared-cache-key",
+			},
+			settings: { "compaction.enabled": false, "contextPromotion.enabled": false },
+			config: { sideStreamFn: stream },
+			extension: pi => {
+				pi.on("before_agent_start", async () => ({ systemPrompt: ["Per-turn system instructions"] }));
+			},
+		});
+
+		await session.prompt("Use the cached prefix");
+		await session.compact("Capture the wire evidence", { mode: "handoff" });
+
+		expect(requests).toHaveLength(2);
+		const [live, handoff] = requests as [Record<string, unknown>, Record<string, unknown>];
+		const liveHistory = live[historyKey] as unknown[];
+		const handoffHistory = handoff[historyKey] as unknown[];
+		expect(JSON.stringify(liveHistory)).toContain("Use the cached prefix");
+		expect(JSON.stringify(handoffHistory.slice(liveHistory.length))).toContain("Live turn answer");
+		expect(JSON.stringify(handoffHistory.at(-1))).toContain("Capture the wire evidence");
+		expect(JSON.stringify(live.tools)).toContain("lookup");
+		expect(JSON.stringify(live)).toContain("Per-turn system instructions");
+		if (provider === "openai") expect(live.prompt_cache_key).toBe("shared-cache-key");
+		expect(lastCompaction().summary).toContain(HANDOFF_TEXT);
+
+		// Compare each serialized field byte-for-byte. The handoff changes only the
+		// output budget and adds a suffix to the message list.
+		function prefixFields(body: Record<string, unknown>): Record<string, string> {
+			const { [limit]: _budget, generationConfig, ...rest } = body;
+			if (generationConfig && typeof generationConfig === "object") {
+				const { [limit]: _limit, ...controls } = generationConfig as Record<string, unknown>;
+				rest.generationConfig = controls;
+			}
+			return Object.fromEntries(Object.entries(rest).map(([key, value]) => [key, JSON.stringify(value)]));
+		}
+		expect(prefixFields({ ...handoff, [historyKey]: handoffHistory.slice(0, liveHistory.length) })).toEqual(
+			prefixFields(live),
+		);
+	}, 10_000);
 
 	it("saves auto-handoff but not manual handoff when artifact writing is enabled", async () => {
 		cfgCompactionHandoffSaveToDisk.set(session.settings, true);

@@ -8,7 +8,6 @@ import {
 	generateHandoffFromContext,
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
@@ -77,13 +76,16 @@ describe("handoff summary injection", () => {
 });
 
 describe("handoff helpers", () => {
-	test("generates handoff with the live cache prefix and tool use disabled", async () => {
+	test("extracts a handoff document without consuming tool calls", async () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(
-			createAssistantMessage([
-				{ type: "text", text: "## Goal\nContinue" },
-				{ type: "toolCall", id: "call_1", name: "read", arguments: {} },
-				{ type: "text", text: "## Next Steps\n1. Run the focused test" },
-			]),
+			createAssistantMessage(
+				[
+					{ type: "text", text: "## Goal\nContinue" },
+					{ type: "toolCall", id: "call_1", name: "read", arguments: {} },
+					{ type: "text", text: "## Next Steps\n1. Run the focused test" },
+				],
+				"toolUse",
+			),
 		);
 		const systemPrompt = ["Live system prompt"];
 		const tools: AgentTool[] = [];
@@ -107,7 +109,6 @@ describe("handoff helpers", () => {
 		expect(options).toMatchObject({
 			apiKey: "test-key",
 			reasoning: Effort.High,
-			toolChoice: "none",
 			initiatorOverride: "agent",
 			metadata: { session: "handoff-test" },
 		});
@@ -116,43 +117,19 @@ describe("handoff helpers", () => {
 		expect((prompt.content as { text: string }[])[0]!.text).toContain("preserve failing test name");
 	});
 
-	test("generateHandoffFromContext forwards the context and cache routing, overriding reasoning and toolChoice", async () => {
+	test("generateHandoffFromContext preserves explicit tool choice and reasoning", async () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("## Goal\nGo"));
 		const context = handoffContext();
 
 		const document = await generateHandoffFromContext(context, model, {
-			// Caller-provided reasoning/toolChoice must be overridden by the handoff contract.
 			streamOptions: { ...routing, reasoning: Effort.Low, toolChoice: "auto" },
-			thinkingLevel: ThinkingLevel.Medium,
 		});
 
 		expect(document).toBe("## Goal\nGo");
 		const [calledModel, calledContext, options] = spy.mock.calls[0]!;
 		expect(calledModel).toBe(model);
 		expect(calledContext).toBe(context);
-		expect(options).toMatchObject({ ...routing, toolChoice: "none", reasoning: Effort.Medium });
-	});
-
-	test("generateHandoffFromContext retries auto-only tool_choice rejection with live tools", async () => {
-		const spy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce(
-				errorReply("400 Bad Request: Only a tool_choice of 'auto' is supported for this model; param=tool_choice"),
-			)
-			.mockResolvedValueOnce(reply("## Goal\nRecovered on retry"));
-		const context = handoffContext();
-
-		const document = await generateHandoffFromContext(context, model, {
-			streamOptions: routing,
-			thinkingLevel: ThinkingLevel.Medium,
-		});
-
-		expect(document).toBe("## Goal\nRecovered on retry");
-		expect(spy.mock.calls.map(([, ctx, options]) => [ctx, options?.toolChoice])).toEqual([
-			[context, "none"],
-			[context, "auto"],
-		]);
-		expect(spy.mock.calls[1]![2]).toMatchObject({ ...routing, reasoning: Effort.Medium });
+		expect(options).toMatchObject({ ...routing, toolChoice: "auto", reasoning: Effort.Low });
 	});
 
 	test("generateHandoffFromContext surfaces unrelated provider 400 without retrying", async () => {
@@ -162,7 +139,6 @@ describe("handoff helpers", () => {
 
 		const promise = generateHandoffFromContext(handoffContext(), model, {
 			streamOptions: routing,
-			thinkingLevel: ThinkingLevel.Medium,
 		});
 
 		await expect(promise).rejects.toThrow("unsupported max_tokens");

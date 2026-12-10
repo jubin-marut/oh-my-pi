@@ -499,6 +499,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#onModelRequest?: (...request: Parameters<StreamFn>) => void;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
@@ -995,10 +996,8 @@ export class Agent {
 	 * shape and avoiding tool-markup leakage). `llmMessages` is already converted
 	 * (and, in production, obfuscated) by the caller.
 	 *
-	 * `systemPrompt` defaults to the live agent prompt so the side request hits the
-	 * same cached prefix as the main loop. Callers that must pin a different prompt
-	 * (e.g. handoff generation, which uses the base prompt rather than a per-turn
-	 * `before_agent_start` hook override) pass it explicitly.
+	 * `systemPrompt` defaults to the live agent prompt. Callers can pin a
+	 * different prompt if their side request needs one.
 	 */
 	async buildSideRequestContext(
 		llmMessages: Message[],
@@ -1277,6 +1276,11 @@ export class Agent {
 	/** Called with the exact system prompt each model call is built from, after before-model-call hooks. */
 	setOnModelCallSystemPrompt(fn: ((systemPrompt: string[]) => void) | undefined): void {
 		this.#onModelCallSystemPrompt = fn;
+	}
+
+	/** Observe the prepared primary request, including the effective tool choice and reasoning. */
+	setOnModelRequest(fn: ((...request: Parameters<StreamFn>) => void) | undefined): void {
+		this.#onModelRequest = fn;
 	}
 
 	/**
@@ -2208,9 +2212,17 @@ export class Agent {
 		let turnOpen = false;
 
 		try {
+			const streamFn = this.streamFn;
+			const onModelRequest = this.#onModelRequest;
+			const observedStream: StreamFn = onModelRequest
+				? (model, context, options) => {
+						onModelRequest(model, context, options);
+						return streamFn(model, context, options);
+					}
+				: streamFn;
 			const stream = messages
-				? agentLoop(messages, context, config, loopSignal, this.streamFn)
-				: agentLoopContinue(context, config, loopSignal, this.streamFn);
+				? agentLoop(messages, context, config, loopSignal, observedStream)
+				: agentLoopContinue(context, config, loopSignal, observedStream);
 
 			for await (let event of stream) {
 				if (this.#abortController !== loopAbortController) return;
