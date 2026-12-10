@@ -1095,6 +1095,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			for (const [args, policy] of [
 				[`origin ${branch}`, "allow"],
 				[`--force-with-lease=${branch}:${sha} origin ${branch}`, "prompt"],
+				[`--force-with-lease=${branch}: origin ${branch}`, "prompt"],
 				[`--force-with-lease=${ref}:${sha} origin ${branch}`, "allow"],
 				[`--force-with-lease=${ref} origin ${branch}`, "prompt"],
 				[`--force-with-lease=${ref}: origin ${branch}`, "prompt"],
@@ -1324,6 +1325,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			const unconfigured = createBashTool({}, { cwd });
 			for (const args of [
 				`--force-with-lease=${branch}:${sha} origin ${leased} ${backup}`,
+				`--force-with-lease=${branch}: origin ${leased} ${backup}`,
 				`--force-with-lease=${ref} origin ${leased} ${backup}`,
 				`--force-with-lease origin ${leased} ${backup}`,
 				`--force-with-lease=refs/heads/main:${sha} origin ${leased} ${sha}:refs/heads/main`,
