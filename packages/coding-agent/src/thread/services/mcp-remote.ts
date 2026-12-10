@@ -65,11 +65,11 @@ export type McpManagerProtocol = {
 	serverInstructions: RpcMethod<[scope: MCPToolScope | undefined], Map<string, string>>;
 	reconcileBrowserFilter: RpcMethod<[enabled: boolean], void>;
 	mountServer: RpcMethod<
-		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined],
+		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined, scope?: MCPToolScope],
 		MCPServerSummary
 	>;
-	unmountServer: RpcMethod<[name: string], void>;
-	restartServer: RpcMethod<[name: string], MCPServerSummary>;
+	unmountServer: RpcMethod<[name: string, scope?: MCPToolScope], void>;
+	restartServer: RpcMethod<[name: string, scope?: MCPToolScope], MCPServerSummary>;
 	listServers: RpcMethod<[], MCPServerSummary[]>;
 	describeServer: RpcMethod<[name: string], MCPServerDetail | undefined>;
 };

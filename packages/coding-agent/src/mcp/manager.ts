@@ -345,11 +345,16 @@ export interface MCPManagerApi {
 	/** Apply the browser-MCP filter after the built-in browser capability toggled. */
 	reconcileBrowserFilter(enabled: boolean): Promise<void>;
 	/** Connect `config` as server `name` for this process; `undefined` activates a configured but inactive server. Resolves once its tools are published and the owning session refreshed. */
-	mountServer(name: string, config: MCPServerConfig | undefined, options?: MCPMountOptions): Promise<MCPServerSummary>;
+	mountServer(
+		name: string,
+		config: MCPServerConfig | undefined,
+		options?: MCPMountOptions,
+		scope?: MCPToolScope,
+	): Promise<MCPServerSummary>;
 	/** Disconnect and forget a mounted server; rejects for configured or unknown names. */
-	unmountServer(name: string): Promise<void>;
+	unmountServer(name: string, scope?: MCPToolScope): Promise<void>;
 	/** Manual reconnect (`/mcp reconnect` semantics: restart upstream, reload tools); rejects when it fails. */
-	restartServer(name: string): Promise<MCPServerSummary>;
+	restartServer(name: string, scope?: MCPToolScope): Promise<MCPServerSummary>;
 	/** Every configured, connected, and mounted server, sorted by name. */
 	listServers(): MCPServerSummary[];
 	/** One server's detail, undefined when unknown. */
@@ -1909,22 +1914,29 @@ export class MCPManager implements MCPManagerApi {
 		name: string,
 		config: MCPServerConfig | undefined,
 		options: MCPMountOptions = {},
+		scope: MCPToolScope = OWNER_TOOL_SCOPE,
 	): Promise<MCPServerSummary> {
 		const { replace = false, signal } = options;
 		const nameError = validateServerName(name);
 		if (nameError) throw new Error(nameError);
 		signal?.throwIfAborted();
 		const activate = config === undefined;
-		this.#assertMountable(name, activate, replace);
-		const resolved = config ?? (await this.#loadInactiveConfig(name));
-		if (this.childSession && resolved.childInherit === false) {
+		this.#assertMountable(name, activate, replace, scope);
+		const child = this.childSession || scope !== OWNER_TOOL_SCOPE;
+		// Inactive definitions are not in the manager. Do not let an explicit child mount
+		// shadow a private configured name just because that definition is not connected.
+		const configured =
+			activate || (child && !this.#isKnown(name)) ? await this.#loadInactiveConfig(name) : undefined;
+		const resolved = config ?? configured;
+		if (!resolved) throw new Error(`"${name}" is not a configured MCP server; give a command or URL to mount it`);
+		if (child && (resolved.childInherit === false || configured?.childInherit === false)) {
 			throw new Error(`MCP server "${name}" is not available to child agents`);
 		}
 		const configErrors = validateServerConfig(name, resolved);
 		if (configErrors.length > 0) throw new Error(configErrors.join("; "));
 		signal?.throwIfAborted();
 		// The lookup awaited: a discovery or another mount may have claimed the name since.
-		this.#assertMountable(name, activate, replace);
+		this.#assertMountable(name, activate, replace, scope);
 
 		const mount: MountedServer = { config: resolved };
 		const replacing = this.#mounts.has(name);
@@ -1952,7 +1964,8 @@ export class MCPManager implements MCPManagerApi {
 		return this.#summarize(name);
 	}
 
-	async unmountServer(name: string): Promise<void> {
+	async unmountServer(name: string, scope?: MCPToolScope): Promise<void> {
+		if (!this.canAccessServer(name, scope)) throw new Error(`MCP server "${name}" is not available to child agents`);
 		if (!this.#mounts.has(name)) {
 			throw new Error(
 				this.#isKnown(name)
@@ -1964,7 +1977,8 @@ export class MCPManager implements MCPManagerApi {
 		await this.#ownerToolsRun?.catch(() => {});
 	}
 
-	async restartServer(name: string): Promise<MCPServerSummary> {
+	async restartServer(name: string, scope?: MCPToolScope): Promise<MCPServerSummary> {
+		if (!this.canAccessServer(name, scope)) throw new Error(`MCP server "${name}" is not available to child agents`);
 		if (!this.#isKnown(name)) throw new Error(`Unknown MCP server "${name}"`);
 		// A mount outlives `disconnectAll`, which forgets the config a reconnect reads.
 		const mount = this.#mounts.get(name);
@@ -1979,7 +1993,10 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	/** Reject a mount of `name` that would shadow a configured server or, without `replace`, another mount. */
-	#assertMountable(name: string, activate: boolean, replace: boolean): void {
+	#assertMountable(name: string, activate: boolean, replace: boolean, scope: MCPToolScope): void {
+		if (this.#isKnown(name) && !this.canAccessServer(name, scope)) {
+			throw new Error(`MCP server "${name}" is not available to child agents`);
+		}
 		if (this.#mounts.has(name)) {
 			if (!replace) throw new Error(`"${name}" is already mounted; replace it to swap its config`);
 			return;
@@ -1995,7 +2012,7 @@ export class MCPManager implements MCPManagerApi {
 	 * Config of server `name` as discovery finds it while ignoring that it is inactive (`enabled: false`,
 	 * user `disabledServers`, built-in drop), with the discovery's project-config opt-out. Writes nothing.
 	 */
-	async #loadInactiveConfig(name: string): Promise<MCPServerConfig> {
+	async #loadInactiveConfig(name: string): Promise<MCPServerConfig | undefined> {
 		const options = this.#discoverOptions;
 		const loaded = await this.loadConfigs(this.cwd, {
 			enableProjectConfig: options?.enableProjectConfig,
@@ -2005,9 +2022,7 @@ export class MCPManager implements MCPManagerApi {
 			builtinTransforms: options?.builtinTransforms,
 			activate: name,
 		});
-		const config = loaded.configs[name];
-		if (!config) throw new Error(`"${name}" is not a configured MCP server; give a command or URL to mount it`);
-		return config;
+		return loaded.configs[name];
 	}
 
 	/**

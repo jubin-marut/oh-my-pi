@@ -6,7 +6,8 @@ import type { CustomTool, CustomToolContext } from "../../src/extensibility/cust
 import { bindPreparedExtensions } from "../../src/extensibility/extensions/loader";
 import type { PreparedExtension } from "../../src/extensibility/extensions/types";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../../src/internal-urls/local-protocol";
-import { MCPManager } from "../../src/mcp/manager";
+import { MCPManager, type MCPServerSummary } from "../../src/mcp/manager";
+import type { MCPServerConfig } from "../../src/mcp/types";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 import { createMCPProxyTools, type ExecutorOptions } from "../../src/task/executor";
@@ -46,6 +47,13 @@ export interface IntegrationsProbe {
 	mcpCallInView(scope: string, server: string, toolName: string): Promise<ToolCallOutcome>;
 	/** Open the MCP view `scope` on main and nothing more, as a subagent's MCP follower does before its session exists. */
 	mcpOpenView(scope: string): Promise<void>;
+	mcpMutation(
+		action: "mount" | "unmount" | "restart",
+		name: string,
+		config?: MCPServerConfig,
+		replace?: boolean,
+		scope?: string,
+	): Promise<MCPServerSummary | void>;
 	/**
 	 * Open a session of agent `agentId` here, as a subagent's spawn does: first its MCP view on main (the session's
 	 * id), then the session, which the agents service publishes to main. Returns the session's key and the view's scope.
@@ -143,6 +151,18 @@ function buildProbe(): IntegrationsProbe {
 			const manager = MCPManager.instance();
 			if (!manager) throw new Error("no MCP manager in worker");
 			return scopes.map(scope => manager.getTools(scope).map(tool => tool.mcpToolName ?? ""));
+		},
+		mcpMutation: async (action, name, config, replace, scope) => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			switch (action) {
+				case "mount":
+					return manager.mountServer(name, config, { replace }, scope);
+				case "unmount":
+					return manager.unmountServer(name, scope);
+				case "restart":
+					return manager.restartServer(name, scope);
+			}
 		},
 		mcpCall: async (registry, toolName, args, signal) => {
 			const manager = MCPManager.instance();

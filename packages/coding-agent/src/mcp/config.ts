@@ -401,6 +401,9 @@ export function filterExaMCPServers(
  */
 export function validateServerConfig(name: string, config: MCPServerConfig): string[] {
 	const errors: string[] = [];
+	if (config.childInherit !== undefined && typeof config.childInherit !== "boolean") {
+		errors.push(`Server "${name}": "childInherit" must be a boolean`);
+	}
 
 	const serverType = config.type ?? "stdio";
 

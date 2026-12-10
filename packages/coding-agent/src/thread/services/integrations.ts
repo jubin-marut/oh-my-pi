@@ -430,9 +430,10 @@ function serveMcpManager(state: PeerIntegrationState): RpcServe<MCPManager, McpM
 			manager.readServerResource(name, uri, options, workerMcpScope(scope)),
 		serverInstructions: (manager, scope) => manager.getServerInstructions(workerMcpScope(scope)),
 		reconcileBrowserFilter: (manager, enabled) => manager.reconcileBrowserFilter(enabled),
-		mountServer: (manager, name, config, options) => manager.mountServer(name, config, options),
-		unmountServer: (manager, name) => manager.unmountServer(name),
-		restartServer: (manager, name) => manager.restartServer(name),
+		mountServer: (manager, name, config, options, scope) =>
+			manager.mountServer(name, config, options, workerMcpScope(scope)),
+		unmountServer: (manager, name, scope) => manager.unmountServer(name, workerMcpScope(scope)),
+		restartServer: (manager, name, scope) => manager.restartServer(name, workerMcpScope(scope)),
 		listServers: manager => manager.listServers().filter(server => manager.canAccessServer(server.name, workerMcpScope())),
 		describeServer: (manager, name) =>
 			manager.canAccessServer(name, workerMcpScope()) ? manager.describeServer(name) : undefined,

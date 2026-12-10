@@ -4617,10 +4617,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		// One omp process asks the model for a hint; the others wait on the daemon and read its answer.
 		const hintLock = (job: string) => daemonMutex("routing-hints").lock(job);
+		const namespaceResources = {
+			getServerResources: (name: string) => toolSession.mcpManager?.getServerResources(name, mcpToolScope),
+			async ensureServerResources(name: string) {
+				await toolSession.mcpManager?.ensureServerResources(name, mcpToolScope);
+			},
+		};
 		mcpNamespaces = new MCPEvalNamespaceCatalog({
 			store: hintStore,
 			deferCompression: true,
-			resources: () => toolSession.mcpManager,
+			resources: () => namespaceResources,
 			compress: createSkillDescriptionCompressor(modelRegistry, settings, {
 				...hintCompressorOptions,
 				purpose: "mcp-namespace-hint",
