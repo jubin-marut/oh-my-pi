@@ -2,12 +2,18 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { Message } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { analyzeBashApproval } from "@oh-my-pi/pi-natives";
 import * as ompUtils from "@oh-my-pi/pi-utils";
 import * as launchEnv from "@oh-my-pi/pi-utils/env";
 import { Settings } from "../../src/config/settings";
+import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
+import { ExtensionToolWrapper } from "../../src/extensibility/extensions/wrapper";
 import * as workerClient from "../../src/subprocess/worker-client";
 import { extractCommandUnits, stripHeredocBodies } from "../../src/tools/bash-approval-guards";
 import * as bashPdp from "../../src/tools/bash-approval-pdp-adapter";
@@ -18,6 +24,7 @@ import {
 	localSemanticBashPdpEvaluator,
 	type BashApprovalPdpEvaluator,
 } from "../../src/tools/bash-approval-pdp-adapter";
+import type { BashToolDetails } from "../../src/tools/details/bash";
 import { approvalProgramEnvironment } from "../helpers/approval-programs";
 
 const policyProgramEnv = approvalProgramEnvironment("gh", "ghx");
@@ -38,7 +45,7 @@ function createBashTool(
 		prefix: undefined,
 	});
 	if (opts.agentDir !== undefined) spyOn(settings, "getAgentDir").mockReturnValue(opts.agentDir);
-	return new BashTool({ settings, cwd: opts.cwd } as unknown as ConstructorParameters<typeof BashTool>[0]);
+	return new BashTool({ settings, cwd: opts.cwd, getSessionFile: () => null } as unknown as ConstructorParameters<typeof BashTool>[0]);
 }
 
 async function withRole(role: string | undefined, run: () => Promise<void>): Promise<void> {
@@ -91,6 +98,113 @@ function approvalFixtureEnv(home: string, ...programs: string[]): Record<string,
 	}
 	return { HOME: home, PATH: `${bin}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}` };
 }
+
+describe("unknown Bash command heads at the approval gate", () => {
+	it.each(["always-ask", "yolo"] as const)("reports missing heads to the model in %s mode", async mode => {
+		const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-missing-command-")));
+		try {
+			const binary = path.join(cwd, "local-program");
+			fs.writeFileSync(binary, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+			const bash = createBashTool({
+				"bashInterceptor.enabled": false,
+				"bash.patterns": [
+					{ match: "printf *", approval: "allow" },
+					{ match: "local-program *", approval: "allow" },
+					{ match: "./local-program *", approval: "allow" },
+					{ match: "echo forbidden", approval: "deny" },
+					{ match: "echo protected", approval: "prompt" },
+				],
+			}, { cwd, env: { HOME: cwd, PATH: cwd } });
+			const prompts: string[] = [];
+			const runner = {
+				cwd,
+				hasHandlers: () => false,
+				hasSessionApproval: () => false,
+				hasUI: () => true,
+				getUIContext: () => ({
+					approve: async ({ full }: { full: string }) => {
+						prompts.push(full);
+						return "deny" as const;
+					},
+				}),
+				waitForToolApprovalPreview: async () => {},
+				consumeToolCallEmitted: () => false,
+				runScoped: <T>(fn: () => T): T => fn(),
+			} as unknown as ExtensionRunner;
+			const tool = new ExtensionToolWrapper<typeof bash.parameters, BashToolDetails>(bash, runner);
+			const settings = Settings.isolated({ "tools.approvalMode": mode });
+
+			const run = async (command: string) => {
+				prompts.length = 0;
+				const mock = createMockModel({
+					responses: [{ content: [{ type: "toolCall", name: "bash", arguments: { command } }] }, { content: ["Done"] }],
+				});
+				const messages = await agentLoop(
+					[{ role: "user", content: "Run the command", timestamp: Date.now() }],
+					{ systemPrompt: [], messages: [], tools: [tool] },
+					{
+						model: mock.model,
+						convertToLlm: messages => messages as Message[],
+						getToolContext: toolCall => ({ settings, toolCall }) as AgentToolContext,
+					},
+					undefined,
+					mock.stream,
+				).result();
+				const result = messages.find(message => message.role === "toolResult");
+				if (!result || result.role !== "toolResult") throw new Error(`Missing Bash result for ${command}`);
+				return {
+					isError: result.isError,
+					text: result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"),
+				};
+			};
+
+			const split = await run("printf %s k=a;b;c");
+			expect(split.isError).toBe(true);
+			expect(split.text).toContain("Command not run: `b`, `c` are not commands");
+			expect(split.text).toContain("Quote the whole argument");
+			expect(prompts).toEqual([]);
+
+			expect(await run("printf %s 'k=a;b;c'")).toEqual({ isError: false, text: "k=a;b;c" });
+			expect(prompts).toEqual([]);
+
+			const missing = path.join(cwd, "nope", "tool");
+			for (const head of [missing, "./missing-program"]) {
+				expect(await run(head)).toMatchObject({ isError: true, text: expect.stringContaining(`\`${head}\` is not a command`) });
+				expect(prompts).toEqual([]);
+			}
+
+			expect(await run("b; echo forbidden")).toMatchObject({
+				isError: true,
+				text: expect.stringContaining("Blocked by bash pattern: echo forbidden"),
+			});
+			expect(prompts).toEqual([]);
+
+			for (const command of ["local-program run", "./local-program run", "local-program run; b", "b; local-program run",
+				"b; echo protected", "PATH=.; local-program run"]) {
+				expect((await run(command)).isError, command).toBe(true);
+				expect(prompts, command).toHaveLength(1);
+				if (command.includes("b;") || command.endsWith("; b")) {
+					expect(prompts[0], command).toContain("`b` is not a command");
+				} else {
+					expect(prompts[0], command).not.toContain("is not a command");
+				}
+			}
+			expect(await run(`PATH=${missing} local-program run`)).toMatchObject({
+				isError: true,
+				text: expect.stringContaining("`local-program` is not a command"),
+			});
+			expect(prompts).toEqual([]);
+
+			for (const command of ["demo_fn() { printf ready; }; demo_fn", "alias demo_alias='printf ready'; demo_alias", "$X args"]) {
+				expect((await run(command)).isError, command).toBe(true);
+				expect(prompts, command).toHaveLength(1);
+				expect(prompts[0], command).toContain("Changing shell command resolution or sourcing another script");
+			}
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+});
 
 describe("v19.4.1 semantic bash approval guards", () => {
 	const allowAll = [
@@ -228,11 +342,17 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 
 		it("keeps the generic prompt if the named executable is untrusted", async () => {
-			const bash = createBashTool({ "bash.patterns": genericPrompts }, { env: { PATH: "/usr/bin:/bin" } });
-			expect(await resolveApproval(bash, { command: query }, "yolo")).toMatchObject({
-				policy: "prompt",
-				reason: "Prompt required by bash pattern: gh api * -f*",
-			});
+			const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-untrusted-gh-")));
+			try {
+				fs.writeFileSync(path.join(cwd, "gh"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+				const bash = createBashTool({ "bash.patterns": genericPrompts }, { cwd, env: { HOME: cwd, PATH: cwd } });
+				expect(await resolveApproval(bash, { command: query }, "yolo")).toMatchObject({
+					policy: "prompt",
+					reason: "Prompt required by bash pattern: gh api * -f*",
+				});
+			} finally {
+				fs.rmSync(cwd, { recursive: true, force: true });
+			}
 		});
 
 		it("does not classify another trusted executable invoked under the name gh", async () => {
@@ -351,11 +471,13 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		}
 	});
 
-	it("prompts when a literal pattern names an executable absent from the trusted view", async () => {
+	it("reports a nonexistent executable even if a literal allow rule matches", async () => {
 		const bash = createBashTool({
 			"bash.patterns": [{ match: "omp-nonexistent-test-program get", approval: "allow" }],
 		}, { env: { PATH: "/usr/bin:/bin" } });
-		expect((await resolveApproval(bash, { command: "omp-nonexistent-test-program get" }, "yolo")).policy).toBe("prompt");
+		expect(await resolveApproval(bash, { command: "omp-nonexistent-test-program get" }, "yolo")).toMatchObject({
+			policy: "deny", reason: expect.stringContaining("`omp-nonexistent-test-program` is not a command"),
+		});
 	});
 
 	it("requires what an allow actually launches regardless of the PDP callback path", async () => {
@@ -364,7 +486,9 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		try {
 			for (const command of ["omp-nonexistent-test-program get", "printf ready; omp-nonexistent-test-program get",
 				"printf '%s' \"$(omp-nonexistent-test-program get)\""]) {
-				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("prompt");
+				expect(await resolveApproval(bash, { command }, "yolo"), command).toMatchObject({
+					policy: "deny", reason: expect.stringContaining("`omp-nonexistent-test-program` is not a command"),
+				});
 			}
 			for (const command of ["uname -s", "printf '%s' \"$(uname -s)\"", "printf ready"]) {
 				expect((await resolveApproval(bash, { command }, "yolo")).policy, command).toBe("allow");
@@ -526,6 +650,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "omp-launch-fallback-")));
 		try {
 			const env = approvalFixtureEnv(home, "bun", "python3", "fm-durable-python");
+			fs.writeFileSync(path.join(home, "python3"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
 			env.PATH = `${home}/.nix-profile/bin${path.delimiter}/usr/bin${path.delimiter}/bin`;
 			const allow = (match: string) => ({ match, approval: "allow" });
 			const rules = ["bun *", "nohup *", "exec *", "sudo *", "bash *", "sh *", "zsh *", "dash *", "python3 *"].map(allow);

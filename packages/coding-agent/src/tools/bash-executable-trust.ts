@@ -108,3 +108,47 @@ export function resolveTrustedApprovalExecutable(
 	}
 	return undefined;
 }
+
+/** Prove absence, not lack of trust. An inaccessible candidate or an unknown cwd is inconclusive. */
+export function isMissingApprovalExecutable(
+	executable: string,
+	searchPath: string | undefined,
+	cwd: string | undefined,
+	pathExt: string | undefined,
+): boolean {
+	if (executable.includes("\0") || executable.includes("://")) return false;
+	const windows = process.platform === "win32";
+	const extensions = windows
+		? (pathExt ?? "").split(";").map(ext => ext.trim().toLowerCase()).filter(Boolean)
+			.map(ext => ext.startsWith(".") ? ext : `.${ext}`)
+		: [];
+	if (windows && extensions.length === 0) extensions.push(".com", ".exe", ".bat", ".cmd");
+	const lower = windows ? executable.toLowerCase() : executable;
+	const hasSuffix = extensions.some(ext => lower.endsWith(ext));
+	const missing = (candidate: string): boolean =>
+		isAbsent(candidate) && (hasSuffix || extensions.every(ext => isAbsent(candidate + ext)));
+	if (path.isAbsolute(executable)) return missing(executable);
+	const localCwd = cwd && path.isAbsolute(cwd) ? cwd : undefined;
+	if (executable.includes("/") || (windows && /[\\:]/u.test(executable))) {
+		return localCwd !== undefined && missing(`${localCwd}/${executable}`);
+	}
+	if (searchPath === undefined) return false;
+	for (const entry of searchPath.split(path.delimiter)) {
+		if (!path.isAbsolute(entry) && localCwd === undefined) return false;
+		// Do not normalize away symlink traversals or treat virtual paths as absent.
+		if (entry.includes("://")) return false;
+		const directory = path.isAbsolute(entry) ? entry : `${localCwd}/${entry || "."}`;
+		if (!missing(`${directory}/${executable}`)) return false;
+	}
+	return true;
+}
+
+function isAbsent(candidate: string): boolean {
+	try {
+		// Even a non-executable or dangling entry isn't a typo.
+		return fs.lstatSync(candidate, { throwIfNoEntry: false }) === undefined;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "ENOENT" || code === "ENOTDIR";
+	}
+}

@@ -34,6 +34,7 @@ import {
 	type ShellLiteralOperand,
 	ShellDeadline,
 	shellBuiltins,
+	shellReservedCommandNames,
 } from "@oh-my-pi/pi-natives";
 import {
 	$which,
@@ -129,7 +130,7 @@ import {
 	unwrapLauncherIndex,
 } from "./bash-approval-policy";
 import { extractCommandUnits, stripHeredocBodies } from "./bash-approval-guards";
-import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
+import { isMissingApprovalExecutable, resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import {
 	extractLeadingCdTarget,
 	isShellEnvironmentAssignment,
@@ -1578,6 +1579,40 @@ function approvalDispatchStart(
 	return start;
 }
 
+let reservedApprovalHeads: Set<string> | undefined;
+
+function findMissingApprovalHeads(
+	analysis: BashApprovalAnalysis,
+	env: Record<string, string>,
+	lookupCwd: string | undefined,
+	toolCommands: ReadonlySet<string>,
+	dialect: "bash" | "zsh",
+): Map<ApprovalSimpleCommand, string> {
+	const missing = new Map<ApprovalSimpleCommand, string>();
+	if (!analysis.valid || analysis.restrictionIncomplete || analysis.resolutionStateChange) return missing;
+	for (const invocation of analysis.invocations) {
+		const start = approvalDispatchStart(invocation);
+		if (typeof start !== "number") continue;
+		const { argv, unknownWordIndices, globWordIndices, assignNames, literalPath } = invocation;
+		const head = argv[start];
+		if (!head || head.startsWith("\x1f") || unknownWordIndices.includes(start) || globWordIndices.includes(start)) continue;
+		if (toolCommands.has(head) || (reservedApprovalHeads ??= new Set(shellReservedCommandNames())).has(head) ||
+			(dialect === "zsh" && isShellApprovalIntrinsic(head, dialect))) continue;
+		const hasPath = assignNames.includes("PATH");
+		if ((hasPath && literalPath === undefined) || assignNames.includes("path") || assignNames.includes("PATHEXT")) continue;
+		const searchPath = hasPath ? literalPath : env.PATH;
+		if (isMissingApprovalExecutable(head, searchPath, lookupCwd, env.PATHEXT)) missing.set(invocation, head);
+	}
+	return missing;
+}
+
+function missingApprovalHeadsHint(missing: ReadonlyMap<ApprovalSimpleCommand, string>): string {
+	const heads = [...new Set(missing.values())];
+	const names = heads.map(head => `\`${truncateForPrompt(head)}\``).join(", ");
+	return `${names} ${heads.length === 1 ? "is not a command" : "are not commands"} (not builtins, functions, or on PATH). ` +
+		"An unquoted `;`, `&`, or `|` inside an argument may have split it. Quote the whole argument (e.g. 'k=a;b;c') and retry.";
+}
+
 function hasUnboundShellCode(invocation: ApprovalSimpleCommand, start: number): boolean {
 	const { argv, unknownWordIndices, globWordIndices } = invocation;
 	const name = argv[start];
@@ -1596,15 +1631,13 @@ function bindApprovalInvocations(
 	analysis: BashApprovalAnalysis,
 	programs: Map<string, string>,
 	env: Record<string, string>,
-	cwd: string,
+	lookupCwd: string | undefined,
 	toolCommands: ReadonlySet<string>,
 	canBindDelegation: ((command: string) => boolean) | undefined,
 	sessionEnv: ShellConfig["env"],
+	acceptMissing: (invocation: ApprovalSimpleCommand) => boolean,
 ): boolean {
 	if (!analysis.valid || analysis.restrictionIncomplete) return false;
-	// A relative PATH entry only has one provable cwd for a single
-	// invocation. Compound commands can change it before dispatch.
-	const lookupCwd = analysis.invocations.length === 1 ? cwd : undefined;
 	let builtins: string[] | undefined;
 	let delegated: Set<string> | undefined;
 	for (const invocation of analysis.invocations) {
@@ -1675,7 +1708,10 @@ function bindApprovalInvocations(
 			return false;
 		}
 		const executable = resolveTrustedApprovalExecutable(name, searchPath, lookupCwd, env.HOME);
-		if (!executable) return false;
+		if (!executable) {
+			if (!delegates && !programs.has(name) && acceptMissing(invocation)) continue;
+			return false;
+		}
 		// A Python-looking alias of another trusted executable (such as sh)
 		// is not proof the bound executable is an interpreter we can certify.
 		if (canBindInlinePython && !isPythonApprovalExecutable(executable)) return false;
@@ -1977,6 +2013,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: semantic.reason,
 			};
 		}
+		// A relative spelling or PATH entry only has a provable cwd for a
+		// single invocation. Compound commands can change it before dispatch.
+		const lookupCwd = executionAnalysis.invocations.length === 1 ? plan.cwd : undefined;
+		let missingHeads: Map<ApprovalSimpleCommand, string> | undefined;
+		const findMissing = () => missingHeads ??= !dialect || resolutionStateChange || repairedAnalysis?.resolutionStateChange
+			? new Map()
+			: findMissingApprovalHeads(executionAnalysis, env, lookupCwd, toolCommands, dialect);
+		const withMissingHint = (reason: string): string => {
+			const missing = findMissing();
+			return missing.size > 0 ? `${reason}\n${missingApprovalHeadsHint(missing)}` : reason;
+		};
 		if (semantic.kind === "prompt") {
 			// An earlier literal allow cannot hide a matching deny rule on a guarded mutation.
 			const restrictionSegments = analysis?.valid
@@ -2005,7 +2052,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				tier: "exec",
 				override: true,
 				policy: "prompt",
-				reason: `Prompt required by bash pattern: ${reasonMatch}`,
+				reason: withMissingHint(`Prompt required by bash pattern: ${reasonMatch}`),
 			};
 		}
 		let inlinePython = false;
@@ -2033,7 +2080,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				tier: "exec",
 				override: true,
 				policy: "prompt",
-				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
+				reason: withMissingHint(`Prompt required by bash pattern: ${prompted.rule.match}`),
 			};
 		}
 		if (resolutionStateChange || repairedAnalysis?.resolutionStateChange) return resolutionPrompt;
@@ -2042,7 +2089,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			(decision.kind === "unmatched" && decision.bindExecution) ||
 			(authorityDecision.kind === "unmatched" && authorityDecision.bindExecution);
 		if (guardedProgram || hasPolicyPermit || bindModeFallback || rewrittenAnalysis || shellConfig.prefix ||
-			inlinePython || requiresLaunchBinding) {
+			inlinePython || requiresLaunchBinding || findMissing().size > 0) {
 			const requiresSeparateShell =
 				name !== undefined ||
 				input.pty === true ||
@@ -2053,6 +2100,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			// launch. The sole exception below is the clone launcher OMP chose
 			// itself, after binding the original script just as if clone were off.
 			let reason: string | undefined;
+			let missingBinding = false;
 			if (requiresSeparateShell) {
 				reason = "This terminal or service cannot use the approved shell resolution";
 			} else if (
@@ -2076,7 +2124,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							!findBashApprovalPatternRule(text, standalone, [], authority.rules, authority.allowedEnvVars));
 				};
 				if (!bindApprovalInvocations(
-					executionAnalysis, programs, env, cwd ?? process.cwd(), toolCommands, canBindDelegation, shellConfig.env,
+					executionAnalysis, programs, env, lookupCwd, toolCommands, canBindDelegation, shellConfig.env,
+					invocation => {
+						if (!findMissing().has(invocation)) return false;
+						missingBinding = true;
+						return true;
+					},
 				)) {
 					reason = "The shell could not bind every invocation to a trusted executable";
 				} else if (
@@ -2091,7 +2144,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					reason = "The command runs through a rewrite or shell prefix that requires explicit approval";
 				}
 			}
-			if (reason) return { tier: "exec", override: true, policy: "prompt", reason };
+			if (reason) return { tier: "exec", override: true, policy: "prompt", reason: withMissingHint(reason) };
+			if (missingBinding) {
+				return {
+					tier: "exec", override: true, policy: "deny",
+					reason: `Command not run: ${missingApprovalHeadsHint(findMissing())}`,
+				};
+			}
 			plan.resolution = Object.freeze({
 				env: Object.freeze(env),
 				programs: Object.freeze(Object.fromEntries(programs)),

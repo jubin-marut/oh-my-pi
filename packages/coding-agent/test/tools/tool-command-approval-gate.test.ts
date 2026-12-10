@@ -90,10 +90,16 @@ describe("bash gate for tool-command lines", () => {
 			`${COMMENT_TOOL} body=\`cat note.txt\``,
 			`${COMMENT_TOOL} body=hi & ${ISSUE_TOOL} title=bug`,
 			`${COMMENT_TOOL} body=hi # note`,
-			"unmounted_tool body=hi",
 		]) {
 			expect(await bashApproval(command)).toBe("exec");
 		}
+	});
+
+	it("reports an unmounted command name that is not on PATH", async () => {
+		expect(await bashApproval("unmounted_tool body=hi")).toMatchObject({
+			policy: "deny",
+			reason: expect.stringContaining("`unmounted_tool` is not a command"),
+		});
 	});
 });
 
