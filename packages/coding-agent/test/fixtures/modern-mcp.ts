@@ -31,6 +31,7 @@ import * as readline from "node:readline";
 export const TTL_ENV = "MODERN_MCP_TTL_MS";
 export const LOG_ENV = "MODERN_MCP_LOG";
 export const START_DELAY_ENV = "MODERN_MCP_START_DELAY_MS";
+export const CAPTAIN_FORM_ENV = "MODERN_MCP_CAPTAIN_FORM";
 
 export const PROTOCOL_VERSION = "2026-07-28";
 export const SERVER_NAME = "modern-fixture";
@@ -72,6 +73,8 @@ function startServer(): void {
 	const subscriptions = new Map<Id, Subscription>();
 	const running = new Map<Id, NodeJS.Timeout>();
 	let extraTool = false;
+	const captainForms = process.env[CAPTAIN_FORM_ENV] ? new Map<string, string>() : undefined;
+	let captainSeq = 0;
 	let calls = 0;
 
 	const write = (frame: Record<string, unknown>) => process.stdout.write(`${JSON.stringify(frame)}\n`);
@@ -90,6 +93,20 @@ function startServer(): void {
 		{ name: "needs_roots", description: "Ask the client for its roots", inputSchema: emptySchema },
 		{ name: "touch", description: "Announce a resource update", inputSchema: emptySchema },
 		{ name: "crash", description: "Exit without replying", inputSchema: emptySchema },
+		...(captainForms
+			? [
+					{
+						name: "captain_answer",
+						description: "Ask for the registered fixture answer",
+						inputSchema: {
+							type: "object",
+							properties: { tag: { type: "string" } },
+							required: ["tag"],
+							additionalProperties: false,
+						},
+					},
+				]
+			: []),
 		...(extraTool ? [{ name: "extra_tool", description: "Added at runtime", inputSchema: emptySchema }] : []),
 	];
 
@@ -164,6 +181,55 @@ function startServer(): void {
 					return;
 				}
 				reply(id, text({ roots: record(responses.roots)?.roots ?? null, state: params.requestState ?? null }));
+				return;
+			}
+			case "captain_answer": {
+				if (!captainForms) break;
+				const tag = args.tag;
+				if (typeof tag !== "string" || Object.keys(args).length !== 1) {
+					fail(id, -32602, "captain_answer requires only the tag argument");
+					return;
+				}
+				const requiredCapabilities = { elicitation: { form: {} } };
+				if (!record(record(record(meta[META_CAPABILITIES])?.elicitation)?.form)) {
+					fail(id, -32021, "captain_answer requires interactive form elicitation", { requiredCapabilities });
+					return;
+				}
+				const state = params.requestState;
+				if (typeof state === "string") {
+					const original = captainForms.get(state);
+					captainForms.delete(state);
+					const answer = record(record(params.inputResponses)?.[state]);
+					if (original !== tag || !answer) {
+						fail(id, -32602, "Unknown or mismatched captain elicitation continuation");
+						return;
+					}
+					reply(id, text({ tag, ...answer }));
+					return;
+				}
+				const requestState = `form-${++captainSeq}`;
+				captainForms.set(requestState, tag);
+				reply(id, {
+					resultType: "input_required",
+					requestState,
+					inputRequests: {
+						[requestState]: {
+							method: "elicitation/create",
+							params: {
+								mode: "form",
+								message: `Preview ${tag}?`,
+								requestedSchema: {
+									type: "object",
+									properties: {
+										answer: { type: "string", title: "Answer", enum: ["Preview only", "Not now"] },
+									},
+									required: ["answer"],
+									additionalProperties: false,
+								},
+							},
+						},
+					},
+				});
 				return;
 			}
 			case "touch":
