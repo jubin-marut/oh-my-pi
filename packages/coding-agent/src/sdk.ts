@@ -3128,6 +3128,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.mcpManager = mcpManager;
 		const mcpToolScope =
 			options.mcpToolScope ?? (isSubagentSession ? (sessionManager.getSessionId() ?? Snowflake.next()) : undefined);
+		if (mcpManager && mcpToolScope !== undefined && options.mcpToolScope === undefined && !isMainThread()) {
+			const manager = mcpManager;
+			if (!manager.openToolScope(mcpToolScope)) throw new Error(`MCP tool view "${mcpToolScope}" is already open`);
+			let open = true;
+			const close = () => {
+				if (!open) return;
+				open = false;
+				manager.closeToolScope(mcpToolScope);
+			};
+			disposeCallbacks.add(close);
+			startupCleanup.defer(close);
+		}
 		toolSession.mcpToolScope = mcpToolScope;
 		toolSession.syncMCPTools = options.syncMCPTools;
 		toolSession.enableMCP = enableMCP;
@@ -5668,7 +5680,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// (defaulting to read/grep/glob).
 		const createAdvisorToolSession = (): ToolSession => ({
 			...toolSession,
-			mcpToolScope: advisorAgent.id,
+			mcpToolScope: mcpToolScope ?? advisorAgent.id,
 			state: new ToolConversationState(),
 			// An advisor is a conversation of its own with no hidden-message channel: its preludes stay read-first.
 			noteEvalPreludeCall: undefined,
@@ -5978,7 +5990,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorGetToolContext: toolCall => toolContextStore.getContext(toolCall),
 			// Same live connections the primary bridge reads; an advisor's
 			// resource frame would otherwise report every server as empty.
-			advisorMcpResources: cursorMcpResources(advisorAgent.id),
+			advisorMcpResources: cursorMcpResources(mcpToolScope ?? advisorAgent.id),
 			titleSystemPrompt: options.titleSystemPrompt,
 			autoTitle: options.autoTitle === true && !isSubagentSession,
 		});

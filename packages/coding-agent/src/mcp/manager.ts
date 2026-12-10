@@ -340,8 +340,6 @@ export interface MCPManagerApi {
 	): Promise<MCPResourceReadResult | undefined>;
 	/** Server-provided instructions by server name. */
 	getServerInstructions(scope?: MCPToolScope): Map<string, string>;
-	/** Apply the browser-MCP filter after the built-in browser capability toggled. */
-	reconcileBrowserFilter(enabled: boolean): Promise<void>;
 	/** Connect `config` as server `name` for this process; `undefined` activates a configured but inactive server. Resolves once its tools are published and the owning session refreshed. */
 	mountServer(
 		name: string,
@@ -1411,6 +1409,11 @@ export class MCPManager implements MCPManagerApi {
 			}
 		}
 		return true;
+	}
+
+	/** Main-side RPC registration fence: closing and reopening an id starts a new view. */
+	toolScopeGeneration(scope: MCPToolScope): number | undefined {
+		return this.#toolScopes.get(scope);
 	}
 
 	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {

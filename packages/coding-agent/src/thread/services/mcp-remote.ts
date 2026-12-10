@@ -63,7 +63,6 @@ export type McpManagerProtocol = {
 		MCPResourceReadResult | undefined
 	>;
 	serverInstructions: RpcMethod<[scope: MCPToolScope | undefined], Map<string, string>>;
-	reconcileBrowserFilter: RpcMethod<[enabled: boolean], void>;
 	mountServer: RpcMethod<
 		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined],
 		MCPServerSummary
@@ -89,7 +88,6 @@ export class RemoteMCPManager
 		waitForPendingConnections: "call",
 		readServerResource: "call",
 		getServerInstructions: ["callSync", "serverInstructions"],
-		reconcileBrowserFilter: "call",
 		mountServer: "call",
 		unmountServer: "call",
 		restartServer: "call",
