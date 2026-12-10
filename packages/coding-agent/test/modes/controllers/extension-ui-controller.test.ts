@@ -1120,7 +1120,16 @@ describe("ExtensionUiController tool approval", () => {
 		expect(steer.mock.calls[0]![0]).not.toContain("rm -rf build");
 	});
 
-	it("routes parsed Bash structure and the unbound row without copying invocation values", async () => {
+	it.each([
+		[
+			"one invocation",
+			"command true SECRET_APPROVAL_ARGS_BASH_9583;b;c",
+			"2. → unbound: 'b'",
+			"1. 3 words\n  2. → unbound: 1 word\n  3. 1 word",
+		],
+		// Delegating through env and then binding plain env conflicts across the command.
+		["the whole command", "env /usr/bin/true; env", "2. 'env'", "1. 2 words\n  2. 1 word"],
+	] as const)("routes parsed Bash structure for a binding failure on %s", async (scope, command, row, recovery) => {
 		const h = makeHarness(100);
 		const calls: string[] = [];
 		h.ctx.session.steer = async text => {
@@ -1129,11 +1138,17 @@ describe("ExtensionUiController tool approval", () => {
 		cfgToolsApprovalTimeout.override(h.ctx.settings, 0.02);
 		cfgToolsApprovalTimeoutRouteToInbox.override(h.ctx.settings, true);
 		const settings = Settings.isolated();
-		spyOn(settings, "getShellConfig").mockReturnValue({ shell: "/bin/bash", args: ["-c"], env: {}, prefix: undefined });
+		spyOn(settings, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: "/usr/bin:/bin" },
+			prefix: undefined,
+		});
 		const bash = new BashTool({ settings } as ToolSession);
-		const secret = "SECRET_APPROVAL_ARGS_BASH_9583";
-		const args = { command: `command true ${secret};b;c` };
-		const { reason } = await resolveApproval(bash, args, "yolo");
+		const args = { command };
+		const { policy, reason } = await resolveApproval(bash, args, "yolo");
+		expect(policy).toBe("prompt");
+		expect(reason).toBe("The shell could not bind every invocation to a trusted executable");
 		try {
 			const pending = requestApproval(
 				{ select: async () => undefined, approve: prompt => h.controller.showCollabAwareApproval(prompt) },
@@ -1141,14 +1156,17 @@ describe("ExtensionUiController tool approval", () => {
 				args,
 				{ reason },
 			);
-			expect(h.screen()).toContain("2. → unbound: 'b'");
+			expect(h.screen()).toContain(row);
+			if (scope === "the whole command") expect(h.screen()).not.toContain("→ unbound:");
 			h.press("ctrl+o");
 			expect(h.screen()).toContain("Raw command:");
+			if (scope === "the whole command") expect(h.screen()).not.toContain("→ unbound:");
 			await expect(pending).rejects.toBeInstanceOf(ToolApprovalTimeoutError);
 			await flushMicrotasks();
 			expect(calls).toHaveLength(1);
-			expect(calls[0]).toContain("1. 3 words\n  2. → unbound: 1 word\n  3. 1 word");
-			expect(calls[0]).not.toContain(secret);
+			expect(calls[0]).toContain(recovery);
+			expect(calls[0]).not.toContain("SECRET_APPROVAL_ARGS_BASH_9583");
+			if (scope === "the whole command") expect(calls[0]).not.toContain("→ unbound:");
 			expect(calls[0]).not.toContain(args.command);
 		} finally {
 			h.term.dispose();
