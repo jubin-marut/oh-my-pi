@@ -1,19 +1,14 @@
 /** Handoff document generation. Committing the document as a compaction entry is owned by SessionMaintenance. */
 
 import * as path from "node:path";
-import {
-	type Agent,
-	type AgentMessage,
-	resolveTelemetry,
-	type StreamFn,
-	type ThinkingLevel,
-} from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import {
 	CompactionCancelledError,
 	generateHandoffFromContext,
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -58,23 +53,81 @@ export interface SessionHandoffHost {
 	modelRegistry: ModelRegistry;
 	sideStreamFn: StreamFn;
 	obfuscator(): SecretObfuscator | undefined;
-	thinkingLevel(): ThinkingLevel | undefined;
 	sessionId(): string;
 	getPromptCacheKeyForModel(model: Model): string | undefined;
-	baseSystemPrompt(): string[];
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
 	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
 	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
 }
 
+interface LiveRequestPrefix {
+	model: Model;
+	transcriptId: string;
+	leafId: string | null;
+	context: Omit<Context, "messages">;
+	streamOptions: SimpleStreamOptions;
+}
+
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
 export class SessionHandoff {
 	readonly #host: SessionHandoffHost;
+	#liveRequest?: LiveRequestPrefix;
 
 	constructor(host: SessionHandoffHost) {
 		this.#host = host;
 	}
+
+	/** Remember only the request prefix and controls, not its history or credentials. */
+	recordLiveRequest(model: Model, context: Context, options: SimpleStreamOptions = {}): void {
+		const session = this.#host.sessionManager;
+		this.#liveRequest = {
+			model,
+			transcriptId: session.getSessionId(),
+			leafId: session.getLeafId(),
+			context: {
+				systemPrompt: context.systemPrompt,
+				tools: context.tools,
+				inactiveTools: context.inactiveTools,
+			},
+			streamOptions: {
+				parentSessionId: options.sessionId,
+				promptCacheKey: options.promptCacheKey ?? this.#host.getPromptCacheKeyForModel(model) ?? options.sessionId,
+				preferWebsockets: options.preferWebsockets,
+				reasoning: options.reasoning,
+				disableReasoning: options.disableReasoning,
+				forceReasoningOff: options.forceReasoningOff,
+				cacheRetention: options.cacheRetention,
+				promptCache: options.promptCache,
+				storeResponses: options.storeResponses,
+				textVerbosity: options.textVerbosity,
+				kimiApiFormat: options.kimiApiFormat,
+				hideThinkingSummary: options.hideThinkingSummary,
+				thinkingBudgets: options.thinkingBudgets,
+				toolChoice: options.toolChoice,
+				temperature: options.temperature,
+				topP: options.topP,
+				topK: options.topK,
+				minP: options.minP,
+				presencePenalty: options.presencePenalty,
+				repetitionPenalty: options.repetitionPenalty,
+				serviceTier: options.serviceTier,
+			},
+		};
+	}
+
+	#prefixFor(model: Model): LiveRequestPrefix | undefined {
+		const request = this.#liveRequest;
+		const session = this.#host.sessionManager;
+		if (
+			request?.model === model &&
+			request.transcriptId === session.getSessionId() &&
+			(request.leafId === null || session.getBranchView().findLast(entry => entry.id === request.leafId) !== undefined)
+		) {
+			return request;
+		}
+	}
+
 	/**
 	 * Generate a handoff document with a oneshot LLM call.
 	 *
@@ -94,33 +147,25 @@ export class SessionHandoff {
 		// Every request step observes the deadline; cancellation checks keep reading
 		// `cancelSignal` so only the caller's abort reports as a cancel.
 		const signal = ptree.combineSignals(cancelSignal, deadline) ?? cancelSignal;
+		const agent = this.#host.agent;
+		const providerSessionState = agent.providerSessionState;
+		let sideSessionId: string | undefined;
 		try {
 			throwIfHandoffAborted(cancelSignal);
 
-			// Build the handoff request through the SAME pipeline a live turn uses
-			// (`runEphemeralTurn` / `/btw` share it) so the oneshot reads the
-			// provider prompt cache the main turn populated instead of cold-missing
-			// the whole prefix: identical system prompt, normalized tools, and
-			// transform-/obfuscation-matched message history via
-			// `convertMessagesToLlm` + `buildSideRequestContext`, plus the live turn's
-			// effective provider cache key with a unique side `sessionId` so
-			// OpenAI/Codex append-only state never mixes with the live turn.
+			// As in /btw, give the side request a fresh conversation lineage, but
+			// reuse the primary request's cache key and provider effort state.
 			const cacheSessionId = this.#host.sessionId();
-			// The loop sends an explicit or model-gated Task key, falling back to
-			// the provider session id; providers route on `promptCacheKey ?? sessionId`.
-			// Both can diverge from this.#host.sessionId() (tan/subagent/shared sessions), so
-			// mirror exactly what the live turn populated the cache under.
-			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
+			const live = this.#prefixFor(model);
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-			const handoffSnapshot: AgentMessage[] = [
-				...(messages ?? this.#host.agent.state.messages),
-				{
-					role: "user",
-					content: [{ type: "text", text: handoffPromptText }],
-					attribution: "agent",
-					timestamp: Date.now(),
-				},
-			];
+			const handoffPrompt: AgentMessage = {
+				role: "user",
+				content: [{ type: "text", text: handoffPromptText }],
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+			markPerCallContextMessage(handoffPrompt);
+			const handoffSnapshot = [...(messages ?? agent.state.messages), handoffPrompt];
 			// Every handoff document is committed as a compaction entry.
 			const journal = journalCompletion(this.#host.sessionManager, {
 				purpose: "compaction:handoff",
@@ -129,22 +174,24 @@ export class SessionHandoff {
 			const apiKey = await this.#host.modelRegistry.getApiKey(model, cacheSessionId);
 			if (!apiKey) throw new Error(`No API key for ${model.provider}`);
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
-			// Base system prompt, not a per-turn `before_agent_start` hook override —
-			// the document seeds the post-compaction context and must not carry
-			// prompt-specific hook state.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(
-				handoffLlmMessages,
-				this.#host.baseSystemPrompt(),
-				signal,
-			);
+			const sideContext = await agent.buildSideRequestContext(handoffLlmMessages, undefined, signal);
+			// The system prompt and tool catalog on the last primary request are
+			// authoritative, including per-turn overrides and provider transforms.
+			const handoffContext = live ? { ...sideContext, ...live.context } : sideContext;
+			sideSessionId = `${cacheSessionId}:side:${Snowflake.next()}`;
 			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
 				{
+					...(live?.streamOptions ?? {
+						parentSessionId: agent.sessionId,
+						promptCacheKey: this.#host.getPromptCacheKeyForModel(model) ?? agent.sessionId,
+						reasoning: agent.state.thinkingLevel,
+						disableReasoning: agent.state.disableReasoning,
+						hideThinkingSummary: agent.hideThinkingSummary,
+						serviceTier: this.#host.effectiveServiceTier(model),
+					}),
 					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
-					sessionId: `${cacheSessionId}:side:${Snowflake.next()}`,
-					promptCacheKey: handoffPromptCacheKey,
-					preferWebsockets: false,
-					serviceTier: this.#host.effectiveServiceTier(model),
-					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
+					sessionId: sideSessionId,
+					providerSessionState,
 					initiatorOverride: "agent",
 					signal,
 				},
@@ -164,12 +211,7 @@ export class SessionHandoff {
 						onAttempt?.(message);
 						return message;
 					},
-					telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
-					// Honor the user's /model thinking selection on the handoff path.
-					// Clamped per-model inside generateHandoffFromContext via
-					// resolveCompactionEffort so unsupported-effort models don't trip
-					// requireSupportedEffort.
-					thinkingLevel: this.#host.thinkingLevel(),
+					telemetry: resolveTelemetry(agent.telemetry, cacheSessionId),
 				},
 			);
 
@@ -217,6 +259,16 @@ export class SessionHandoff {
 			throwIfHandoffAborted(cancelSignal);
 			throwIfHandoffTimedOut(deadline, timeoutSeconds);
 			throw error;
+		} finally {
+			if (sideSessionId !== undefined && providerSessionState) {
+				for (const [providerKey, state] of providerSessionState) {
+					try {
+						state.releaseSession?.(sideSessionId);
+					} catch (error) {
+						logger.warn("Failed to release handoff provider state", { providerKey, error: String(error) });
+					}
+				}
+			}
 		}
 	}
 }
