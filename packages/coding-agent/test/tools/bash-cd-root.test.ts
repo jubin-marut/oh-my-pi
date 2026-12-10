@@ -107,6 +107,51 @@ describe("bash leading cd filesystem root", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")("pins inline Python against a later PATH shadow, alone and with Git", async () => {
+		workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bash-python-pin-")));
+		const bin = path.join(workspace, ".nix-profile", "bin");
+		const writable = path.join(workspace, "writable");
+		await fs.mkdir(bin, { recursive: true });
+		await fs.mkdir(writable);
+		const python = path.join(bin, "python3");
+		const shadow = path.join(writable, "python3");
+		await Bun.write(python, '#!/bin/sh\nprintf "pinned:%s:%s\\n" "$1" "$2"\n');
+		await fs.chmod(python, 0o700);
+		const session = sessionFor(workspace);
+		spyOn(session.settings, "getShellConfig").mockReturnValue({
+			shell: "/bin/bash",
+			args: ["-c"],
+			env: { PATH: [writable, bin, "/usr/bin", "/bin"].join(path.delimiter), HOME: workspace },
+			prefix: undefined,
+		});
+		const tool = new BashTool(session);
+		expect((await resolveApproval(tool, { command: "python3 --version" }, "yolo")).policy).toBe("allow");
+		const inline = `python3 -c 'print("fixture")'`;
+		const calls = [inline, `git --version\n${inline}`].map(command => ({ command }));
+		for (const input of calls) {
+			expect((await resolveApproval(tool, input, "yolo")).policy, input.command).toBe("allow");
+		}
+
+		await Bun.write(shadow, '#!/bin/sh\nprintf "shadowed\\n"\n');
+		await fs.chmod(shadow, 0o700);
+		const disguise = path.join(bin, "shell-python");
+		await fs.symlink("/bin/sh", disguise);
+		for (const [index, input] of calls.entries()) {
+			const result = await tool.execute(`inline-python-${index}`, input);
+			expect(result.isError, input.command).toBeUndefined();
+			expect(linesOf(textOf(result)), input.command).toContain('pinned:-c:print("fixture")');
+		}
+		for (const name of ["python3", shadow, "./writable/python3", disguise]) {
+			for (const prefix of ["", `cd ${workspace} && `, "git --version\n"]) {
+				const command = `${prefix}${name} -c 'print("fixture")'`;
+				expect(await resolveApproval(tool, { command }, "yolo"), command).toMatchObject({ policy: "prompt", source: "tool" });
+			}
+		}
+		for (const command of [`${python} "$option" 'print("fixture")'`, `${python} *.missing -c 'print("fixture")'`]) {
+			expect(await resolveApproval(tool, { command }, "yolo"), command).toMatchObject({ policy: "prompt", source: "tool" });
+		}
+	});
+
 	it.skipIf(process.platform === "win32")("starts a service from a leading cd / in the filesystem root", async () => {
 		workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "bash-cd-root-svc-")));
 		const started: DaemonOp[] = [];

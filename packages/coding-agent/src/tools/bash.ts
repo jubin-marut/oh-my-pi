@@ -116,10 +116,12 @@ import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
 import { resolveShellDirectory } from "./path-utils";
 import {
 	bashApprovalDialect,
+	classifyInlinePythonExecution,
 	clauseMutatesShellState,
 	extractLiteralAndChainFromAnalysis,
 	hasReinterpretableExecutionArg,
 	isCompoundLiteralClauseEligible,
+	isPythonApprovalExecutable,
 	isShellCommandInterpreter,
 	NON_POSIX_CONTROL_RE,
 	shellCommandPayload,
@@ -1519,7 +1521,8 @@ function bindApprovalInvocations(
 	const lookupCwd = analysis.invocations.length === 1 ? cwd : undefined;
 	let builtins: string[] | undefined;
 	let delegated: Set<string> | undefined;
-	for (const { text, argv, unknownWordIndices, globWordIndices, assignNames, literalPath } of analysis.invocations) {
+	for (const invocation of analysis.invocations) {
+		const { text, argv, unknownWordIndices, globWordIndices, assignNames, literalPath } = invocation;
 		let start = 0;
 		let lookup = true;
 		const unknown = new Set([...unknownWordIndices, ...globWordIndices]);
@@ -1580,9 +1583,11 @@ function bindApprovalInvocations(
 			if (internal || unwrapLauncherIndex(effectiveArgv) !== 0 || (envKey && builtins.includes(name))) return false;
 		}
 		const effectiveGlobs = start === 0 ? globWordIndices : globWordIndices.filter(i => i >= start).map(i => i - start);
+		const inlinePython = !internal && classifyInlinePythonExecution(argv, start, invocation);
+		const canBindInlinePython = inlinePython === "direct" && !delegates && unknown.size === 0;
 		if (
 			isShellCommandInterpreter(path.posix.basename(name)) ||
-			(!internal && hasReinterpretableExecutionArg(effectiveArgv, effectiveGlobs))
+			(!internal && (inlinePython ? !canBindInlinePython : hasReinterpretableExecutionArg(effectiveArgv, effectiveGlobs)))
 		) return false;
 
 		if (internal) continue;
@@ -1591,6 +1596,9 @@ function bindApprovalInvocations(
 		}
 		const executable = resolveTrustedApprovalExecutable(name, searchPath, lookupCwd, env.HOME);
 		if (!executable) return false;
+		// A Python-looking alias of another trusted executable (such as sh)
+		// is not proof the bound executable is an interpreter we can certify.
+		if (canBindInlinePython && !isPythonApprovalExecutable(executable)) return false;
 		// Git's semantic guards see top-level invocations, not operands of
 		// env/timeout. Keep any delegated Git (even an absolute path or alias)
 		// gated rather than certifying it outside that review.
@@ -1907,7 +1915,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${reasonMatch}`,
 			};
 		}
-		if (prompted && (prompted.rule.operandPrompt || semantic.kind !== "allow")) {
+		// Inline Python is always exec-tier, even if a policy would otherwise
+		// allow the script. The mode may allow it only with a native binding.
+		const inlinePython = executionAnalysis.invocations.some(invocation => {
+			const { argv } = invocation;
+			if (argv[0] === "command" && (argv[1] === "-v" || argv[1] === "-V")) return false;
+			const offset = unwrapLauncherIndex(argv);
+			return offset !== "reject" && !toolCommands.has(argv[offset] ?? "") &&
+				classifyInlinePythonExecution(argv, offset, invocation) !== undefined;
+		});
+		if (prompted && (inlinePython || prompted.rule.operandPrompt || semantic.kind !== "allow")) {
 			return {
 				tier: "exec",
 				override: true,
@@ -1920,7 +1937,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const bindModeFallback =
 			(decision.kind === "unmatched" && decision.bindExecution) ||
 			(authorityDecision.kind === "unmatched" && authorityDecision.bindExecution);
-		if (guardedProgram || hasPolicyPermit || bindModeFallback || rewrittenAnalysis || shellConfig.prefix) {
+		if (guardedProgram || hasPolicyPermit || bindModeFallback || rewrittenAnalysis || shellConfig.prefix || inlinePython) {
 			const requiresSeparateShell =
 				name !== undefined ||
 				input.pty === true ||
@@ -1935,7 +1952,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason = "This terminal or service cannot use the approved shell resolution";
 			} else if (
 				shellConfig.prefix ||
-				(rewrittenAnalysis && (!script.worktreeRewrite || script.repaired || !hasPolicyPermit || featurePushModeFallback))
+				(rewrittenAnalysis && (!script.worktreeRewrite || script.repaired || !hasPolicyPermit || featurePushModeFallback || inlinePython))
 			) {
 				reason = "The command runs through a rewrite or shell prefix that requires explicit approval";
 			} else if (standardPath) {
@@ -1979,7 +1996,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}),
 			});
 		}
-		return hasPolicyPermit && !featurePushModeFallback ? { tier: "write", policy: "allow" } : "exec";
+		return hasPolicyPermit && !featurePushModeFallback && !inlinePython ? { tier: "write", policy: "allow" } : "exec";
 	}
 	/**
 	 * `bash.patterns` rules and env allowlist for the session (`session`) and for the operator layers
