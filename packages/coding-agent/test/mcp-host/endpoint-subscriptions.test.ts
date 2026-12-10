@@ -76,6 +76,26 @@ describe("McpEndpoint subscriptions", () => {
 		expect(link.named("notifications/tools/list_changed")).toHaveLength(0);
 	});
 
+	it("does not relay a dead child's list change after a replacement starts", async () => {
+		vi.useFakeTimers();
+		store.put(IDENTITY, "server/discover", "{}", upstreams.discoverResult(), 60_000);
+		const link = attachLink(endpoint);
+		link.request(1, "subscriptions/listen", { notifications: { toolsListChanged: true } });
+		expect(await link.call(2, "tools/list")).toMatchObject({ result: { tools: [{ name: "alpha" }] } });
+		await until(() => upstreams.last.listens.length === 1, "first child's subscription");
+		const oldChild = upstreams.last;
+		oldChild.exit({ code: 1, stderr: "gone" });
+		await link.status({ state: "failed" });
+
+		upstreams.tools = ["beta"];
+		expect(await link.call(3, "tools/list")).toMatchObject({ result: { tools: [{ name: "beta" }] } });
+		await until(() => upstreams.last.listens.length === 1, "replacement child's subscription");
+		oldChild.listens[0].sink("notifications/tools/list_changed", {});
+		upstreams.last.listens[0].sink("notifications/tools/list_changed", {});
+		await settle();
+		expect(link.named("notifications/tools/list_changed")).toHaveLength(1);
+	});
+
 	it("tells every link that asked for a list type when the server is restarted on request", async () => {
 		upstreams.capabilities = {};
 		store.put(IDENTITY, "server/discover", "{}", upstreams.discoverResult(), 60_000);

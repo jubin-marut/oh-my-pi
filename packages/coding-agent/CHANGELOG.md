@@ -12,6 +12,7 @@
 
 - MCP OAuth consent now identifies newly registered clients as `omp` instead of Codex.
 - MCP tool calls, including those run from Bash, no longer wait indefinitely. Calls that were never sent can reconnect and try once against the same tool and endpoint before their original deadline; calls that may have run are not replayed.
+- After a stateless MCP stdio server crashes, you can call its tool again on a fresh child if the definition still matches. The crashed call is never replayed.
 - Bash approval rules now use the same command resolution as execution; earlier functions, aliases, and `PATH` or `HOME` changes no longer affect automatically approved commands.
 - Approved `git worktree add` commands no longer ask again just because Bash routes them through omp to create a copy-on-write checkout.
 - Bash commands require approval before piping into a stage that cannot be proven safe; trusted read-only filters still work without an extra prompt.

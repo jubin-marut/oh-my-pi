@@ -868,13 +868,20 @@ export class McpEndpoint implements ModuleUnit {
 		let record: PeerRecord | undefined;
 		try {
 			// A guarded dispatch reaches the checked peer without starting or awaiting another child.
-			record = options.ownedPeer ?? (await this.#awaitPeer(options.signal));
-			options.signal.throwIfAborted();
+			const { expectedPid, ownedPeer, signal } = options;
+			record = ownedPeer ?? (expectedPid === undefined ? await this.#awaitPeer(signal) : this.#current);
+			signal.throwIfAborted();
 			if (
-				options.expectedPid !== undefined &&
-				(record !== this.#current || record.peer.pid !== options.expectedPid)
+				!record ||
+				(expectedPid !== undefined && (record !== this.#current || record.peer.pid !== expectedPid))
 			) {
-				throw new Error("MCP stdio child changed before tool dispatch; retry with the new catalog");
+				throw new MCPTransportError({
+					transport: this.#transport,
+					stage: "connect",
+					failure: "closed",
+					message: "MCP stdio child changed before tool dispatch; retry with the new catalog",
+					retryable: false,
+				});
 			}
 			if (!isCacheableMethod(method)) record.sessionBearing = true;
 			const result = await record.peer.request(method, params, options);
@@ -1267,6 +1274,10 @@ export class McpEndpoint implements ModuleUnit {
 		if (this.#current !== record) return;
 		this.#current = undefined;
 		this.#listChanges = undefined;
+		if (record.peer.pid !== undefined) {
+			this.#lastChildPid = undefined;
+			this.#invalidate([DISCOVER_METHOD, ...LIST_METHODS, RESOURCE_READ_METHOD]);
+		}
 		this.#abortHostWork("upstream exited");
 		this.#armIdle();
 		this.#lastExit = exit;
@@ -1313,7 +1324,9 @@ export class McpEndpoint implements ModuleUnit {
 				subscription = await record.peer.listen(
 					filter,
 					meta,
-					(method, params) => this.#upstreamNotified(method, params),
+					(method, params) => {
+						if (this.#current === record) this.#upstreamNotified(method, params);
+					},
 					work.signal,
 				);
 			} catch (error) {
@@ -1475,6 +1488,7 @@ export class McpEndpoint implements ModuleUnit {
 				filter,
 				meta,
 				(method, body) => {
+					if (this.#current !== record) return;
 					// The store must not answer with what the server just declared outdated.
 					const change = LIST_CHANGES.find(item => item.notification === method);
 					if (change) this.#invalidate(change.methods);

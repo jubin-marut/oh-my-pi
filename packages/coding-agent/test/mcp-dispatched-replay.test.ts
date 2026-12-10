@@ -1,13 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { connectToServer, listTools } from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { holdSharedMcp, mcpHostAccess } from "@oh-my-pi/pi-coding-agent/mcp/host/access";
+import type { McpHostAccess } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPServerConnection } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
 
 const connections: MCPServerConnection[] = [];
 let dir: TempDir;
@@ -36,12 +40,16 @@ afterEach(async () => {
 	await dir.remove();
 });
 
-async function openConnection(): Promise<MCPServerConnection> {
-	const connection = await connectToServer("side-effect", {
-		type: "stdio",
-		command: process.execPath,
-		args: [path.join(import.meta.dir, "fixtures", "side-effect-mcp.ts"), effectsPath],
-	});
+async function openConnection(access?: McpHostAccess): Promise<MCPServerConnection> {
+	const connection = await connectToServer(
+		"side-effect",
+		{
+			type: "stdio",
+			command: process.execPath,
+			args: [path.join(import.meta.dir, "fixtures", "side-effect-mcp.ts"), effectsPath],
+		},
+		{ access, cwd: dir.path() },
+	);
 	connections.push(connection);
 	await listTools(connection);
 	return connection;
@@ -52,18 +60,18 @@ async function effects(): Promise<string[]> {
 }
 
 describe("MCP tool calls after dispatch", () => {
-	async function setupTool() {
-		const connection = await openConnection();
+	async function setupTool(access?: McpHostAccess) {
+		const connection = await openConnection(access);
 		let reconnects = 0;
 		const tool = new MCPTool(connection, connection.tools![0], async () => {
 			reconnects++;
-			return openConnection();
+			return openConnection(access);
 		});
 		return { tool, connection, reconnects: () => reconnects };
 	}
 
-	it("does not replay a crashed MCPTool call and recovers for the next call", async () => {
-		const { tool, reconnects } = await setupTool();
+	async function expectCrashRecovery(access?: McpHostAccess) {
+		const { tool, reconnects } = await setupTool(access);
 
 		const failed = await tool.execute("crash", { crash: true }, undefined, context);
 
@@ -82,6 +90,72 @@ describe("MCP tool calls after dispatch", () => {
 		// The host starts a fresh server for the next request; the session has nothing to reconnect.
 		expect(reconnects()).toBe(0);
 		expect(await effects()).toEqual(["record_effect", "record_effect"]);
+	}
+
+	it("does not replay a crashed MCPTool call and recovers for the next call", async () => {
+		await expectCrashRecovery();
+	});
+
+	it.skipIf(process.platform === "win32")("recovers the next call over the daemon host tunnel", async () => {
+		const daemon = await IsolatedDaemon.create();
+		const entry = path.join(import.meta.dir, "..", "src", "daemon", "server.ts");
+		const shared = holdSharedMcp(true);
+		try {
+			const child = Bun.spawn(
+				[
+					process.execPath,
+					"-e",
+					`import { startDaemonFromEnvironment } from ${JSON.stringify(entry)};
+					await startDaemonFromEnvironment();`,
+				],
+				{ env: process.env, stderr: "inherit" },
+			);
+			daemon.track(child.pid);
+			const ready = await waitFor(() => probeDaemon(), "fixture daemon", 3_000);
+			ready.close();
+			const access = await mcpHostAccess();
+			expect(access.shared).toBe(true);
+			await expectCrashRecovery(access);
+		} finally {
+			for (const connection of connections.splice(0)) await connection.transport.close();
+			shared.release();
+			await daemon.dispose();
+		}
+	}, 10_000);
+
+	it("does not dispatch a fresh call if the replacement offers a different tool definition", async () => {
+		const { tool, reconnects } = await setupTool();
+		const crashed = await tool.execute("crash", { crash: true }, undefined, context);
+		expect(crashed.details?.isError).toBe(true);
+		await Bun.write(dir.join("changed-catalog"), "yes");
+
+		const result = await tool.execute("stale-definition", {}, undefined, context);
+		expect(result.details?.isError).toBe(true);
+		expect(result.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("MCP upstream changed"),
+		});
+		expect(reconnects()).toBe(0);
+		expect(await effects()).toEqual(["record_effect"]);
+	});
+
+	it("bounds repeated crashes without replaying any invocation", async () => {
+		const { tool, reconnects } = await setupTool();
+		for (let n = 1; n <= 5; n++) {
+			const crashed = await tool.execute(`crash-${n}`, { crash: true }, undefined, context);
+			expect(crashed.content[0]).toMatchObject({
+				type: "text",
+				text: expect.stringContaining("may already have run"),
+			});
+			expect(await effects()).toEqual(Array(n).fill("record_effect"));
+		}
+		const refused = await tool.execute("after-crash-limit", {}, undefined, context);
+		expect(refused.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("failed 5 times"),
+		});
+		expect(reconnects()).toBe(0);
+		expect(await effects()).toEqual(Array(5).fill("record_effect"));
 	});
 
 	it("reconnects and retries a definitely unsent call exactly once", async () => {

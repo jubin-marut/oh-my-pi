@@ -103,7 +103,7 @@ export interface HostLinkReattach {
 	identityChanged: boolean;
 }
 
-/** Native attachment identity, updated only when its actual child is replaced. */
+/** Native attachment identity, invalidated when its child dies or is replaced. */
 export interface McpUpstreamIdentity {
 	readonly pid?: number;
 }
@@ -847,6 +847,12 @@ export class HostLink implements MCPTransport {
 			const status = UpstreamStatus(params);
 			if (status instanceof type.errors) return;
 			this.#status = status;
+			if ((status.state === "failed" || status.state === "idle") && this.#upstream.pid !== undefined) {
+				// Preserve the host's error for requests on the old child, but don't
+				// fence new requests to its pid or accept late successes from it.
+				this.#upstream = {};
+				this.#durableStatus = undefined;
+			}
 			if (status.state === "running" && status.pid !== undefined) {
 				if (status.pid !== this.#upstream.pid) this.#durableStatus = undefined;
 				if (this.#upstream.pid !== undefined && this.#upstream.pid !== status.pid) {
@@ -1099,6 +1105,10 @@ export class HostLink implements MCPTransport {
 			}),
 			beforeSend: () => {
 				if (settled) return false;
+				if (upstream && upstream !== this.#upstream) {
+					settle(new McpUpstreamChangedError());
+					return false;
+				}
 				try {
 					if (options?.beforeSend?.() === false || performance.now() >= sendBy) {
 						settle(this.#timeoutError(limit, toolName, false));
@@ -1143,6 +1153,7 @@ export class HostLink implements MCPTransport {
 			onStateChanged: options?.onRequestTiming && (() => options.onRequestTiming?.(id, expiresAt)),
 			onProgress: progressSink
 				? progress => {
+						if (upstream && upstream !== this.#upstream) return;
 						if (timer) armTimer();
 						if (!settled) progressSink(progress);
 					}

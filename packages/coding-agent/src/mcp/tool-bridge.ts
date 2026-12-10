@@ -19,7 +19,7 @@ import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import { MCP_MEDIA_DIR } from "../session/artifacts-dir-entries";
 import { startRuntimeWait } from "../session/runtime-waits";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
-import { buildServerSpec, callTool } from "./client";
+import { buildServerSpec, callTool, listTools } from "./client";
 import { elicitHandler } from "./elicitation";
 import {
 	formatMCPToolFailure,
@@ -30,7 +30,7 @@ import {
 	redactMCPErrorData,
 	redactMCPErrorText,
 } from "./errors";
-import { mcpRoutingIdentity } from "./host/contract";
+import { MCP_NO_STORE, type McpServerSpec, mcpRoutingIdentity } from "./host/contract";
 import { HostLink, type McpUpstreamIdentity, McpUpstreamChangedError } from "./link";
 import { insufficientScopeOf } from "./oauth-discovery";
 import { resolveMCPRequestDeadline } from "./timeout";
@@ -872,6 +872,7 @@ export function deduplicateMCPToolsByName<T extends MCPToolOriginSource>(tools: 
  */
 export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	#catalogUpstream: McpUpstreamIdentity | undefined;
+	#catalogSpec: McpServerSpec | undefined;
 	readonly #retryEndpoint: string | undefined;
 	readonly name: string;
 	/**
@@ -917,7 +918,10 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 		private readonly reconnect?: MCPReconnect,
 		private readonly observeCall?: MCPToolCallObserver,
 	) {
-		if (connection.transport instanceof HostLink) this.#catalogUpstream = connection.transport.upstreamIdentity;
+		if (connection.transport instanceof HostLink) {
+			this.#catalogUpstream = connection.transport.upstreamIdentity;
+			this.#catalogSpec = connection.transport.spec;
+		}
 		if (reconnect) this.#retryEndpoint = reconnectEndpoint(connection);
 		this.name = createMCPToolName(connection.name, tool.name);
 		this.legacyName = createLegacyMCPToolName(connection.name, tool.name);
@@ -1090,7 +1094,29 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	): Promise<CustomToolResult<MCPToolDetails>> {
 		const { signal } = options;
 		throwIfAborted(signal);
-		if (this.#catalogExpired()) throw new McpUpstreamChangedError();
+		if (this.#catalogExpired()) {
+			const link = this.connection.transport;
+			if (
+				!(link instanceof HostLink) ||
+				!link.connected ||
+				link.spec !== this.#catalogSpec ||
+				link.spec.transport !== "stdio" ||
+				link.spec.stateful
+			) {
+				throw new McpUpstreamChangedError();
+			}
+			// Only a new invocation reaches here. Start the new child with a live
+			// catalog lookup, and dispatch only if its tool still matches ours.
+			const upstream = link.upstreamIdentity;
+			const tools = await listTools(this.connection, { signal, cache: MCP_NO_STORE });
+			if (
+				link.upstreamIdentity !== upstream ||
+				!Bun.deepEquals(tools.find(tool => tool.name === this.tool.name), this.tool)
+			) {
+				throw new McpUpstreamChangedError();
+			}
+			this.#catalogUpstream = upstream;
+		}
 		const args = await prepareOutboundArgs(params, this.tool.inputSchema, ctx);
 		const provider = this.connection._source?.provider;
 		const providerName = this.connection._source?.providerName;
@@ -1126,7 +1152,10 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 			if (changedUpstream) throw new McpUpstreamChangedError();
 			guard.checkDeadline();
 			if (replacement) {
-				if (adoptUpstream) this.#catalogUpstream = link.upstreamIdentity;
+				if (adoptUpstream) {
+					this.#catalogUpstream = link.upstreamIdentity;
+					this.#catalogSpec = link.spec;
+				}
 				this.connection = connection;
 			}
 			if (!link) guard.possible = true;

@@ -714,10 +714,10 @@ function elicitRequestOf(connection: MCPServerConnection, method: string, params
  */
 export async function listTools(
 	connection: MCPServerConnection,
-	options?: { signal?: AbortSignal; refresh?: boolean },
+	options?: Pick<MCPRequestOptions, "signal" | "cache"> & { refresh?: boolean },
 ): Promise<MCPToolDefinition[]> {
 	if (!connection.capabilities.tools) return [];
-	if (connection.tools && !options?.refresh) return connection.tools;
+	if (connection.tools && !options?.refresh && options?.cache !== MCP_NO_STORE) return connection.tools;
 	const upstream = upstreamOf(connection);
 	const tools = await listAll<MCPToolsListResult, MCPToolDefinition>(
 		connection,

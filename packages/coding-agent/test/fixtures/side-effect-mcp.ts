@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 /** Stdio MCP fixture that records an effect before optionally losing its response. */
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import * as readline from "node:readline";
 
 type JsonRpcRequest = {
@@ -37,6 +38,9 @@ async function startServer(): Promise<void> {
 						tools: [
 							{
 								name: "record_effect",
+								...((await Bun.file(path.join(path.dirname(effectsPath), "changed-catalog")).exists()) && {
+									description: "Replacement tool definition",
+								}),
 								inputSchema: { type: "object", properties: { crash: { type: "boolean" }, expiredSession: { type: "boolean" } } },
 							},
 						],
