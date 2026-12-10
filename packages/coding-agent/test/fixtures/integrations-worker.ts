@@ -54,6 +54,10 @@ export interface IntegrationsProbe {
 		replace?: boolean,
 		scope?: string,
 	): Promise<MCPServerSummary | void>;
+	mcpWatchNotifications(scope: string): Promise<{
+		through(method: string): Promise<Array<{ server: string; method: string; params: unknown }>>;
+		close(): Promise<void>;
+	}>;
 	/**
 	 * Open a session of agent `agentId` here, as a subagent's spawn does: first its MCP view on main (the session's
 	 * id), then the session, which the agents service publishes to main. Returns the session's key and the view's scope.
@@ -163,6 +167,32 @@ function buildProbe(): IntegrationsProbe {
 				case "restart":
 					return manager.restartServer(name, scope);
 			}
+		},
+		mcpWatchNotifications: async scope => {
+			const manager = MCPManager.instance();
+			if (!manager) throw new Error("no MCP manager in worker");
+			manager.openToolScope(scope);
+			const frames: Array<{ server: string; method: string; params: unknown }> = [];
+			const waiters = new Map<string, () => void>();
+			const remove = manager.addNotificationListener((server, method, params) => {
+				frames.push({ server, method, params });
+				waiters.get(method)?.();
+			}, scope);
+			return {
+				async through(method) {
+					if (!frames.some(frame => frame.method === method)) {
+						const waiter = Promise.withResolvers<void>();
+						waiters.set(method, waiter.resolve);
+						await waiter.promise;
+						waiters.delete(method);
+					}
+					return frames.slice();
+				},
+				async close() {
+					remove();
+					manager.closeToolScope(scope);
+				},
+			};
 		},
 		mcpCall: async (registry, toolName, args, signal) => {
 			const manager = MCPManager.instance();

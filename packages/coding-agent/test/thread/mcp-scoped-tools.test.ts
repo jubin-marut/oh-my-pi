@@ -32,12 +32,15 @@ const privateCatalog = { ...catalog, childInherit: false };
 let dir: string;
 let manager: MCPManager;
 let fixture: ServiceWorker<IntegrationsProbe>;
+let waitForInactiveLookup: (() => Promise<void>) | undefined;
 
 beforeEach(async () => {
+	waitForInactiveLookup = undefined;
 	dir = path.join(os.tmpdir(), `omp-mcp-scoped-tools-${Snowflake.next()}`);
 	fs.mkdirSync(dir, { recursive: true });
 	manager = new MCPManager(dir, async (_cwd, options) => {
 		const configs: Record<string, MCPStdioServerConfig> = {};
+		if (options?.activate === "racycatalog") await waitForInactiveLookup?.();
 		if (options?.activate === "privatecatalog") configs.privatecatalog = privateCatalog;
 		return { configs, sources: {}, exaApiKeys: [] };
 	});
@@ -93,6 +96,66 @@ it("the worker RPC refuses to activate, replace, restart or unmount a private se
 	expect(await worker.mcpMutation("restart", "publiccatalog")).toMatchObject({ status: "connected" });
 	await worker.mcpMutation("unmount", "publiccatalog");
 	expect(manager.describeServer("publiccatalog")).toBeUndefined();
+}, 20_000);
+
+it("rechecks child mount authorization after asynchronous inactive config lookup", async () => {
+	const entered = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	waitForInactiveLookup = () => {
+		entered.resolve();
+		return resume.promise;
+	};
+	const mounted = manager.mountServer("racycatalog", catalog, { replace: true }, "owner");
+	try {
+		await entered.promise;
+		await manager.mountServer("racycatalog", privateCatalog);
+	} finally {
+		resume.resolve();
+	}
+	await expect(mounted).rejects.toThrow("not available to child agents");
+	expect(manager.getServerConfig("racycatalog")?.childInherit).toBe(false);
+}, 20_000);
+
+it("replays and delivers private notifications only to the owner, not either worker child or its revive", async () => {
+	await manager.mountServer("privatecatalog", privateCatalog);
+	const notify = async (server: string, method: string) => {
+		const notifyTransport = manager.getConnection(server)?.transport.onNotification;
+		if (!notifyTransport) throw new Error(`missing notification transport for ${server}`);
+		await notifyTransport(method, { probe: method });
+	};
+	await notify("privatecatalog", "notifications/custom/buffered");
+	const first = await fixture.probe.mcpWatchNotifications("owner");
+	const second = await fixture.probe.mcpWatchNotifications("sibling");
+	const ownerFrames: Array<{ server: string; method: string; params: unknown }> = [];
+	const remove = manager.addNotificationListener((server, method, params) => {
+		if (server === "privatecatalog") ownerFrames.push({ server, method, params });
+	});
+	const allowed = (method: string) => ({ server: "alpha", method, params: { probe: method } });
+	try {
+		await notify("privatecatalog", "notifications/custom/live");
+		const fence = "notifications/custom/first-fence";
+		await notify("alpha", fence);
+		expect(await first.through(fence)).toEqual([allowed(fence)]);
+		expect(await second.through(fence)).toEqual([allowed(fence)]);
+		await first.close();
+		const revived = await fixture.probe.mcpWatchNotifications("owner");
+		try {
+			await notify("privatecatalog", "notifications/custom/after-revive");
+			const finalFence = "notifications/custom/revived-fence";
+			await notify("alpha", finalFence);
+			expect(await revived.through(finalFence)).toEqual([allowed(finalFence)]);
+			expect(await second.through(finalFence)).toEqual([allowed(fence), allowed(finalFence)]);
+		} finally {
+			await revived.close();
+		}
+		expect(ownerFrames).toEqual(["buffered", "live", "after-revive"].map(event => {
+			const method = `notifications/custom/${event}`;
+			return { server: "privatecatalog", method, params: { probe: method } };
+		}));
+	} finally {
+		await second.close();
+		remove();
+	}
 }, 20_000);
 
 it("attributes identical provider call IDs to each worker's own completed call", async () => {

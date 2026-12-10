@@ -3126,7 +3126,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		/** Manager this session created by running discovery (it owns its callbacks); unset when reused. */
 		let ownedMcpManager: MCPManager | undefined;
 		toolSession.mcpManager = mcpManager;
-		const mcpToolScope = options.mcpToolScope ?? (isSubagentSession ? sessionManager.getSessionId() : undefined);
+		const mcpToolScope =
+			options.mcpToolScope ?? (isSubagentSession ? (sessionManager.getSessionId() ?? Snowflake.next()) : undefined);
 		toolSession.mcpToolScope = mcpToolScope;
 		toolSession.syncMCPTools = options.syncMCPTools;
 		toolSession.enableMCP = enableMCP;
@@ -4247,16 +4248,44 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? []
 				: (options.customTools?.filter(tool => !isLegacyBuiltinToolDefinition(tool)) ?? []);
 		const explicitCustomToolNames = new Set(explicitCustomTools.map(tool => tool.name));
+		// An SDK child can provide an MCP tool object, but not owner authority to run it.
+		// Tan and revive can pass an already-borrowed manager without enabling discovery.
+		const inheritedMcpManager = options.mcpManager ?? mcpManager;
 		const sdkMcpTools = restrictToolNames
 			? []
-			: (options.mcpTools ?? []).filter(tool => !explicitCustomToolNames.has(tool.name));
+			: (options.mcpTools ?? []).filter(tool => {
+					if (explicitCustomToolNames.has(tool.name)) return false;
+					if (mcpToolScope === undefined) return true;
+					return (
+						!!tool.mcpServerName &&
+						!!tool.mcpToolName &&
+						inheritedMcpManager?.canAccessServer(tool.mcpServerName, mcpToolScope) === true
+					);
+				});
 		initialMcpManagerTools.push(...sdkMcpTools);
+		const scopedMcpTools = mcpToolScope === undefined ? undefined : new Set(sdkMcpTools);
 		const sdkCustomTools = [...sdkMcpTools, ...explicitCustomTools];
 		const sdkCustomToolNames = new Set(sdkCustomTools.map(tool => tool.name));
 		const allCustomTools = [
 			...registeredTools,
 			...sdkCustomTools.map(tool => {
 				const definition = isCustomTool(tool) ? customToolToDefinition(tool) : tool;
+				if (mcpToolScope !== undefined && inheritedMcpManager && scopedMcpTools?.has(tool as CustomTool)) {
+					const execute = definition.execute;
+					definition.execute = async (toolCallId, ...args) => {
+						const server = definition.mcpServerName;
+						if (!server || !inheritedMcpManager.canAccessServer(server, mcpToolScope)) {
+							throw new Error(`MCP tool "${definition.name}" is not available to child agents`);
+						}
+						const invocationId = `${toolCallId}:${crypto.randomUUID()}`;
+						const release = inheritedMcpManager.trackToolCall(mcpToolScope, invocationId);
+						try {
+							return await execute(invocationId, ...args);
+						} finally {
+							release();
+						}
+					};
+				}
 				return { definition, extensionPath: "<sdk>", sourceInfo: extensionToolSourceInfo(definition, "<sdk>") };
 			}),
 		];
@@ -6806,9 +6835,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// buffers frames received before `initialize()` and drains them on
 			// init. Both drop-oldest under pressure at cap 100.
 			unsubscribeMcpNotifications = mcpManager.addNotificationListener((server, method, params) => {
-				if (mcpToolScope !== undefined && !mcpManager.canAccessServer(server, mcpToolScope)) return;
 				void extensionRunner.emitMcpNotification({ server, method, params });
-			});
+			}, mcpToolScope);
 			// postmortem.register returns a cancel function; capture it so explicit
 			// session.dispose can remove this from the global list (see finally above).
 			unregisterMcpPostmortem = postmortem.register("mcp-notification-listener-cleanup", () =>

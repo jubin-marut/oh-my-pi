@@ -25,8 +25,6 @@ export interface MCPToolsLoadResult {
 export interface MCPToolsLoadOptions extends MCPDiscoverOptions {
 	/** Linger of an unused shared server in milliseconds (`mcp.idleStopMinutes`); the manager default when absent. */
 	idleStopMs?: number;
-	/** Discover only MCP servers available to child sessions. */
-	childSession?: boolean;
 	/** Auth storage used to resolve OAuth credentials before initial MCP connect */
 	authStorage?: AuthStorage;
 }

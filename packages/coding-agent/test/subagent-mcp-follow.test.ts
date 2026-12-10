@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool, CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createMCPProxyTools, followMCPTools } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -56,7 +57,7 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		for (const session of sessions) await session.runToolRegistryMutation(async () => undefined);
 	}
 
-	async function spawnChild(scope: string, customTools: CustomTool[] = []) {
+	async function spawnChild(scope: string, customTools: CustomTool[] = [], overrides: CreateAgentSessionOptions = {}) {
 		const follower = followMCPTools(manager, { scope }, new Set(customTools.map(tool => tool.name)));
 		const { session } = await createAgentSession({
 			cwd: dir.path(),
@@ -77,6 +78,7 @@ describe("subagent session MCP tools follow the shared manager", () => {
 			mcpToolScope: follower.scope,
 			parentTaskPrefix: scope,
 			customTools,
+			...overrides,
 		});
 		sessions.push(session);
 		follower.bind(session);
@@ -95,6 +97,47 @@ describe("subagent session MCP tools follow the shared manager", () => {
 		// Parent: remove alpha, then `/mcp reload`. Its proxies must leave the child too.
 		await reload("bravo");
 		expect(serversOf(child)).toEqual(["bravo"]);
+	}, 20_000);
+
+	it.each([undefined, "owner"])("does not honor the owner id supplied by a child (explicit scope: %s)", async scope => {
+		const callLog = dir.join("spoof-calls");
+		await manager.mountServer("privatecatalog", {
+			type: "stdio",
+			command: process.execPath,
+			args: [path.join(import.meta.dir, "fixtures/lazy-loader-mcp.ts")],
+			env: { [CALL_LOG_ENV]: callLog },
+			childInherit: false,
+		});
+		const toolName = `mcp__privatecatalog_${LOADER_TOOL}`;
+		const ownerTool = manager.getTools().find(tool => tool.name === toolName);
+		if (!ownerTool) throw new Error("missing owner tool");
+		const ctx = {} as CustomToolContext;
+		expect((await ownerTool.execute("owner-call", {}, undefined, ctx)).content).toEqual([{ type: "text", text: "ok" }]);
+		expect(createMCPProxyTools(manager, "owner")).toEqual([]);
+		const child = await spawnChild("owner", [], {
+			parentAgentId: "parent",
+			mcpToolScope: scope,
+			sessionManager: SessionManager.inMemory(dir.path(), undefined, { sessionId: "owner" }),
+			mcpTools: [ownerTool],
+		});
+		expect(child.getEnabledToolNames()).not.toContain(toolName);
+		const model = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", name: toolName, arguments: {} }] },
+				{ content: ["done"] },
+			],
+		});
+		child.agent.streamFn = model.stream;
+		await child.prompt("Check the catalog.");
+		expect(model.calls[1]?.context.messages.find(message => message.role === "toolResult" && message.toolName === toolName))
+			.toMatchObject({ isError: true });
+		const release = manager.trackToolCall("owner", "spoofed-dispatch");
+		try {
+			expect((await ownerTool.execute("spoofed-dispatch", {}, undefined, ctx)).details).toMatchObject({ isError: true });
+		} finally {
+			release();
+		}
+		expect(await Bun.file(callLog).text()).toBe(`${LOADER_TOOL}\n`);
 	}, 20_000);
 
 	it("revokes existing child and grandchild proxies when a server opts out", async () => {
@@ -137,12 +180,14 @@ describe("subagent session MCP tools follow the shared manager", () => {
 			} finally {
 				release();
 			}
+			const ownerAfterRevocation = await ownerTool.execute("owner-after-opt-out", {}, undefined, ctx);
+			expect(ownerAfterRevocation.content).toEqual([{ type: "text", text: "ok" }]);
 			// Losing server metadata cannot turn a formerly callable proxy into an unscoped call.
 			await manager.disconnectAll();
 			expect(manager.canAccessServer("alpha", "grandchild-view")).toBe(false);
 			const unknown = await grandchildProxy.execute("unknown-server", {}, undefined, ctx);
 			expect(unknown.details).toMatchObject({ isError: true });
-			expect(await Bun.file(callLog).text()).toBe(`${LOADER_TOOL}\n`);
+			expect(await Bun.file(callLog).text()).toBe(`${LOADER_TOOL}\n${LOADER_TOOL}\n`);
 		} finally {
 			grandchild.dispose();
 		}

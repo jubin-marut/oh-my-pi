@@ -50,7 +50,7 @@ export type McpManagerProtocol = {
 	trackToolCall: RpcMethod<[scope: MCPToolScope, toolCallId: string], () => void>;
 	/** Subscribe; the returned unsubscribe is synchronous for the worker. */
 	onToolsChanged: RpcMethod<[listener: () => void], () => void>;
-	onNotification: RpcMethod<[listener: McpNotificationListener], () => void>;
+	onNotification: RpcMethod<[listener: McpNotificationListener, scope?: MCPToolScope], () => void>;
 	connectedServers: RpcMethod<[scope?: MCPToolScope], string[]>;
 	serverResources: RpcMethod<
 		[name: string, scope?: MCPToolScope],
@@ -65,11 +65,11 @@ export type McpManagerProtocol = {
 	serverInstructions: RpcMethod<[scope: MCPToolScope | undefined], Map<string, string>>;
 	reconcileBrowserFilter: RpcMethod<[enabled: boolean], void>;
 	mountServer: RpcMethod<
-		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined, scope?: MCPToolScope],
+		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined],
 		MCPServerSummary
 	>;
-	unmountServer: RpcMethod<[name: string, scope?: MCPToolScope], void>;
-	restartServer: RpcMethod<[name: string, scope?: MCPToolScope], MCPServerSummary>;
+	unmountServer: RpcMethod<[name: string], void>;
+	restartServer: RpcMethod<[name: string], MCPServerSummary>;
 	listServers: RpcMethod<[], MCPServerSummary[]>;
 	describeServer: RpcMethod<[name: string], MCPServerDetail | undefined>;
 };

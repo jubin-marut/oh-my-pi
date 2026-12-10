@@ -11,6 +11,7 @@ import { validateJsonSchemaValue } from "@oh-my-pi/pi-ai/utils/schema/json-schem
 import { clearCache as clearFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
 import { discoverAndLoadMCPTools } from "@oh-my-pi/pi-coding-agent/mcp/loader";
+import { createMCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import mcpSchema from "../../src/config/mcp-schema.json" with { type: "json" };
 import { INIT_LOG_ENV } from "../fixtures/lazy-loader-mcp";
@@ -85,6 +86,25 @@ it.each([".omp/mcp.json", ".mcp.json"])("child discovery skips an opted-out serv
 		expect(await Bun.file(initLog).text()).toContain("initialize\n");
 	} finally {
 		await parent.manager.disconnectAll();
+	}
+});
+
+it("the child manager factory preserves its role when mounting a literal private config", async () => {
+	const { manager } = await createMCPManager(env.projectDir, { childSession: true, startupTimeoutMs: 0 });
+	const config = {
+		type: "stdio" as const,
+		command: process.execPath,
+		args: [path.join(import.meta.dir, "../fixtures/lazy-loader-mcp.ts")],
+	};
+	try {
+		await expect(manager.mountServer("privatecatalog", { ...config, childInherit: false })).rejects.toThrow(
+			"not available to child agents",
+		);
+		await manager.mountServer("publiccatalog", config);
+		expect(manager.getTools().map(tool => tool.mcpServerName)).toContain("publiccatalog");
+		expect(manager.getTools().map(tool => tool.mcpServerName)).not.toContain("privatecatalog");
+	} finally {
+		await manager.disconnectAll();
 	}
 });
 

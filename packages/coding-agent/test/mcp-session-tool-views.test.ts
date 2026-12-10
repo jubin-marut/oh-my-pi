@@ -11,9 +11,12 @@ import { MCPManager, type MCPToolGrant, type MCPToolScope } from "@oh-my-pi/pi-c
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	createMCPProxyTools,
 	followMCPTools,
@@ -528,6 +531,7 @@ describe("a parked subagent's MCP tool view", () => {
 	let cwd: string;
 	let server: ScriptedModelServer;
 	let manager: MCPManager;
+	let owner: AgentSession;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let privateCallLog: string;
@@ -573,23 +577,32 @@ describe("a parked subagent's MCP tool view", () => {
 		modelRegistry = new ModelRegistry(authStorage, modelsPath);
 		await modelRegistry.refresh();
 
-		const mcp = new MCPManager(cwd);
-		manager = mcp;
-		releases.push(() => mcp.disconnectAll());
+		const ownerSession = await createAgentSession({
+			cwd,
+			agentDir,
+			authStorage,
+			modelRegistry,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings: Settings.isolated({ "marketplace.autoUpdate": "off", modelRoles: { default: MODEL } }),
+			disableExtensionDiscovery: true,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+		});
+		releases.push(() => ownerSession.session.dispose());
+		if (!ownerSession.mcpManager) throw new Error("owner session did not create its MCP manager");
+		manager = ownerSession.mcpManager;
+		owner = ownerSession.session;
 		privateCallLog = path.join(root, "private-calls");
-		await manager.connectServers(
-			{
-				alpha: fixtureServer("alpha"),
-				beta: { ...fixtureServer("beta"), childInherit: true },
-				privatecatalog: {
-					...fixtureServer("privatecatalog", { [CALL_LOG_ENV]: privateCallLog }),
-					childInherit: false,
-				},
-			},
-			{},
-			undefined,
-			0,
-		);
+		await manager.mountServer("alpha", fixtureServer("alpha"));
+		await manager.mountServer("beta", { ...fixtureServer("beta"), childInherit: true });
+		await manager.mountServer("privatecatalog", {
+			...fixtureServer("privatecatalog", { [CALL_LOG_ENV]: privateCallLog }),
+			childInherit: false,
+		});
 	}, 60_000);
 
 	afterEach(() => releaseAll(releases), 60_000);
@@ -612,13 +625,10 @@ describe("a parked subagent's MCP tool view", () => {
 			}
 			releases.push(() => AgentLifecycleManager.global().dispose());
 			const privateTool = createMCPToolName("privatecatalog", LOADER_TOOL);
-			expect(manager.getTools().map(tool => tool.name)).toContain(privateTool);
-			const ownerResult = await findTool(manager.getTools(), LOADER_TOOL, "privatecatalog").execute!(
-				"owner",
-				{},
-				undefined,
-				ctx,
-			);
+			expect(owner.getEnabledToolNames()).toContain(privateTool);
+			const ownerTool = owner.getToolByName(privateTool);
+			if (!ownerTool) throw new Error("owner session cannot resolve its private MCP tool");
+			const ownerResult = await ownerTool.execute("owner", {});
 			expect(ownerResult.content).toEqual([{ type: "text", text: "ok" }]);
 
 			// The subagent's call loads alpha's extra tool into its own view.
@@ -647,6 +657,7 @@ describe("a parked subagent's MCP tool view", () => {
 				enableLsp: false,
 				enableMCP: true,
 				mcpManager: manager,
+				parentAgentId: owner.getAgentId() ?? MAIN_AGENT_ID,
 				taskDepth: 0,
 			});
 			expect(result.error).toBeUndefined();
