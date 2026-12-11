@@ -7,7 +7,7 @@ import { evaluateBashCliPolicies } from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
 import { GIT_PUSH_CONFIG_PATTERN, isGitPushBranchConfigSafe, parseGitPushConfig } from "./bash-git-push-config";
 import { isReadOnlyGitApprovalArgv } from "./bash-git-readonly";
-import { isShellEnvironmentAssignment, lexShellCommand, rawWordIsDynamic } from "./shell-tokenize";
+import { isShellEnvironmentAssignment, lexShellCommand, rawWordIsDynamic, type ShellToken } from "./shell-tokenize";
 
 interface ApprovalDirectory {
 	directory: string | undefined;
@@ -656,6 +656,20 @@ function isPureOutputFilter(argv: readonly string[]): boolean {
 	}
 }
 
+function isLiteralFdDuplication(tokens: readonly ShellToken[], start: number): boolean {
+	const fd = tokens[start];
+	const operator = tokens[start + 1];
+	const target = tokens[start + 2];
+	return (
+		fd?.kind === "word" &&
+		/^\d*[<>]$/u.test(fd.raw) &&
+		operator?.kind === "separator" &&
+		/^&[ \t]*$/u.test(operator.raw) &&
+		target?.kind === "word" &&
+		/^\d+$/u.test(target.raw)
+	);
+}
+
 /**
  * Use the lexer only to split plain pipes and elide literal fd duplications.
  * Require native simple-command analysis for every resulting stage.
@@ -698,23 +712,61 @@ function parseOutputFilterPipeline(
 				continue;
 			}
 			if (token.raw.trim() !== "") return undefined;
-		} else if (/^\d*[<>]$/u.test(token.raw)) {
-			const operator = tokens[i + 1];
-			const target = tokens[i + 2];
-			if (
-				operator?.kind === "separator" &&
-				/^&[ \t]*$/u.test(operator.raw) &&
-				target?.kind === "word" &&
-				/^\d+$/u.test(target.raw)
-			) {
-				stageText += " ";
-				i += 2;
-				continue;
-			}
+		} else if (isLiteralFdDuplication(tokens, i)) {
+			stageText += " ";
+			i += 2;
+			continue;
 		}
 		stageText += token.raw;
 	}
 	return stages.length > 0 && finishStage() ? stages : undefined;
+}
+
+function simpleCommandUnit(
+	simple: ApprovalSimpleCommand,
+	text: string,
+	directory: ApprovalDirectory,
+	literalVars: ReadonlyMap<string, string>,
+): CommandUnit {
+	let unknown = detectUnknownArgvIndices(simple);
+	let argv = simple.argv;
+	if (unknown.length > 0 && literalVars.size > 0) {
+		const rawWords = lexShellCommand(simple.text).filter(t => t.kind === "word");
+		const resolvedArgv = [...argv];
+		const remainingUnknown: number[] = [];
+		for (const idx of unknown) {
+			const raw = rawWords[idx + simple.assignNames.length]?.raw ?? "";
+			const m = SIMPLE_VAR_REF.exec(raw);
+			const varName = m?.[1] ?? m?.[2];
+			if (varName && literalVars.has(varName)) {
+				resolvedArgv[idx] = literalVars.get(varName)!;
+			} else {
+				remainingUnknown.push(idx);
+			}
+		}
+		argv = resolvedArgv;
+		unknown = remainingUnknown;
+	}
+	return { text, argv, assignNames: simple.assignNames, unknown, strictlyLiteral: unknown.length === 0, directory };
+}
+
+function appendOutputFilterUnits(
+	units: CommandUnit[],
+	pipeline: readonly ApprovalSimpleCommand[],
+	text: string,
+	directory: ApprovalDirectory,
+): void {
+	for (let i = 1; i < pipeline.length; i++) {
+		const stage = pipeline[i]!;
+		units.push({
+			text,
+			argv: stage.argv,
+			assignNames: stage.assignNames,
+			unknown: [],
+			strictlyLiteral: false,
+			directory,
+		});
+	}
 }
 
 export function extractCommandUnits(
@@ -771,46 +823,11 @@ export function extractCommandUnits(
 					}
 					continue;
 				}
-				let unknown = detectUnknownArgvIndices(simple);
-				let argv = simple.argv;
-				if (unknown.length > 0 && literalVars.size > 0) {
-					const rawWords = lexShellCommand(simple.text).filter(t => t.kind === "word");
-					const resolvedArgv = [...simple.argv];
-					const remainingUnknown: number[] = [];
-					for (const idx of unknown) {
-						const raw = rawWords[idx + simple.assignNames.length]?.raw ?? "";
-						const m = SIMPLE_VAR_REF.exec(raw);
-						const varName = m?.[1] ?? m?.[2];
-						if (varName && literalVars.has(varName)) {
-							resolvedArgv[idx] = literalVars.get(varName)!;
-						} else {
-							remainingUnknown.push(idx);
-						}
-					}
-					argv = resolvedArgv;
-					unknown = remainingUnknown;
-				}
-				const strictlyLiteral = (simple.strictlyLiteral || unknown.length === 0) && unknown.length === 0;
-				units.push({
-					text: clause.text,
-					argv,
-					assignNames: simple.assignNames,
-					unknown,
-					strictlyLiteral,
-					directory: dir,
-				});
+				const unit = simpleCommandUnit(simple, clause.text, dir, literalVars);
+				units.push(unit);
+				const { argv, strictlyLiteral } = unit;
 				if (pipeline) {
-					for (let i = 1; i < pipeline.length; i++) {
-						const stage = pipeline[i]!;
-						units.push({
-							text: clause.text,
-							argv: stage.argv,
-							assignNames: stage.assignNames,
-							unknown: [],
-							strictlyLiteral: false,
-							directory: dir,
-						});
-					}
+					appendOutputFilterUnits(units, pipeline, clause.text, dir);
 				} else if (argv[0] === "cd") {
 					if (strictlyLiteral && argv.length === 2) {
 						dir = advanceApprovalDirectory(dir, argv[1]!);
@@ -856,7 +873,11 @@ export function extractCommandUnits(
 	// (`"Neon's"`) into an unbalanced quote that swallows the following commands.
 	const sourceText = command.includes("<<") ? (stripHeredocBodies(command) ?? command) : command;
 	const tokens = lexShellCommand(sourceText);
-	const rawSegments: { text: string; words: { raw: string; value: string }[] }[] = [];
+	const rawSegments: {
+		text: string;
+		words: { raw: string; value: string }[];
+		pipeline?: { start: number; end: number; after: number };
+	}[] = [];
 	let curText = "";
 	let curWords: { raw: string; value: string }[] = [];
 	let skipNextWord = false;
@@ -866,10 +887,31 @@ export function extractCommandUnits(
 		curWords = [];
 		skipNextWord = false;
 	};
-	for (const token of tokens) {
+	// Keep the legacy segments, but remember which ones may be stages of a
+	// single pipeline. Only replace them after proving the entire pipeline.
+	let groupStart = 0;
+	let firstSegment = 0;
+	let sawPipe = false;
+	const endGroup = (end: number, boundary: boolean) => {
+		const first = rawSegments[firstSegment];
+		if (sawPipe && boundary && groupStart >= 0 && first) {
+			first.pipeline = { start: groupStart, end, after: rawSegments.length };
+		}
+		groupStart = boundary ? end + 1 : -1;
+		firstSegment = rawSegments.length;
+		sawPipe = false;
+	};
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i]!;
 		if (token.kind === "separator") {
 			if (/[;\n|&]/u.test(token.raw) && !/[<>]/u.test(token.raw)) {
 				flushSegment();
+				const separator = token.raw.trim();
+				if (separator === "|") {
+					sawPipe = true;
+				} else if (!isLiteralFdDuplication(tokens, i - 1)) {
+					endGroup(i, separator === "" || separator === ";" || separator === "&&" || separator === "||");
+				}
 				continue;
 			}
 			curText += token.raw;
@@ -884,9 +926,27 @@ export function extractCommandUnits(
 		curWords.push({ raw: token.raw, value: token.value });
 	}
 	flushSegment();
+	endGroup(tokens.length, true);
 	let dir = initialDir;
 	const literalVars = new Map<string, string>();
-	for (const seg of rawSegments) {
+	for (let i = 0; i < rawSegments.length; i++) {
+		const seg = rawSegments[i]!;
+		if (seg.pipeline && analysis?.valid) {
+			const { start, end, after } = seg.pipeline;
+			const text = tokens.slice(start, end).map(t => t.raw).join("");
+			const pipeline = parseOutputFilterPipeline(text, dir.directory, options);
+			// A raw separator can also belong to a loop, group, or substitution.
+			// Only a complete shell prefix can prove the candidate is top-level.
+			if (pipeline) {
+				const prefix = tokens.slice(0, start).map(t => t.raw).join("");
+				if (start === 0 || analyzeBashApproval(`${prefix}:`, options.dialect).valid) {
+					units.push(simpleCommandUnit(pipeline[0]!, text, dir, literalVars));
+					appendOutputFilterUnits(units, pipeline, text, dir);
+					i = after - 1;
+					continue;
+				}
+			}
+		}
 		const assignNames: string[] = [];
 		let start = 0;
 		while (start < seg.words.length && isShellEnvironmentAssignment(seg.words[start]!.value)) {
