@@ -77,6 +77,15 @@ describe("bash gate for tool-command lines", () => {
 			policy: "deny",
 		});
 	});
+	it("dispatches a mounted command directly while refusing an interpreter wrapper", async () => {
+		const command = `${COMMENT_TOOL} @/tmp/comment.md`;
+		const mounted = new BashTool(mountedBashSession());
+		expect(mounted.servesToolCommandLine(command)).toBe(true);
+		expect(await mounted.approval({ command })).toBe("read");
+		const wrapped = `bash -c '${command}'`;
+		expect(mounted.servesToolCommandLine(wrapped)).toBe(false);
+		expect(await mounted.approval({ command: wrapped })).not.toBe("read");
+	});
 
 	it("keeps its normal decision for anything the scan cannot vouch for", async () => {
 		// No `bash.patterns` rule matches, so a plain line resolves to exec tier.

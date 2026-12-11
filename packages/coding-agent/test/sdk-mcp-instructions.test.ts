@@ -157,6 +157,8 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			);
 			expect(prompt).toContain(SERVER_INSTRUCTIONS);
 			expect(prompt).toContain(DO_THING_ROUTE);
+			expect(prompt).toContain("the command invokes its MCP tool only directly.");
+			expect(prompt).toContain("not by ad-hoc shell quoting");
 		});
 	}, 20_000);
 
