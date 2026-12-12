@@ -47,6 +47,16 @@ describe("legacy peer over a subprocess", () => {
 		});
 	});
 
+	it("initializes a schema-strict handshake server and lists its tool", async () => {
+		const legacy = await start(path.join(FIXTURES, "strict-mcp.ts"));
+
+		const list = await legacy.request("tools/list", {});
+
+		expect(list.tools).toEqual([
+			{ name: "ping_strict", description: "t", inputSchema: { type: "object", properties: {} } },
+		]);
+	});
+
 	it("completes list and call results with the hints a modern server would send", async () => {
 		const legacy = await start(path.join(FIXTURES, "instructions-mcp.ts"));
 

@@ -14,7 +14,7 @@ import { HttpUpstream } from "./http-upstream";
 /** What the host declares in `initialize`: roots are the only server request it answers. */
 export const MCP_LEGACY_INITIALIZE_PARAMS: MCPInitializeParams = {
 	protocolVersion: MCP_LEGACY_PROTOCOL_VERSION,
-	capabilities: { roots: { listChanged: false }, experimental: { durableStatus: true } },
+	capabilities: { roots: { listChanged: false }, experimental: { durableStatus: {} } },
 	clientInfo: MCP_CLIENT_INFO,
 };
 
