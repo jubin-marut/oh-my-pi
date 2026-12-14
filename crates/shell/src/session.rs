@@ -152,11 +152,19 @@ impl ApprovedResolution {
 		if self.literals.is_empty() || self.literal_operands.is_empty() {
 			return self.literals.is_empty() && self.literal_operands.is_empty();
 		}
-		self.literals.iter().all(|(name, _)| {
+		self.literals.iter().all(|(name, literal)| {
 			env.iter().all(|(key, _)| key != name)
-				&& store.record(Key::Var(name.as_bstr())).is_none_or(|record| {
-					matches!(record, Record::Var(Var { attrs, value: VarValue::Str(_) }) if *attrs == Attrs::default())
-				})
+				&& store
+					.record(Key::Var(name.as_bstr()))
+					.is_none_or(|record| match record {
+						Record::Var(Var { attrs, value: VarValue::Str(_) }) if *attrs == Attrs::default() => {
+							true
+						},
+						Record::Var(Var { attrs, value: VarValue::Str(value) }) if *attrs == Attrs::READONLY => {
+							value == literal
+						},
+						_ => false,
+					})
 		}) && self.literal_operands.iter().all(|operand| {
 			source
 				.len()
@@ -1427,7 +1435,6 @@ mod tests {
 	#[tokio::test]
 	async fn approved_literal_rejects_attributes_before_any_statement() {
 		for setup in [
-			"readonly revision=before",
 			"declare -i revision=4",
 			"declare -n revision=target",
 			"declare -a revision=(before earlier)",
@@ -1449,13 +1456,25 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn approved_literal_accepts_inert_readonly_value_on_a_later_line() {
+		let mut owner = session();
+		sh(&mut owner, "readonly revision=literal").await;
+		let checked =
+			capture(&mut owner, guarded_literal("revision=literal\nprintf '%s' \"$revision\"")).await;
+		assert_eq!(checked.outcome.status, 0, "{}", checked.stderr);
+		assert_eq!(checked.stdout, "literal");
+		assert_eq!(sh(&mut owner, "printf '%s' \"$revision\"").await.stdout, "literal");
+	}
+
+	#[tokio::test]
 	async fn approved_literal_overwrites_plain_variable_and_rejects_wrong_value_at_use() {
 		let mut owner = session();
 		sh(&mut owner, "revision=before").await;
 		let checked = capture(
 			&mut owner,
 			guarded_literal("printf '%s:' \"$revision\"; revision=literal; printf '%s' \"$revision\""),
-		).await;
+		)
+		.await;
 		assert_eq!(checked.outcome.status, 0, "{}", checked.stderr);
 		assert_eq!(checked.stdout, "before:literal");
 
@@ -1467,6 +1486,22 @@ mod tests {
 			)
 			.await;
 		assert!(matches!(mismatch, Err(SessionError::ApprovedLiteralMismatch)), "{mismatch:?}");
+	}
+
+	#[tokio::test]
+	async fn approved_readonly_literal_rejects_other_value_before_any_statement() {
+		let mut owner = session();
+		sh(&mut owner, "readonly revision=other").await;
+		let outcome = owner
+			.run_with(
+				guarded_literal("ran=first\nrevision=literal\nprintf '%s' \"$revision\""),
+				RunStdio::default(),
+				CancellationToken::new(),
+			)
+			.await;
+		assert!(matches!(outcome, Err(SessionError::ApprovalRejected)), "{outcome:?}");
+		assert_eq!(sh(&mut owner, "printf '%s' \"${ran-unset}\"").await.stdout, "unset");
+		assert_eq!(sh(&mut owner, "printf '%s' \"$revision\"").await.stdout, "other");
 	}
 
 	#[tokio::test]
