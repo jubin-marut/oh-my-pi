@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { analyzeBashApproval, type ApprovalSimpleCommand, type BashApprovalAnalysis } from "@oh-my-pi/pi-natives";
-import { type GithubApiReadProof, githubMutationApproval } from "./bash-approval-github-guard";
+import { type GithubApiReadProof, githubMutationApproval, isGhxWorkPrMerge } from "./bash-approval-github-guard";
 import type { BashCliPolicies } from "../exec/settings";
 import { evaluateBashCliPolicies } from "./bash-cli-policy";
 import { resolveTrustedApprovalExecutable } from "./bash-executable-trust";
@@ -1833,12 +1833,14 @@ export function evaluateSemanticBashGuards(input: SemanticBashGuardInput): Seman
 			? undefined
 			: githubMutationApproval(argv, unknown, false, resolution?.onGuardedProgram, unit.rawWords);
 		const isExplicitPrMergeAllow =
+			isGhxWorkPrMerge(argv, unknown) &&
 			input.baseKind === "allow" &&
 			/\bpr merge\b/u.test(input.baseAllowMatch ?? "") &&
 			units.length === 1 &&
 			unknown.length === 0 &&
 			argv.includes("pr") &&
 			argv.includes("merge");
+
 		if (ghReason && !isExplicitPrMergeAllow) return { kind: "prompt", reason: ghReason };
 
 		if (argv[0] === "cd") {

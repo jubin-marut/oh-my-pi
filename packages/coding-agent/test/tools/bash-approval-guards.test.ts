@@ -358,6 +358,66 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		expect((await resolveApproval(bash, { command }, "yolo")).policy).toBe(policy);
 	});
 
+	describe("typed Work PR author and editor admission", () => {
+		const lint = createBashTool({ "bash.patterns": [...allowAll, { match: "gh pr merge *", approval: "allow" }] });
+		it.each([
+			["gh pr create --repo jubin-marut/f2 --base main --fill", "allow"],
+			["gh -R jubin-marut/f2 pr create --base main --fill --draft --head agents/native-pr", "allow"],
+			[
+				"gh pr -R jubin-marut/f2 create --base main --title 'typed guard' --body 'from parsed argv' --assignee @me",
+				"allow",
+			],
+			["gh pr create --repo=jubin-marut/f2 --base=main --fill --title override --body explanation", "allow"],
+			["gh pr create -Rjubin-marut/f2 -Bmain -f -d", "allow"],
+			["gh pr create -R=jubin-marut/f2 -B=main -fd", "allow"],
+			["command -- gh pr edit -R jubin-marut/f2 137 --body correction", "allow"],
+			["gh pr edit 137 -Rjubin-marut/f2 --title correction --base main", "allow"],
+			["gh pr edit --repo jubin-marut/f2 --title correction", "allow"],
+			["ghx run work -- pr create --repo jubin-marut/f2 --base main --fill", "allow"],
+			["/usr/local/bin/gh pr create -Rjubin-marut/f2 -B main -t typed -b body -H agents/pr -a @me", "prompt"],
+			["gh pr create --base main --fill", "prompt"],
+			["gh pr create -R other/f2 -B main --fill", "prompt"],
+			["gh pr create -R jubin-marut-other/f2 -B main --fill", "prompt"],
+			["gh pr create -R https://github.com/jubin-marut/f2 -B main --fill", "prompt"],
+			["gh pr create -Rjubin-marut/f2 --base production --fill", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bproduction --fill", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -dBproduction --fill", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -B main --fill -fR other/f2", "prompt"],
+			["gh -Rjubin-marut/f2 -R other/f2 pr create -Bmain --fill", "prompt"],
+			["gh -Rjubin-marut/f2 pr -R other/f2 create -Bmain --fill", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Rother/f2 -Bmain --fill", "prompt"],
+			["gh pr create --repo=jubin-marut/f2 --repo=other/f2 --base=main --fill", "prompt"],
+			["gh pr create --repo jubin-marut --base main --fill", "prompt"],
+			["gh pr create --repo --base main --fill", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bmain --fill=false", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bmain --fill --web", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bmain --fill -w", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bmain --fill --editor", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bmain --fill -e", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bmain --fill -r octocat", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bmain --fill --reviewer @copilot", "prompt"],
+			['gh pr create -Rjubin-marut/f2 -Bmain --title "$title"', "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bmain --title", "prompt"],
+			["gh pr edit -Rjubin-marut/f2 https://github.com/jubin-marut/f2/pull/137 --title correction", "prompt"],
+			["gh pr edit -Rjubin-marut/f2 0 --title correction", "prompt"],
+			["gh pr edit -Rjubin-marut/f2 137 --title topic --title other", "prompt"],
+			["gh pr edit -Rjubin-marut/f2 137 --base production --title topic", "prompt"],
+			["gh pr new -Rjubin-marut/f2 -Bmain", "prompt"],
+			["gh pr create -Rjubin-marut/f2 --fill", "prompt"],
+			["gh pr edit -Rjubin-marut/f2 137 --remove-reviewer octocat", "prompt"],
+			["gh pr merge 137 -Rjubin-marut/f2", "prompt"],
+			["gh pr close 137 -Rjubin-marut/f2", "prompt"],
+			["gh pr ready 137 -Rjubin-marut/f2", "prompt"],
+			["gh pr review 137 --approve -Rjubin-marut/f2", "prompt"],
+			["ghx run example -- pr create --repo jubin-marut/f2 --base main --fill", "prompt"],
+			["ghx run example -- -R jubin-marut/f2 pr create --base main --fill", "prompt"],
+			["ghx run personal -- --repo=jubin-marut/f2 pr edit 137 --title correction", "prompt"],
+			["gh pr create -Rjubin-marut/f2 -Bmain --fill --title topic -t topic", "prompt"],
+			['ghx run "$profile" -- pr merge 137 --repo jubin-marut/f2', "prompt"],
+		] as const)("%s -> %s", async (command, policy) => {
+			expect((await resolveApproval(lint, { command }, "yolo")).policy, command).toBe(policy);
+		});
+	});
 	describe("GitHub API read-only proofs under mutation prompt rules", () => {
 		const genericPrompts = ["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"].flatMap(flag =>
 			[`gh api ${flag}*`, `gh api * ${flag}*`].map(match => ({ match, approval: "prompt" })),
@@ -1926,7 +1986,11 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		const ghx = pinned.replace("gh ", "ghx run work -- ");
 		const unrelated = 'true && echo "gh pr close 15"';
 		const readCommands = ["gh pr view 15", "gh pr close --help", unrelated];
-		const inputFor = (command: string, baseKind: "unmatched" | "prompt" | "deny" = "unmatched", searchPath?: string) => ({
+		const inputFor = (
+			command: string,
+			baseKind: "unmatched" | "prompt" | "deny" = "unmatched",
+			searchPath?: string,
+		) => ({
 			command,
 			analysis: analyzeBashApproval(command, "bash"),
 			allowedEnvVars: [],
@@ -2066,10 +2130,23 @@ describe("v19.4.1 semantic bash approval guards", () => {
 		});
 
 		it.each([
-			ghx, admin, ready, "gh pr close 15", "gh pr reopen 15", "gh pr create --title topic",
-			"ghx run work -- pr edit 15 --title topic", "gh pr review 15 --approve", "gh pr comment 15 --body hi",
-			"gh pr merge 15 --body --help", `true && ${admin}`, `${ready} && ${pinned}`, `${pinned}; ${ready}`,
-			`true && ${pinned}`, ambiguous, 'true && "$gh" pr merge 15', 'true && gh "$group" merge 15',
+			ghx,
+			admin,
+			ready,
+			"gh pr close 15",
+			"gh pr reopen 15",
+			"gh pr create --title topic",
+			"ghx run work -- pr edit 15 --title topic",
+			"gh pr review 15 --approve",
+			"gh pr comment 15 --body hi",
+			"gh pr merge 15 --body --help",
+			`true && ${admin}`,
+			`${ready} && ${pinned}`,
+			`${pinned}; ${ready}`,
+			`true && ${pinned}`,
+			ambiguous,
+			'true && "$gh" pr merge 15',
+			'true && gh "$group" merge 15',
 			'echo "$(gh pr close 15)"',
 		])("requires approval despite an operator allow: %s", async command => {
 			await withRole("inbox", async () => {
