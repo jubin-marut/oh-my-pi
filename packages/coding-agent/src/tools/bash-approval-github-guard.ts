@@ -2,6 +2,7 @@ import * as path from "node:path";
 import type { ApprovalSimpleCommand } from "@oh-my-pi/pi-natives";
 import { GraphQLError } from "graphql/error/GraphQLError.js";
 import { parse } from "graphql/language/parser.js";
+import { githubPrMutationApproval } from "./bash-github-pr-domain-guard";
 
 export const MUTATION_REASON = "GitHub mutation requires approval";
 const AMBIGUOUS_REASON = "Ambiguous GitHub mutation options require approval";
@@ -86,7 +87,10 @@ export function githubMutationApproval(
 				return undefined;
 			// ghx prepends gh; the word after -- is a gh subcommand.
 			onGithubProgram?.();
-			return inspectGh(argv, dynamic, start + 4, prWritesOnly, rawWords);
+			// Preserve the account profile when Cobra repo flags precede `pr`.
+			const workProfile = argv[start + 2] === "work" && !dynamic.has(start + 2);
+			if (prWritesOnly) return inspectGh(argv, dynamic, start + 4, true, rawWords);
+			return inspectGh(argv, dynamic, start + 4, false, rawWords, workProfile);
 		}
 		let next = start + 1;
 		if (executable === "command") {
@@ -122,6 +126,7 @@ function inspectGh(
 	start: number,
 	prWritesOnly: boolean,
 	rawWords?: readonly string[],
+	workProfile = true,
 ): string | undefined {
 	if (prWritesOnly) return inspectInboxGhPr(argv, dynamic, start);
 	let index = start;
@@ -129,12 +134,9 @@ function inspectGh(
 	// arbitrary words for "api" or "merge": flag values and read siblings are data.
 	while (index < argv.length && !dynamic.has(index)) {
 		const arg = argv[index]!;
-		if (arg === "--") {
-			index++;
-			break;
-		}
+		if (arg === "--") return MUTATION_REASON;
 		if (arg === "-R" || arg === "--repo") {
-			if (argv[index + 1] === undefined) return undefined;
+			if (argv[index + 1] === undefined || dynamic.has(index + 1)) return MUTATION_REASON;
 			index += 2;
 		} else if (arg.startsWith("--repo=") || (arg.startsWith("-R") && arg.length > 2)) index++;
 		else break;
@@ -144,29 +146,45 @@ function inspectGh(
 		const result = inspectApi(argv, dynamic, index + 1, rawWords);
 		return result === MUTATION_REASON || result === AMBIGUOUS_REASON ? result : undefined;
 	}
-	if (argv[index] !== "pr") return undefined;
-	index++;
-	while (index < argv.length && !dynamic.has(index)) {
-		const arg = argv[index]!;
-		if (arg === "--") {
-			index++;
-			break;
-		}
-		if (arg === "-R" || arg === "--repo") {
-			if (argv[index + 1] === undefined) return AMBIGUOUS_REASON;
-			index += 2;
-		} else if (arg.startsWith("--repo=") || (arg.startsWith("-R") && arg.length > 2)) index++;
-		else break;
+	if (argv[index] === "pr") return githubPrMutationApproval(argv, dynamic, start, workProfile);
+	return undefined;
+}
+
+/** Exact typed route for the existing explicitly permitted Firstmate Work merge. */
+export function isGhxWorkPrMerge(argv: readonly string[], unknown: readonly number[]): boolean {
+	if (unknown.length > 0) return false;
+	let start = 0;
+	while (start < argv.length) {
+		const executable = path.basename(argv[start]!);
+		if (executable === "ghx") break;
+		let next = start + 1;
+		if (executable === "command") {
+			if (argv[next] === "-p") next++;
+		} else if (executable === "exec") {
+			while (/^-[cl]+$/u.test(argv[next] ?? "")) next++;
+			if (argv[next] === "-a") {
+				if (argv[next + 1] === undefined) return false;
+				next += 2;
+			}
+		} else if (executable === "env") {
+			while (next < argv.length) {
+				const arg = argv[next]!;
+				if (arg === "-i" || arg === "--ignore-environment" || /^[A-Za-z_][A-Za-z0-9_]*=/u.test(arg)) next++;
+				else break;
+			}
+		} else if (executable !== "nohup") return false;
+		if (argv[next] === "--") next++;
+		if (!argv[next] || argv[next]!.startsWith("-")) return false;
+		start = next;
 	}
-	if (dynamic.has(index)) return AMBIGUOUS_REASON;
-	if (argv[index]?.startsWith("-") && argv[index] !== "--help" && argv[index] !== "-h") return AMBIGUOUS_REASON;
-	if (argv[index] !== "merge") return undefined;
-	for (let j = index + 1; j < argv.length; j++) {
-		if (dynamic.has(j)) continue;
-		if (argv[j] === "--") break;
-		if (argv[j] === "--help" || argv[j] === "-h") return undefined;
-	}
-	return MUTATION_REASON;
+	return (
+		path.basename(argv[start]!) === "ghx" &&
+		argv[start + 1] === "run" &&
+		argv[start + 2] === "work" &&
+		argv[start + 3] === "--" &&
+		argv[start + 4] === "pr" &&
+		argv[start + 5] === "merge"
+	);
 }
 
 // Always consume the value of known string flags, even when it looks like help.
