@@ -1757,7 +1757,8 @@ function isBroadGitPromptRule(
 	match: string,
 	safeKind: "config" | "worktree" | "worktree-discard" | "worktree-force-remove",
 ): boolean {
-	if (safeKind === "config") return /^git config(?: \*)?$/u.test(match);
+	// `git -* config *` is the broad form for global options (`-C <dir>`); read-only proof is per unit below.
+	if (safeKind === "config") return /^git (?:-\* )?config(?: \*)?$/u.test(match);
 	if (safeKind === "worktree-discard") {
 		return /^git (?:-C \* )?(?:reset\*?--hard\*?|restore(?: \*)?|checkout --(?: \*)?)$/u.test(match);
 	}

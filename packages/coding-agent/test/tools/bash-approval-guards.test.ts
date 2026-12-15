@@ -1254,6 +1254,23 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			"prompt",
 		);
 	});
+	it("allows git -C <dir> config reads under the git -* config * rule, while prompting writes and aliases", async () => {
+		await withGitRepo(async repo => {
+			const bash = createBashTool(
+				{ "bash.patterns": [{ match: "git -* config", approval: "prompt" }, { match: "git -* config *", approval: "prompt" }] },
+				{ cwd: "/tmp" },
+			);
+			const policy = async (command: string) => (await resolveApproval(bash, { command }, "yolo")).policy;
+			for (const read of ["--get remote.origin.url", "--get-all remote.origin.fetch", "--get-regexp ^branch\\.", "--list"]) {
+				expect(await policy(`git -C ${repo} config ${read}`), read).toBe("allow");
+			}
+			for (const write of ["user.name foo", "--add remote.origin.fetch +refs/x:refs/y", "--unset core.hooksPath"]) {
+				expect(await policy(`git -C ${repo} config ${write}`), write).toBe("prompt");
+			}
+			expect(await policy(`git -c core.pager=evil -C ${repo} config --get user.name`)).toBe("prompt");
+			expect(await policy(`git -C ${repo} myalias config --get user.name`)).toBe("prompt");
+		});
+	});
 	it("allows non-force git worktree remove whose path contains -f under *-f* rule, while prompting real -f/--force", async () => {
 		const bash = createBashTool(
 			{ "bash.patterns": [{ match: "git -C * worktree remove *-f*", approval: "prompt" }] },
