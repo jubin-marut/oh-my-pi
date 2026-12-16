@@ -1543,6 +1543,38 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			expect(await decision(lease)).toBe("prompt");
 		});
 	});
+	it("returns a bare lease on one proven origin feature branch to the pattern policy (not like --force)", async () => {
+		await withGitRepo(async (repo, git) => {
+			const branch = "feature/topic";
+			git(["update-ref", `refs/remotes/origin/${branch}`, git(["rev-parse", "HEAD"])]);
+			git(["branch", "main"]);
+			git(["remote", "add", "other", "https://example.invalid/other.git"]);
+			const open = createBashTool({}, { cwd: path.dirname(repo) });
+			const guarded = createBashTool(
+				{ "bash.patterns": [{ match: "git -C * push*--force-with-lease*", approval: "prompt" }] },
+				{ cwd: path.dirname(repo) },
+			);
+			const bare = `git -C ${repo} push --force-with-lease origin ${branch}`;
+			expect((await resolveApproval(open, { command: bare }, "yolo")).policy).toBe("allow");
+			expect((await resolveApproval(open, { command: bare }, "always-ask")).policy).toBe("prompt");
+			expect((await resolveApproval(guarded, { command: bare }, "yolo")).policy).toBe("prompt");
+			for (const args of [
+				"origin main",
+				"origin HEAD",
+				"origin",
+				`other ${branch}`,
+				`origin ${branch} main`,
+				`origin ${branch}:refs/heads/main`,
+				`origin +${branch}`,
+				`--delete origin ${branch}`,
+				`--force-if-includes origin ${branch}`,
+				`--force-with-lease= origin ${branch}`,
+			]) {
+				const command = `git -C ${repo} push --force-with-lease ${args}`;
+				expect((await resolveApproval(open, { command }, "yolo")).policy, command).toBe("prompt");
+			}
+		});
+	});
 	it.each(["yolo", "always-ask"] as const)("prompts for explicit destinations Git can resolve to other refs in %s", async mode => {
 		await withGitRepo(async (repo, git) => {
 			const remote = path.join(repo, "remote.git");

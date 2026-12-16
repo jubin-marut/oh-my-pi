@@ -364,6 +364,11 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	let options = true;
 	let forced = false;
 	let lease: string | undefined;
+	// A bare `--force-with-lease` leases against origin's tracking ref, which proves nothing about the
+	// destination. For one explicit refspec that proves a feature destination on origin, return to the
+	// ordinary pattern policy (unlike `--force`/`-f`, which still always prompts via gitMutationApproval);
+	// every other bare-lease shape prompts.
+	let bareLease = false;
 	let atomic = false;
 	let deleting = false;
 	let semantic = true;
@@ -378,7 +383,8 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 			if (/^--force-with-lease(?:=|$)/u.test(arg)) {
 				forced = true;
 				if (lease !== undefined) return "prompt";
-				lease = arg === "--force-with-lease" ? "" : arg.slice("--force-with-lease=".length);
+				bareLease = arg === "--force-with-lease";
+				lease = bareLease ? "" : arg.slice("--force-with-lease=".length);
 			} else if (/^(?:--force|-[uqvf]*f[uqvf]*)$/u.test(arg)) {
 				forced = true;
 				semantic = false;
@@ -473,7 +479,8 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	const expectation = pin?.[3];
 	if (
 		lease !== undefined &&
-		(remote !== "origin" || !leaseBranch || leaseBranch.startsWith("refs/") || !isFeaturePushRef(leaseBranch))
+		(remote !== "origin" ||
+			(!bareLease && (!leaseBranch || leaseBranch.startsWith("refs/") || !isFeaturePushRef(leaseBranch))))
 	) {
 		return "prompt";
 	}
@@ -498,7 +505,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		positional.length > 1 &&
 		positional.every(refspec => /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64}):refs\/heads\//u.test(refspec));
 	if (atomicCommitPush) {
-		if (!semantic) return "prompt";
+		if (!semantic || bareLease) return "prompt";
 		const targets = new Set<string>();
 		// Git uses the same refname lookup patterns for the lease and each
 		// remote destination. A qualified lease must bind only its intended
@@ -545,7 +552,7 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 		return "prompt";
 	}
 	if (!provesRefspec(source, target, branch)) return "prompt";
-	if (leasedTarget === undefined) return "safe";
+	if (leasedTarget === undefined) return bareLease ? "plain-policy" : "safe";
 	return leasedTarget === target && provesOriginLease(target) ? "safe" : "prompt";
 }
 
