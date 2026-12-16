@@ -1543,7 +1543,7 @@ describe("v19.4.1 semantic bash approval guards", () => {
 			expect(await decision(lease)).toBe("prompt");
 		});
 	});
-	it("leaves a bare lease on one proven feature branch to the pattern policy, like --force", async () => {
+	it("returns a bare lease on one proven origin feature branch to the pattern policy (not like --force)", async () => {
 		await withGitRepo(async (repo, git) => {
 			const branch = "feature/topic";
 			git(["update-ref", `refs/remotes/origin/${branch}`, git(["rev-parse", "HEAD"])]);

@@ -365,8 +365,9 @@ function assessFeaturePush(git: GitApprovalCommand): FeaturePushAssessment {
 	let forced = false;
 	let lease: string | undefined;
 	// A bare `--force-with-lease` leases against origin's tracking ref, which proves nothing about the
-	// destination. Like `--force`, it is left to the pattern policy, but only for one explicit refspec
-	// that proves a feature destination; every other bare-lease shape prompts.
+	// destination. For one explicit refspec that proves a feature destination on origin, return to the
+	// ordinary pattern policy (unlike `--force`/`-f`, which still always prompts via gitMutationApproval);
+	// every other bare-lease shape prompts.
 	let bareLease = false;
 	let atomic = false;
 	let deleting = false;
