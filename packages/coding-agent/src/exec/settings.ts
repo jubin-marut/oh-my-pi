@@ -43,8 +43,9 @@ export interface BashCliPolicy {
 	promptGlobalFlags?: string[];
 	/**
 	 * Optional regex tested against values of `globalValueFlags` (e.g. `-p`/`--profile`).
-	 * When set, non-matching literal values skip this CLI policy (so non-prod profiles pass),
-	 * while matching, missing, or dynamic values remain governed (fail-closed).
+	 * Matching literal values and dynamic values prompt for governed subcommands;
+	 * Non-matching values, including absent values, continue to subcommand prompt flags, allow rules, and default.
+	 * Uncertain global flags also prompt.
 	 */
 	promptGlobalFlagValuePattern?: string;
 	/** Per-subcommand policies keyed by the actual subcommand token. */

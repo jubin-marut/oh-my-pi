@@ -85,10 +85,12 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 			// `--flag=value` or attached short flag `-C/path` consumes 1 token; separate value consumes 2.
 			const eqIdx = token.indexOf("=");
 			if (eqIdx >= 0) {
-				globalValues.push(token.slice(eqIdx + 1));
+				if (unknown.has(i)) sawDynamicGlobalValue = true;
+				else globalValues.push(token.slice(eqIdx + 1));
 				i += 1;
 			} else if (matchedValue.length === 2 && token.length > 2) {
-				globalValues.push(token.slice(2));
+				if (unknown.has(i)) sawDynamicGlobalValue = true;
+				else globalValues.push(token.slice(2));
 				i += 1;
 			} else {
 				if (i + 1 < argv.length) {
@@ -116,11 +118,14 @@ function evaluateUnit(unit: ArgvCommandUnit, policies: BashCliPolicies): CliPoli
 	const subcommand = argv[i]!;
 	const subPolicy: BashCliSubcommandPolicy | undefined = policy.subcommands[subcommand];
 	if (!subPolicy) return { kind: "none" };
-	if (policy.promptGlobalFlagValuePattern && !sawDynamicGlobalValue && globalValues.length > 0) {
+	if (policy.promptGlobalFlagValuePattern) {
 		const re = new RegExp(policy.promptGlobalFlagValuePattern, "iu");
-		if (globalValues.every(v => !re.test(v))) {
-			return { kind: "allow" };
+		if (globalValues.some(v => re.test(v))) {
+			return { kind: "prompt", reason: `${unwrapped.cli} (global value requires approval)` };
 		}
+	}
+	if (sawDynamicGlobalValue) {
+		return { kind: "prompt", reason: `${unwrapped.cli} (dynamic global value)` };
 	}
 	if (sawUncertainGlobalFlag) {
 		return { kind: "prompt", reason: `${unwrapped.cli} (uncertain global flag)` };
