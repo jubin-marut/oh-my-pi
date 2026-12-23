@@ -4,12 +4,13 @@
  * lifecycle strictly, as rmcp does — the first request it receives must be
  * `initialize`; anything else and it exits with an error on stderr.
  *
- * Used by `upstream-probe.test.ts` to prove the era probe opens the
- * `initialize` session before asking `server/discover` (#20292).
+ * `initialize` session before asking `server/discover` (#20292), and rejects
+ * requests that fail the MCP InitializeRequest schema.
  *
  * Speaks newline-delimited JSON-RPC 2.0 (the wire format of `StdioTransport`).
  * Notifications are dropped; unknown requests get `Method not found`.
  */
+import { InitializeRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import * as readline from "node:readline";
 
 function reply(id: string | number, result: unknown): void {
@@ -34,6 +35,10 @@ if (import.meta.main) {
 		if (!initialized) {
 			if (message.method !== "initialize") {
 				process.stderr.write(`expect initialize request, but received: ${message.method}\n`);
+				process.exit(1);
+			}
+			if (!InitializeRequestSchema.safeParse(message).success) {
+				process.stderr.write("initialize request failed the MCP schema\n");
 				process.exit(1);
 			}
 			initialized = true;
