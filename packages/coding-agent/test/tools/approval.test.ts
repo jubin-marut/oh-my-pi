@@ -91,6 +91,57 @@ const denied = (match: string) =>
 const prompted = (match: string) =>
 	({ tier: "exec", override: true, policy: "prompt", reason: `Prompt required by bash pattern: ${match}` }) as const;
 
+describe("legacy GitHub subcommand prompts use parsed command heads", () => {
+	const githubEnv = approvalProgramEnvironment("gh", "ghx", "git");
+	const rules = compound(
+		["gh * delete*", "prompt"],
+		["ghx run * -- * delete*", "prompt"],
+		["gh ext* install*", "prompt"],
+		["ghx run * -- ext* install*", "prompt"],
+		["gh api -X*", "prompt"],
+		["git push*--force*", "prompt"],
+	);
+	async function decide(command: string, settings = rules) {
+		const configured = Settings.isolated(settings);
+		spyOn(configured, "getShellConfig").mockReturnValue({ shell: "/bin/bash", args: ["-c"], env: githubEnv });
+		const bash = new BashTool({ settings: configured } as unknown as ConstructorParameters<typeof BashTool>[0]);
+		return (await resolveApproval(bash, { command }, "yolo")).policy;
+	}
+	it.each([
+		`gh issue create --body "deletes delete_object"`,
+		"gh issue create --title 'Design deletes safely' --body 'the delete_object API'",
+		"gh issue create -m 'Queue deletes migration'",
+		"ghx run work -- issue create --body 'plan deletes data'",
+		"gh extension search 'find install instructions'",
+		"gh issue create --body-file - <<'EOF'\ndeletes delete_object\nEOF",
+		"gh issue create --title 'Plan deletes safely' --body-file - <<'EOF'\ndeletes delete_object\nEOF",
+		"gh issue create --body 'the delete_object API' && gh issue list",
+	])("does not read data as a verb: %s", async command => {
+		expect(await decide(command)).toBe("allow");
+	});
+	it.each([
+		"gh repo delete fixture/repo",
+		"gh issue delete 12",
+		"gh issue --repo fixture/repo delete 12",
+		"ghx run work -- issue delete 12",
+		"gh repo deploy-key delete 12",
+		"gh api -X DELETE repos/fixture/repo/issues/12",
+		"git push --force origin HEAD",
+		"gh extension install fixture/example",
+		"gh issue create --body 'delete_object docs' && gh repo delete fixture/repo",
+		"gh issue create --body 'delete_object docs' | gh repo delete fixture/repo",
+	])("still prompts for the protected command or flag: %s", async command => {
+		expect(await decide(command)).toBe("prompt");
+	});
+	it("does not relax a deny or a separate flag prompt", async () => {
+		const command = "gh issue create --body 'deletes delete_object'";
+		expect(await decide(command, patterns(["gh * delete*", "deny"]))).toBe("deny");
+		expect(await decide(command, patterns(["gh * delete*", "prompt"], ["gh issue create*--body*", "prompt"]))).toBe(
+			"prompt",
+		);
+	});
+});
+
 const NO_DESCRIPTION = "What this does: No explanation provided by the agent";
 
 function recordingUi() {
