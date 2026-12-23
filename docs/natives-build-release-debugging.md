@@ -130,6 +130,10 @@ The driver also supports `--source <dir>` to install prebuilt outputs arranged a
 
 Cargo remaps compiler-generated source paths in objects, crate metadata and diagnostics. Workspace paths remain relative to the workspace root; dependency diagnostics can name virtual `/cargo/…` paths. To reuse compilations across checkouts, use a machine-local compiler cache such as `kache` as your `rustc-wrapper`. Keep each checkout's Cargo intermediates separate: build scripts still use mtimes for `rerun-if-changed` inputs, and may run even when their contents are identical. A Cargo `Compiling` line does not distinguish a compiler-cache hit from a miss; `kache explain <crate>` does.
 
+On Apple silicon macOS, enter `nix develop .#worktree-cache` from each worktree to use the pinned local cache, then run the usual Cargo-backed commands. Cargo still writes to each checkout's own `target/` unless you supplied an override; use distinct targets for concurrent worktrees. Compatible compiler outputs share the local cache, and APFS can restore them as copy-on-write clones. Use `omp-kache stats --last-build` to check actual reuse.
+
+The first cached compilation starts a background daemon. Worktrees with the same Kache package and policy share one store and socket under `~/.cache/omp-kache/`; neither is shared with default Kache. The daemon exits after five idle minutes. The 6 GiB eviction target applies to each cache revision's blobs, not to worktree targets or old cache revisions. The shell does not configure a remote cache, modify shell startup, clean existing targets, or replace a `RUSTC_WRAPPER` or `CARGO_BUILD_RUSTC_WRAPPER` you already set, even to an empty string. Use the default `nix develop` to leave caching off.
+
 Cargo's `*.trim-paths.json` files map sanitized debug paths back to your machine. Do not distribute them. The Mach-O debug map in an unstripped development binary may also contain linker-generated object paths.
 
 ### Typedef regeneration (napi CLI, dev-only)
