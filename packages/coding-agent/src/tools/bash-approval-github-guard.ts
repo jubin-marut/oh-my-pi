@@ -4,6 +4,89 @@ import { GraphQLError } from "graphql/error/GraphQLError.js";
 import { parse } from "graphql/language/parser.js";
 
 export const MUTATION_REASON = "GitHub mutation requires approval";
+// Only built-in groups with a known command-head depth are eligible. An
+// extension, alias, or unknown group keeps the original text-based prompt.
+const GITHUB_VERB_GROUPS = new Set([
+	"alias",
+	"cache",
+	"codespace",
+	"cs",
+	"ext",
+	"extension",
+	"extensions",
+	"gist",
+	"gpg-key",
+	"issue",
+	"label",
+	"pr",
+	"project",
+	"release",
+	"run",
+	"search",
+	"secret",
+	"ssh-key",
+	"variable",
+]);
+const GITHUB_REPO_LEAVES = new Set([
+	"archive",
+	"clone",
+	"create",
+	"delete",
+	"edit",
+	"fork",
+	"gitignore",
+	"license",
+	"list",
+	"read-dir",
+	"read-file",
+	"rename",
+	"set-default",
+	"sync",
+	"unarchive",
+	"view",
+]);
+
+/** Project a literal GitHub invocation onto its executable, group and verb, not its operands. */
+export function githubLiteralCommandHead(
+	invocation: ApprovalSimpleCommand,
+): { program: "gh" | "ghx"; head: string } | undefined {
+	const { argv } = invocation;
+	if (!invocation.strictlyLiteral || !invocation.expansionFree || invocation.assignNames.length !== 0)
+		return undefined;
+	const program = argv[0];
+	let start = 1;
+	if (program === "ghx") {
+		if (argv[1] !== "run" || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/u.test(argv[2] ?? "") || argv[3] !== "--")
+			return undefined;
+		start = 4;
+	} else if (program !== "gh") return undefined;
+	const prefix = argv.slice(0, start);
+	const next = () => {
+		while (start < argv.length) {
+			const arg = argv[start++]!;
+			if (arg === "-R" || arg === "--repo") {
+				const value = argv[start++];
+				if (!value || value.startsWith("-")) return undefined;
+			} else if (!(arg.startsWith("--repo=") && arg.length > 7) && !(arg.startsWith("-R") && arg.length > 2)) {
+				return /^[a-z][a-z0-9-]*$/u.test(arg) ? arg : undefined;
+			}
+		}
+		return undefined;
+	};
+	const group = next();
+	if (!group) return undefined;
+	const verb = next();
+	if (!verb) return undefined;
+	if (group === "repo") {
+		if (verb === "deploy-key" || verb === "autolink") {
+			const leaf = next();
+			return leaf ? { program, head: [...prefix, group, verb, leaf].join(" ") } : undefined;
+		}
+		if (!GITHUB_REPO_LEAVES.has(verb)) return undefined;
+	} else if (!GITHUB_VERB_GROUPS.has(group)) return undefined;
+	if ((group === "ext" || group === "extension" || group === "extensions") && verb === "exec") return undefined;
+	return { program, head: [...prefix, group, verb].join(" ") };
+}
 const AMBIGUOUS_REASON = "Ambiguous GitHub mutation options require approval";
 const NO_DYNAMIC_ARGS: ReadonlySet<number> = new Set();
 const READ_METHODS: Record<string, true> = { GET: true, HEAD: true, OPTIONS: true };

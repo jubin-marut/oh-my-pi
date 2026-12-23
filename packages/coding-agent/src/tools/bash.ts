@@ -61,7 +61,7 @@ import { shellChangeSnapshots } from "../commit/selective/journal";
 import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { toolApprovalScope } from "./approval-scope";
 import { BashRunAccess } from "./bash-access";
-import { type GithubApiReadProof, githubApiReadProof } from "./bash-approval-github-guard";
+import { type GithubApiReadProof, githubApiReadProof, githubLiteralCommandHead } from "./bash-approval-github-guard";
 import { isBroadGitPushPrompt, isBroadRmForcePrompt, stripLiteralRmForce } from "./bash-approval-guards";
 import { evaluateBashApprovalViaPdp } from "./bash-approval-pdp-adapter";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
@@ -1003,6 +1003,79 @@ function provenPatternScope(
 	};
 }
 
+// These inherited globs describe a subcommand, not a flag or operand. A
+// general "* word*" glob can deliberately guard a branch, path or API option,
+// so never infer head-only semantics for arbitrary user rules (or any deny).
+const LEGACY_GITHUB_HEAD_PROMPTS = new Set([
+	"gh * delete*",
+	"ghx run * -- * delete*",
+	"gh ext* install*",
+	"ghx run * -- ext* install*",
+]);
+
+function prioritizeBashRestrictions(rules: BashApprovalPatternRule[]): BashApprovalPatternRule[] {
+	return [
+		...rules.filter(rule => rule.approval === "deny"),
+		...rules.filter(rule => rule.approval === "prompt"),
+		...rules.filter(rule => rule.approval === "allow"),
+	];
+}
+
+function githubCommandHeadPatternPolicy(
+	command: string,
+	analysis: BashApprovalAnalysis | null,
+	env: Record<string, string>,
+	cwd: string | undefined,
+) {
+	if (
+		!analysis?.valid ||
+		analysis.restrictionIncomplete ||
+		analysis.resolutionStateChange ||
+		!Array.isArray(analysis.invocations)
+	)
+		return undefined;
+	const programs = new Map<string, string>();
+	const proven: string[] = [];
+	const heads: string[] = [];
+	for (const invocation of analysis.invocations) {
+		const proof = githubLiteralCommandHead(invocation);
+		if (!proof) continue;
+		if (!programs.has(proof.program)) {
+			const executable = resolveTrustedApprovalExecutable(
+				proof.program,
+				env.PATH,
+				analysis.invocations.length === 1 ? cwd : undefined,
+				env.HOME,
+			);
+			if (!executable || path.basename(executable) !== proof.program) return undefined;
+			programs.set(proof.program, executable);
+		}
+		proven.push(invocation.text);
+		heads.push(proof.head);
+	}
+	if (!heads.length) return undefined;
+	const isProsePrompt = (match: string) =>
+		LEGACY_GITHUB_HEAD_PROMPTS.has(match) && heads.every(head => !bashApprovalPatternMatches(match, head));
+	const isSingle = analysis.invocations.length === 1;
+	// A complete one-invocation analysis already accounts for redirects and
+	// executable substitutions. Its literal heredoc payload is not an invocation.
+	// For shell lists, leave any occurrence outside the proved heads to the
+	// existing per-segment restriction matcher.
+	const scope = isSingle ? undefined : provenPatternScope(analysis, proven, undefined, "bash", isProsePrompt);
+	return {
+		programs,
+		filterRules(rules: BashApprovalPatternRule[]): BashApprovalPatternRule[] {
+			const remaining = isSingle
+				? rules.filter(({ approval, match }) =>
+						approval !== "prompt" || !isProsePrompt(match) ||
+						!commandSegmentMatchesBashApprovalPattern(command, match, analysis.restrictionSegments),
+					)
+				: (scope?.filterRules(rules) ?? rules);
+			return remaining.length === rules.length ? rules : prioritizeBashRestrictions(remaining);
+		},
+	};
+}
+
 const GENERIC_GH_API_METHOD_PROMPT = /^gh api (?:\* )?(?:-X|--method)\*$/u;
 const GENERIC_GH_API_FIELD_PROMPT = /^gh api (?:\* )?(?:-f|-F|--field|--raw-field)\*$/u;
 
@@ -1041,11 +1114,7 @@ function readOnlyGithubPatternPolicy(
 			if (remaining.length === rules.length) return rules;
 			// Removing a generic prompt must not expose an earlier allow that masks
 			// a separate matching deny or prompt.
-			return [
-				...remaining.filter(rule => rule.approval === "deny"),
-				...remaining.filter(rule => rule.approval === "prompt"),
-				...remaining.filter(rule => rule.approval === "allow"),
-			];
+			return prioritizeBashRestrictions(remaining);
 		},
 	};
 }
@@ -1892,17 +1961,25 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const extraRestrictionSegments = repairedAnalysis?.restrictionSegments ?? [];
 		const env = shellApprovalEnv(shellConfig.env);
 		const cwd = this.session.cwd;
-		const githubReads = extraRestrictionSegments.length === 0 && !shellConfig.prefix && dialect === "bash"
-			? readOnlyGithubPatternPolicy(analysis, dialect, env, cwd)
-			: undefined;
-		const policy = githubReads
-			? { ...policies.session, rules: githubReads.filterRules(policies.session.rules) }
-			: policies.session;
-		const authority = policies.authority === policies.session
-			? policy
-			: githubReads
-				? { ...policies.authority, rules: githubReads.filterRules(policies.authority.rules) }
-				: policies.authority;
+		const mayProjectGithub = extraRestrictionSegments.length === 0 && !shellConfig.prefix && dialect === "bash";
+		const githubReads = mayProjectGithub ? readOnlyGithubPatternPolicy(analysis, dialect, env, cwd) : undefined;
+		const hasLegacyGithubPrompt = (rules: readonly BashApprovalPatternRule[]) =>
+			rules.some(rule => rule.approval === "prompt" && LEGACY_GITHUB_HEAD_PROMPTS.has(rule.match));
+		const githubHeads =
+			mayProjectGithub &&
+			(hasLegacyGithubPrompt(policies.session.rules) ||
+				(policies.authority !== policies.session && hasLegacyGithubPrompt(policies.authority.rules)))
+				? githubCommandHeadPatternPolicy(command, analysis, env, cwd)
+				: undefined;
+		let githubHeadsUsed = false;
+		const projectGithub = (policy: BashPatternPolicy): BashPatternPolicy => {
+			const afterReads = githubReads?.filterRules(policy.rules) ?? policy.rules;
+			const rules = githubHeads?.filterRules(afterReads) ?? afterReads;
+			githubHeadsUsed ||= rules !== afterReads;
+			return rules === policy.rules ? policy : { ...policy, rules };
+		};
+		const policy = projectGithub(policies.session);
+		const authority = policies.authority === policies.session ? policy : projectGithub(policies.authority);
 		const compoundSegments =
 			extraRestrictionSegments.length === 0 ? extractLiteralAndChainFromAnalysis(analysis, allowCompound) : null;
 		const compoundClauses =
@@ -1960,8 +2037,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const programs = new Map<string, string>();
 		const literals = new Map<string, string>();
 		const literalOperands = new Map<number, ShellLiteralOperand>();
-		let guardedProgram = !!githubReads;
+		let guardedProgram = !!githubReads || githubHeadsUsed;
 		if (githubReads) bindApprovalProgram(programs, "gh", githubReads.executable);
+		if (githubHeadsUsed && githubHeads) {
+			for (const [program, executable] of githubHeads.programs) bindApprovalProgram(programs, program, executable);
+		}
 		let standardPath = false;
 		let conflictingResolution = false;
 		let featurePushModeFallback = false;
