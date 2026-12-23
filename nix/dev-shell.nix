@@ -3,6 +3,7 @@
   bun,
   bun2nix,
   rustToolchain,
+  worktreeCache ? null,
 }:
 let
   inherit (pkgs) lib;
@@ -55,10 +56,18 @@ pkgs.mkShell (
         pcre2
         zlib
       ])
-      ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibraries;
+      ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibraries
+      ++ lib.optional (worktreeCache != null) worktreeCache;
 
     PCRE2_SYS_STATIC = "1";
     RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+  }
+  // lib.optionalAttrs (worktreeCache != null) {
+    shellHook = ''
+      if [ -z "''${RUSTC_WRAPPER+x}" ] && [ -z "''${CARGO_BUILD_RUSTC_WRAPPER+x}" ]; then
+        export RUSTC_WRAPPER=${worktreeCache}/bin/omp-kache
+      fi
+    '';
   }
   // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     LD_LIBRARY_PATH = lib.makeLibraryPath linuxLibraries;

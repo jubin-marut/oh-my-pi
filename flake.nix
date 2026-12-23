@@ -124,9 +124,16 @@
         let
           pkgs = pkgsFor system;
           localPackages = localPackagesFor system;
+          devShell = import ./nix/dev-shell.nix;
+          args = { inherit pkgs; } // localPackages;
         in
         {
-          default = import ./nix/dev-shell.nix ({ inherit pkgs; } // localPackages);
+          default = devShell args;
+        }
+        // nixpkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+          worktree-cache = devShell (args // {
+            worktreeCache = import ./nix/worktree-cache.nix { inherit pkgs; };
+          });
         }
       );
 

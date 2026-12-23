@@ -1,0 +1,40 @@
+{ pkgs }:
+let
+  # Keep the release client and its matching engine together without rewriting
+  # their Mach-O binaries. The pinned nixpkgs source build fails on Darwin.
+  kache = pkgs.runCommand "omp-kache-2.5.0" {
+    src = pkgs.fetchurl {
+      url = "https://github.com/kunobi-ninja/kache/releases/download/v2.5.0/kache-aarch64-apple-darwin.tar.gz";
+      hash = "sha256-fdGRnBE6/rhKCa63neFPebbtYBOdowSHLShXo/2S7Zc=";
+    };
+  } ''
+    tar -xzf "$src" kache kache-engine
+    install -Dm755 kache "$out/bin/kache"
+    install -Dm755 kache-engine "$out/bin/kache-engine"
+  '';
+  config = pkgs.writeText "omp-worktree-cache.toml" ''
+    [cache]
+    ignore_env = true
+    local_only = true
+    local_max_size = "6GiB"
+
+    # Reuse compiler blobs, not other worktrees' mutable Cargo state. Do not
+    # let the daemon rewrite or remove files in existing target directories.
+    seed_new_targets = false
+    seed_incremental = false
+    auto_share_target_files = false
+    auto_clean_orphaned_targets = false
+    auto_clean_idle_targets_days = 0
+    auto_clean_unused_units_days = 0
+    auto_clean_superseded_executables = 0
+    auto_clean_outdated_units = false
+    auto_recover_targets = false
+  '';
+in
+pkgs.writeShellScriptBin "omp-kache" ''
+  export KACHE_CONFIG=${config}
+  export KACHE_HOST_CONFIG=""
+  export KACHE_TRUST_DOMAIN=omp-worktrees-v1
+  unset KACHE_SOCKET_PATH
+  exec ${kache}/bin/kache "$@"
+''
